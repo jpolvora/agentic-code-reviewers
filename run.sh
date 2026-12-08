@@ -32,7 +32,7 @@ Executa o Agentic Code Reviewers no diretório atual (repositório ou pasta alvo
 
 Opções do runner:
   --local           Usa o checkout atual (CI / dev). Não clona branch release.
-  --engine ENGINE   Engine: cursor, cursor-sdk (padrão) ou opencode
+  --engine ENGINE   Engine: cursor, cursor-sdk (padrão), opencode (v1) ou opencode-v2
   -e ENGINE         Atalho para --engine
   --help, -h        Exibe esta ajuda
 
@@ -50,6 +50,10 @@ Variáveis de ambiente:
   AGENTIC_CODE_REVIEWERS_USE_TSX=true  Força npx tsx src/index.ts (default em --local)
   AGENTIC_CODE_REVIEWERS_REPO_URL      URL git do reviewer (modo remoto)
   AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH Branch dos artefatos (default: release)
+  AGENTIC_CODE_REVIEWERS_OPENCODE_BIN  Caminho do CLI OpenCode 1.x (default: opencode)
+  AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN Caminho do CLI OpenCode 2.x (default: opencode2, opencode)
+  AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS Janela sem eventos antes da sonda (default: 600000)
+  AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS Timeout da sonda de saúde (default: 300000)
   OPENCODE_API_KEY                      Credencial OpenCode Go
 
 Modo remoto em outro projeto (CI):
@@ -75,8 +79,11 @@ normalize_engine() {
     opencode)
       echo "opencode"
       ;;
+    opencode-v2 | opencode2 | opencode-2)
+      echo "opencode-v2"
+      ;;
     *)
-      echo "Engine inválida: '$1'. Valores aceitos: cursor, cursor-sdk, opencode." >&2
+      echo "Engine inválida: '$1'. Valores aceitos: cursor, cursor-sdk, opencode, opencode-v2." >&2
       exit 1
       ;;
   esac
@@ -114,17 +121,42 @@ ensure_prerequisites() {
   fi
 }
 
-prepare_opencode() {
-  if [[ "$AGENTIC_CODE_REVIEWERS_ENGINE" != "opencode" ]]; then
-    return 0
+resolve_opencode_cli() {
+  local engine="$1" candidate path version major
+  local candidates=()
+
+  if [[ "$engine" == "opencode-v2" ]]; then
+    candidates+=("${AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN:-}" "opencode2" "opencode")
+  else
+    candidates+=("${AGENTIC_CODE_REVIEWERS_OPENCODE_BIN:-}" "opencode")
   fi
 
-  local api_key="${OPENCODE_API_KEY:-}"
-  api_key="$(printf '%s' "$api_key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  for candidate in "${candidates[@]}"; do
+    [[ -n "$candidate" ]] || continue
+    path="$(command -v "$candidate" 2>/dev/null || true)"
+    [[ -n "$path" ]] || continue
+    version="$("$path" --version 2>/dev/null | head -n1 | tr -d '\r' || true)"
+    major="$(printf '%s' "$version" | sed 's/^[^0-9]*\([0-9][0-9]*\).*/\1/')"
+    [[ "$major" =~ ^[0-9]+$ ]] || continue
 
-  if ! command -v opencode >/dev/null 2>&1; then
-    echo "=== [Runner] Instalando OpenCode CLI ==="
-    curl -fsSL https://opencode.ai/install | bash
+    if [[ "$engine" == "opencode-v2" ]]; then
+      (( major >= 2 )) || continue
+    else
+      (( major == 1 )) || continue
+    fi
+
+    OPENCODE_CLI_PATH="$path"
+    OPENCODE_CLI_VERSION="$version"
+    return 0
+  done
+
+  return 1
+}
+
+prepare_opencode() {
+  local engine="$AGENTIC_CODE_REVIEWERS_ENGINE"
+  if [[ "$engine" != "opencode" && "$engine" != "opencode-v2" ]]; then
+    return 0
   fi
 
   # GITHUB_PATH só vale no próximo step do Actions; garantir PATH nesta sessão.
@@ -132,10 +164,35 @@ prepare_opencode() {
     export PATH="${HOME}/.opencode/bin:${PATH}"
   fi
 
-  if ! command -v opencode >/dev/null 2>&1; then
-    echo "Erro: CLI opencode não encontrado após instalação (esperado em ${HOME}/.opencode/bin)." >&2
-    exit 1
+  if ! resolve_opencode_cli "$engine"; then
+    if [[ "$engine" == "opencode-v2" ]]; then
+      echo "=== [Runner] Instalando OpenCode 2 CLI (@opencode/cli) ==="
+      npm install -g @opencode/cli@latest
+    else
+      echo "=== [Runner] Instalando OpenCode CLI ==="
+      curl -fsSL https://opencode.ai/install | bash
+    fi
+
+    if [[ -d "${HOME}/.opencode/bin" ]]; then
+      export PATH="${HOME}/.opencode/bin:${PATH}"
+    fi
+
+    if ! resolve_opencode_cli "$engine"; then
+      echo "Erro: CLI OpenCode compatível com engine '$engine' não encontrado (v1 exige major 1; v2 exige major >= 2)." >&2
+      exit 1
+    fi
   fi
+
+  if [[ "$engine" == "opencode-v2" ]]; then
+    export AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN="$OPENCODE_CLI_PATH"
+  else
+    export AGENTIC_CODE_REVIEWERS_OPENCODE_BIN="$OPENCODE_CLI_PATH"
+  fi
+
+  echo "=== [Runner] OpenCode CLI: $OPENCODE_CLI_PATH ($OPENCODE_CLI_VERSION) ==="
+
+  local api_key="${OPENCODE_API_KEY:-}"
+  api_key="$(printf '%s' "$api_key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
 
   if [[ -n "$api_key" ]]; then
     echo "=== [Runner] Configurando credenciais OpenCode Go ==="

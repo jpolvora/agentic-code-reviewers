@@ -2,6 +2,15 @@ import type { OpenCodeClient } from '@opencode/client';
 import { env } from '../../env.js';
 import type { Logger } from '../../logger.js';
 import { directoriesMatch, formatSessionStatus } from '../opencode/event-stream.js';
+import {
+  OpencodeV2StreamInactivityError,
+  createOpencodeStreamGoneError,
+  formatOpencodeStreamBusyLog,
+  resolveStreamInactivityMs,
+  resolveStreamProbeMs,
+} from '../stream-watchdog.js';
+
+export { OpencodeV2StreamInactivityError } from '../stream-watchdog.js';
 
 export type OpencodeV2Event = {
   type: string;
@@ -16,15 +25,6 @@ export type OpencodeV2LogEntry = {
   message: string;
 };
 
-export class OpencodeV2StreamInactivityError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'OpencodeV2StreamInactivityError';
-  }
-}
-
-const DEFAULT_STREAM_INACTIVITY_MS = 600_000;
-const DEFAULT_PROBE_MS = 300_000;
 const TERMINAL_EVENT_TYPES = new Set([
   'session.idle',
   'session.execution.succeeded',
@@ -53,6 +53,27 @@ function readEvent(raw: unknown): OpencodeV2Event | undefined {
       : {}),
     ...(data ? { data } : {}),
   };
+}
+
+export type OpencodeV2PermissionReply = {
+  sessionID: string;
+  requestID: string;
+  decision: 'reject';
+};
+
+/** Extrai o reply de auto-reject de um `permission.asked` válido. */
+export function buildOpencodeV2PermissionReply(
+  event: unknown,
+): OpencodeV2PermissionReply | undefined {
+  const parsed = readEvent(event);
+  if (!parsed || parsed.type !== 'permission.asked') return undefined;
+
+  const requestID = parsed.data?.id;
+  const sessionID = parsed.data?.sessionID;
+  if (typeof requestID !== 'string' || !requestID) return undefined;
+  if (typeof sessionID !== 'string' || !sessionID) return undefined;
+
+  return { sessionID, requestID, decision: 'reject' };
 }
 
 /** Mapeia o evento v2 para a linha de log (`tag`, `message`) usada pelo adapter v1. */
@@ -116,10 +137,6 @@ export type OpencodeV2EventStreamOptions = {
   onStartupError?: (error: unknown) => void;
 };
 
-function resolvePositiveMs(value: number | undefined, fallback: number): number {
-  return value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
 function resolveStreamReasoning(value: boolean | undefined): boolean {
   if (value !== undefined) return value;
   const raw = env.opencodeStreamReasoning()?.trim().toLowerCase();
@@ -164,8 +181,8 @@ function createWatchdog(
   abort: AbortController,
   signal: AbortSignal,
 ): HealthWatchdog {
-  const inactivityMs = resolvePositiveMs(options.streamInactivityMs, DEFAULT_STREAM_INACTIVITY_MS);
-  const probeMs = resolvePositiveMs(options.probeMs, DEFAULT_PROBE_MS);
+  const inactivityMs = resolveStreamInactivityMs(options.streamInactivityMs);
+  const probeMs = resolveStreamProbeMs(options.probeMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let probing = false;
 
@@ -177,10 +194,7 @@ function createWatchdog(
   };
 
   const failServerGone = () => {
-    const error = new OpencodeV2StreamInactivityError(
-      `OpenCode v2: server gone — servidor não responde após ${Math.round(inactivityMs / 1000)}s ` +
-        'sem eventos no stream',
-    );
+    const error = createOpencodeStreamGoneError(inactivityMs);
     options.fatalAbort?.abort(error);
     abort.abort(error);
   };
@@ -208,15 +222,14 @@ function createWatchdog(
       if (signal.aborted) return;
 
       if (healthy) {
-        options.logger.info(
-          `OpenCode v2: sem eventos há ${Math.round(inactivityMs / 1000)}s, servidor OK (busy) — aguardando...`,
-        );
+        options.logger.info(formatOpencodeStreamBusyLog(inactivityMs));
         schedule();
         return;
       }
 
       options.logger.error(
-        `OpenCode v2: sem eventos há ${Math.round(inactivityMs / 1000)}s e health probe falhou — encerrando stream`,
+        `OpenCode v2: server gone — no response after ${Math.round(inactivityMs / 1000)}s ` +
+          'without stream events',
       );
       failServerGone();
     } finally {
@@ -233,19 +246,16 @@ async function rejectPermission(
   options: OpencodeV2EventStreamOptions,
   event: OpencodeV2Event,
 ): Promise<void> {
-  const data = event.data ?? {};
-  const requestID = typeof data.id === 'string' ? data.id : undefined;
-  const sessionID = typeof data.sessionID === 'string' ? data.sessionID : options.sessionID;
-  const action = typeof data.action === 'string' ? data.action : 'unknown';
-
-  if (!requestID) {
-    options.logger.warn('[permission] evento sem requestID; ignorado');
+  const reply = buildOpencodeV2PermissionReply(event);
+  if (!reply) {
+    options.logger.warn('[permission] evento sem requestID/sessionID; ignorado');
     return;
   }
 
-  options.logger.info(`[permission] ${action} — auto-reject`);
+  const action = typeof event.data?.action === 'string' ? event.data.action : 'unknown';
+  options.logger.info(`[permission] ${action} — auto-${reply.decision}`);
   try {
-    await options.client.permission.reply({ sessionID, requestID, decision: 'reject' });
+    await options.client.permission.reply(reply);
   } catch (error) {
     options.logger.warn(
       `[permission] falha ao rejeitar: ${error instanceof Error ? error.message : String(error)}`,

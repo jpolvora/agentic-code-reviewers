@@ -1,0 +1,49 @@
+# Test matrix: OpenCode 1.19.x (opencode-ai) vs OpenCode 2.4.x (@opencode/cli).
+# Validates that the unit suite keeps both adapter generations green.
+name: Engine Matrix
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: OpenCode ${{ matrix.opencode }} (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - opencode: '1.19.6'
+            package: opencode-ai
+          - opencode: '2.4.6'
+            package: '@opencode/cli'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - run: npm ci
+
+      - name: Install OpenCode CLI
+        run: npm install -g "${{ matrix.package }}@${{ matrix.opencode }}"
+
+      - name: Print OpenCode CLI versions
+        run: |
+          if command -v opencode >/dev/null 2>&1; then
+            echo "opencode: $(opencode --version)"
+          fi
+          if command -v opencode2 >/dev/null 2>&1; then
+            echo "opencode2: $(opencode2 --version)"
+          fi
+
+      - run: npm test

@@ -1,6 +1,6 @@
 # Execution Paths — Agentic Code Reviewers
 
-> Every way the runner can be invoked: local dry-runs, CI pipelines on Azure DevOps and GitHub (self and consumer repos), the auto-fix loop, the IDE skills, and the engine choice (`cursor-sdk` vs `opencode`).
+> Every way the runner can be invoked: local dry-runs, CI pipelines on Azure DevOps and GitHub (self and consumer repos), the auto-fix loop, the IDE skills, and the three-engine choice (`cursor-sdk`, `opencode` v1, `opencode-v2`).
 >
 > Read [`index.md`](index.md) first for a topic overview. See [`flow-analysis.md`](flow-analysis.md) for the in-process flow.
 
@@ -447,7 +447,15 @@ To reuse an existing `opencode serve` / TUI, point at it with `AGENTIC_CODE_REVI
 
 SSE stream surfaces `[status]`, `[tool]`, `[reasoning]` (when the model emits reasoning parts; `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING`, default ON) and `[assistant]` (`--verbose`, default ON). HTTP timeout aligned to `AGENTIC_CODE_REVIEWERS_TIMEOUT_MS` via `undici.fetch` + `AbortSignal` (`src/engine/opencode/fetch.ts`); timed-out sessions are cleaned up with `cleanupClient` without inheriting the aborted signal. If the first turn returns no usable `text` part (reasoning-only / output length / abort), the runner sends **one** JSON-only follow-up in the same session before failing (see [`faq.md`](faq.md) § OpenCode empty textPart).
 
-Both engines feed the same `config.scoreMin` into the prompt, gate and Safe Outputs.
+### `opencode-v2`
+
+Adapter for the [OpenCode](https://opencode.ai/) 2.x product line via `@opencode/client`, alongside the v1 `opencode` engine. It spawns an **embedded** `opencode serve` (parsed `server listening on <url>` + `server password <token>`, HTTP Basic `opencode:<password>`), creates sessions scoped to `location: { directory }`, reads the final assistant text from `session.context`, and maps `session.*` events to `[status]`, `[tool]`, `[reasoning]`, `[assistant]`. Permission requests (`permission.asked`) are auto-rejected. Default model: `anthropic/claude-sonnet-4-6`; input accepts `provider/model#variant`.
+
+CLI resolution order: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode`, requiring `--version` major ≥ 2. Install with `npm i -g @opencode/cli@2.4.6` (provides `opencode2`); `run.sh` installs `@opencode/cli@latest` only when no matching CLI exists. v1 remains selected by `--engine opencode` with `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
+
+Both OpenCode adapters share the stream watchdog: `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`) is the event-less window before a health probe, and `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`) bounds that probe. A successful probe logs `busy` and keeps waiting; a failed probe aborts with a `server gone` error. `.github/workflows/engine-matrix.yml` exercises the suite against OpenCode `1.19.6` and `2.4.6`.
+
+All three engines feed the same `config.scoreMin` into the prompt, gate and Safe Outputs.
 
 ---
 
@@ -468,6 +476,10 @@ Both engines feed the same `config.scoreMin` into the prompt, gate and Safe Outp
 | `AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH` | `release` | Branch holding compiled artifacts |
 | `AGENTIC_CODE_REVIEWERS_LOCAL` | unset | Switches to local mode |
 | `AGENTIC_CODE_REVIEWERS_USE_TSX` | unset | Forces `tsx` in local mode |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` | `opencode` (major 1) | Pins the v1 CLI for `--engine opencode` |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` | `opencode2` / `opencode` (major ≥ 2) | Pins the v2 CLI for `--engine opencode-v2` |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` | `600000` | Event-less window before the health probe (v1/v2) |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` | `300000` | Health probe timeout (v1/v2) |
 | `OPENCODE_API_KEY` | — | In CI, `run.sh` installs the CLI, writes `auth.json`, exports PATH |
 
 All other arguments (`--dry-run`, `--stack`, `--gh`, `--pr-id`, …) are forwarded to the runner.
