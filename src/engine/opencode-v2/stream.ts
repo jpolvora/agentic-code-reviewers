@@ -269,6 +269,8 @@ export async function runOpencodeV2Stream(
     }
 
     server?.close();
-    await closeAllOpencodeAgents().catch(() => {});
+    if (config.parallelChunks <= 1) {
+      await closeAllOpencodeAgents().catch(() => {});
+    }
   }
 }

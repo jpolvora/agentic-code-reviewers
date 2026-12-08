@@ -449,6 +449,8 @@ export async function runOpencodeStream(
     }
 
     runtime?.close();
-    await closeAllOpencodeAgents().catch(() => {});
+    if (config.parallelChunks <= 1) {
+      await closeAllOpencodeAgents().catch(() => {});
+    }
   }
 }
