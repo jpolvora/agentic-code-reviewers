@@ -57,7 +57,7 @@ Para detalhes arquiteturais e teóricos profundos, consulte a pasta [`docs/`](do
     *   **GitHub:** Anexa um resumo markdown completo da revisão diretamente na página do workflow via `GITHUB_STEP_SUMMARY`.
 *   **📦 Execução Remota via cURL:** Permite rodar o reviewer remotamente baixando apenas o script `run.sh` da branch `release`, dispensando o clone completo do repositório ou a presença de dependências de desenvolvimento.
 *   **🔄 Auto-Fix e ciclo self-healing (GitHub):** Modo `--auto-fix` (ou workflow [`auto-fix.yml`](.github/workflows/auto-fix.yml)) lê threads ativas do bot, aplica correções cirúrgicas via subagentes (`skills/AUTO_FIX.md`), commit (`fix(#N): auto-fix issues from review threads [threadId, ...]`), **build de validação**, resolução de threads, push na branch da PR, e **publica sumário detalhado** (arquivos alterados, threads resolvidas com links) no PR — re-disparando code review. Proteções: build pós-commit, resolução parcial por linha alterada, `MAX_ROUNDS`, concurrency por PR, falha explícita se todos os engines falharem. Requer PAT com push (`AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN`). Detalhes: [`docs/auto-fix.md`](docs/auto-fix.md).
-*   **📏 Limiar de publicação (`score_min`) end-to-end:** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` / `--score-min` (precedência CLI > env > default **6**) controla quais achados viram threads — injetado no prompt, gate TypeScript (`isPublishableReview`) e Safe Outputs (`severity-score`). Mesmo valor para `cursor-sdk` e `opencode`.
+*   **📏 Limiar de publicação (`score_min`) end-to-end:** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` / `--score-min` (precedência CLI > env > default **6**) controla quais achados viram threads — injetado no prompt, gate TypeScript (`isPublishableReview`) e Safe Outputs (`severity-score`). Mesmo valor para `cursor-sdk`, `opencode` e `opencode-v2`.
 *   **🤖 Spec-Driven Workflow (`.agents/skills/` + `.sdw/`):** Skills SDW versionadas neste repositório para especificação, desenvolvimento e entrega autônoma:
     *   **`sdw-rules` / `sdw-router`** — Regras obrigatórias e roteamento de intenção entre todas as skills SDW (autoload).
     *   **`sdw-spec` / `sdw-run` / `sdw-batch`** — Especificações EARS, pipeline de entrega de uma spec e filas de múltiplas specs.
@@ -143,7 +143,7 @@ AGENTIC_CODE_REVIEWERS_MODEL=anthropic/claude-sonnet-4-6
 OPENCODE_API_KEY=sk-...        # CI: run.sh grava auth.json (mesmo fluxo do v1)
 ```
 
-Resolução do binário: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode`, exigindo `--version` major ≥ 2. O `run.sh` loga o caminho e a versão escolhidos e só instala `@opencode/cli@latest` quando nenhum CLI compatível existe. O v1 continua selecionável por `--engine opencode`, usando `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
+Resolução do binário: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode` no PATH → `~/.opencode/bin`, exigindo `--version` major ≥ 2. O `run.sh` loga o caminho e a versão escolhidos e só instala `@opencode/cli@latest` quando nenhum CLI compatível existe. O v1 continua selecionável por `--engine opencode`, usando `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
 
 Eventos SSE mantêm os tags `[status]`, `[tool]`, `[reasoning]` e `[assistant]`; `permission.asked` é rejeitado automaticamente. Modelo no formato `provider/model` ou `provider/model#variant` (default `anthropic/claude-sonnet-4-6`).
 
@@ -192,7 +192,7 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_PORT` | `4096` | Porta preferida (`0` = porta livre). |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_KILL_PORT` | `false` | Mata ocupante da porta preferida. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` | PATH / `~/.opencode/bin` | Caminho do CLI OpenCode 1.x. |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` | `opencode2` / `opencode` (major ≥ 2) | Caminho do CLI OpenCode 2.x. |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` | PATH / `~/.opencode/bin` (`opencode2` / `opencode`, major ≥ 2) | Caminho do CLI OpenCode 2.x. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` | `600000` | Janela sem eventos SSE antes da sonda de saúde (v1/v2). |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` | `300000` | Timeout da sonda de saúde do stream (v1/v2). |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_AGENT` | `explore` | Agente read-only na sessão. |
@@ -253,11 +253,11 @@ npm run review -- [argumentos]
 *   `--stack <NOME>` ou `--stack=<NOME>` : Define a stack tecnológica ativa para o review (`ABP/Angular`, `PHP/Laravel`, `Next.js/React`, `TypeScript`, `Custom`).
 *   `--custom-prompt <VAL>` : Caminho do arquivo ou string de prompt quando a stack é `Custom` (requerido para `--stack=Custom`).
 *   `--include-patterns <VAL>` : Lista separada por vírgulas de padrões glob de inclusão (ex.: `**/*.py,**/*.go`). Sobrescreve o padrão de arquivos a incluir no diff.
-*   `--model <id>` : Modelo LLM — ID Cursor no engine `cursor-sdk` (`composer-2.5`) ou `provider/model` no `opencode` (`opencode-go/deepseek-v4-flash`). Sobrescreve `AGENTIC_CODE_REVIEWERS_MODEL`.
+*   `--model <id>` : Modelo LLM — ID Cursor no engine `cursor-sdk` (`composer-2.5`) ou `provider/model` nos engines `opencode`/`opencode-v2` (`opencode-go/deepseek-v4-flash`). Sobrescreve `AGENTIC_CODE_REVIEWERS_MODEL`.
 *   `--variant <NAME>` ou `--variant=<NAME>` : Variante do modelo / reasoning effort no OpenCode (ex: `none`, `low`, `medium`, `high`, `max`). Sobrescreve `AGENTIC_CODE_REVIEWERS_VARIANT`.
 *   `--engine <name>` : Engine LLM: `cursor-sdk`, `cursor`, `opencode` ou `opencode-v2` (aliases `opencode2`, `opencode-2`). Sobrescreve `AGENTIC_CODE_REVIEWERS_ENGINE`.
-*   `--verbose` / `--quiet` : Controle de logs (`AGENTIC_CODE_REVIEWERS_VERBOSE`). Com `opencode`, `--quiet` desativa stream `[assistant]`.
-*   `--score-min <N>` ou `--score-min=<N>` : Score mínimo (inclusive) para publicar issue como thread (default: `6`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_SCORE_MIN`. **Opcional** — pipelines e scripts existentes que não passam este parâmetro continuam com limiar 6. Injetado no prompt e aplicado pelo gate TypeScript + Safe Outputs (mesmo valor em `cursor-sdk` e `opencode`).
+*   `--verbose` / `--quiet` : Controle de logs (`AGENTIC_CODE_REVIEWERS_VERBOSE`). Com `opencode`/`opencode-v2`, `--quiet` desativa stream `[assistant]`.
+*   `--score-min <N>` ou `--score-min=<N>` : Score mínimo (inclusive) para publicar issue como thread (default: `6`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_SCORE_MIN`. **Opcional** — pipelines e scripts existentes que não passam este parâmetro continuam com limiar 6. Injetado no prompt e aplicado pelo gate TypeScript + Safe Outputs (mesmo valor em `cursor-sdk`, `opencode` e `opencode-v2`).
 *   `--diff-max-bytes <N>` ou `--diff-max-bytes=<N>` : Limite máximo em bytes do git diff embutido no prompt do reviewer (default: `100000` / ~100 KB). Equivalente à variável `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES`. Acima deste limite, arquivos excedentes são omitidos do prompt e inspecionados pelo agente via tools.
 *   `--auto-fix` : Modo correção automática — lê threads ativas do bot, aplica fixes via subagentes, commit/push e resolve threads (requer contexto de PR e token com escrita). Equivalente a `AGENTIC_CODE_REVIEWERS_AUTO_FIX=true`. **Mutuamente exclusivo** com o fluxo de review padrão na mesma invocação.
 
@@ -598,7 +598,7 @@ curl -fsSL https://raw.githubusercontent.com/jpolvora/agentic-code-reviewers/rel
 | Flag / env | Descrição |
 | :--- | :--- |
 | `--local` / `AGENTIC_CODE_REVIEWERS_LOCAL=1` | Modo local (sem clone `release`) |
-| `--engine`, `-e` / `AGENTIC_CODE_REVIEWERS_ENGINE` | `cursor-sdk` (default) ou `opencode` |
+| `--engine`, `-e` / `AGENTIC_CODE_REVIEWERS_ENGINE` | `cursor-sdk` (default), `opencode` ou `opencode-v2` |
 | `AGENTIC_CODE_REVIEWERS_REPO_URL` | URL git do reviewer (modo remoto; só `run.sh`) |
 | `AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH` | Branch dos artefatos (default: `release`; só `run.sh`) |
 | `AGENTIC_CODE_REVIEWERS_USE_TSX=true` | Força `npx tsx src/index.ts` em `--local` |
@@ -702,7 +702,7 @@ npm run review -- --dry-run --engine opencode --model opencode-go/deepseek-v4-fl
 *   `src/index.ts` : Orquestrador principal do fluxo de revisão.
 *   `src/config.ts` : Tratamento de argumentos da CLI e resolução de parâmetros de ambiente.
 *   `src/provider/` : Abstrações e integrações de APIs de plataformas (`github.ts` e `azuredevops.ts`).
-*   `src/engine/` : `ExecutionEngine`, `getEngine()` e adapters `cursor-sdk` (`@cursor/sdk`) e `opencode` (`@opencode-ai/sdk`).
+*   `src/engine/` : `ExecutionEngine`, `getEngine()` e adapters `cursor-sdk` (`@cursor/sdk`), `opencode` (`@opencode-ai/sdk`) e `opencode-v2` (`@opencode/client`).
 *   `src/agent/` : Montagem do prompt (`prompt.ts`) e orquestração da chamada ao engine (`runner.ts`).
 *   `src/ado/` : Gate (`review-validation.ts`, `safe-outputs.ts`), rodadas, formatação de threads e helpers ADO.
 *   `src/orchestrator/` : Paralelismo in-process (`parallel-runner.ts`), merge (`merge-reviews.ts`), meta-reviewer e **auto-fix** (`autofix-runner.ts` — inclui sumário detalhado pós-push).

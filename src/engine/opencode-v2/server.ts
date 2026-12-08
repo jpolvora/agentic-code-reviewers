@@ -28,8 +28,12 @@ export type EmbeddedOpencodeV2Server = {
 const DEFAULT_PORT = 4096;
 /** Portas sequenciais após a preferida antes de tentar uma porta efêmera. */
 const PORT_ATTEMPTS = 10;
-const OPENCODE_V2_INSTALL_BIN = path.join(os.homedir(), '.opencode', 'bin');
 const OPENCODE_V2_FALLBACKS = ['opencode2', 'opencode'] as const;
+
+/** Diretório default do instalador oficial; resolvido por chamada para isolar `HOME` em testes. */
+function opencodeV2InstallBin(): string {
+  return path.join(os.homedir(), '.opencode', 'bin');
+}
 
 function stopProcess(proc: ChildProcess): void {
   if (proc.exitCode !== null || proc.signalCode !== null) return;
@@ -84,10 +88,12 @@ export function buildOpencodeV2AuthHeader(password: string): string {
 }
 
 export function formatOpencodeV2NotFoundError(): string {
+  const installBin = opencodeV2InstallBin();
   return (
-    `CLI OpenCode 2 não encontrado. Defina ${ENV.OPENCODE_V2_BIN} apontando para o binário opencode2 ` +
-    `(install padrão: ${OPENCODE_V2_INSTALL_BIN}) ou instale via curl -fsSL https://opencode.ai/install | bash. ` +
-    `Ordem de resolução: ${ENV.OPENCODE_V2_BIN}, ${OPENCODE_V2_FALLBACKS.join(', ')}.`
+    `CLI OpenCode 2 não encontrado no PATH nem em ${installBin}. ` +
+    `Defina ${ENV.OPENCODE_V2_BIN} apontando para o binário opencode2 ` +
+    `ou instale via npm i -g @opencode/cli@latest (alternativa: opencode upgrade). ` +
+    `Ordem de resolução: ${ENV.OPENCODE_V2_BIN}, ${OPENCODE_V2_FALLBACKS.join(', ')} no PATH, depois em ${installBin}.`
   );
 }
 
@@ -109,12 +115,12 @@ function formatOpencodeV2VersionError(rejected: string[]): string {
   return (
     `OpenCode 2 CLI rejected: ${rejected.join(', ')}. ` +
     `"--version" must report major >= 2. ` +
-    `Set ${ENV.OPENCODE_V2_BIN} to an OpenCode 2.x binary (default install: ${OPENCODE_V2_INSTALL_BIN}) ` +
-    `or install with npm i -g @opencode/cli@2.4.6.`
+    `Set ${ENV.OPENCODE_V2_BIN} to an OpenCode 2.x binary, or install with npm i -g @opencode/cli@latest ` +
+    `(opencode2 on PATH or in ${opencodeV2InstallBin()}).`
   );
 }
 
-/** Resolve o executável do OpenCode 2 (env, `opencode2`, depois `opencode`), exigindo major >= 2. */
+/** Resolve o executável do OpenCode 2 (env, PATH, install padrão), exigindo major >= 2. */
 export function resolveOpencodeV2Binary(explicit?: string): string {
   const fromEnv = explicit?.trim() || env.opencodeV2Bin()?.trim();
   const rejected = new Set<string>();
@@ -133,6 +139,13 @@ export function resolveOpencodeV2Binary(explicit?: string): string {
     const which = spawnSync(whichCmd, [name], { encoding: 'utf8', windowsHide: true });
     const resolved = which.status === 0 ? which.stdout?.trim().split(/\r?\n/)[0]?.trim() : undefined;
     if (resolved && accept(resolved)) return resolved;
+  }
+
+  const installBin = opencodeV2InstallBin();
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  for (const name of OPENCODE_V2_FALLBACKS) {
+    const installed = path.join(installBin, `${name}${suffix}`);
+    if (fs.existsSync(installed) && accept(installed)) return installed;
   }
 
   if (rejected.size > 0) throw new Error(formatOpencodeV2VersionError([...rejected]));

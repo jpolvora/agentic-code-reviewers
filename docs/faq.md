@@ -36,7 +36,7 @@
 
 ### What is Agentic Code Reviewers?
 
-**Answer:** A pluggable, extensible **multi-agent code reviewer** for Pull Requests on **Azure DevOps** and **GitHub**. It orchestrates agentic engines (`cursor-sdk`, `opencode`, extensible via `ExecutionEngine`) over the diff, applies project rules (`AGENTS.md`, `.cursor/rules/`, code-review skill) and **publishes threads** on the PR. **It does not modify code.** Fork it, add your engine or provider, review and open a PR.
+**Answer:** A pluggable, extensible **multi-agent code reviewer** for Pull Requests on **Azure DevOps** and **GitHub**. It orchestrates agentic engines (`cursor-sdk`, `opencode`, `opencode-v2`, extensible via `ExecutionEngine`) over the diff, applies project rules (`AGENTS.md`, `.cursor/rules/`, code-review skill) and **publishes threads** on the PR. **It does not modify code.** Fork it, add your engine or provider, review and open a PR.
 
 *Evidence:* `README.md`; `src/index.ts`.
 
@@ -105,7 +105,7 @@ flowchart TD
 | 4 | [§6](#6-pre-mapped-rules) | Pre-maps `.cursor/rules/*.mdc` | `src/project/rules-map.ts` |
 | 5 | [**§7**](#7-user-story-task-and-ado-context) | **Work items (US/Task), PR description, threads** | `work-items.ts`, `pull-request.ts`, `review-context.ts` |
 | 6 | [§8](#8-prompt-assembly-system_prompt-vs-runtime) | Builds single prompt, calls agent | `src/agent/prompt.ts` |
-| 7 | [§9–§10](#9-execution-engine) | Execution engine (cursor-sdk / opencode) runs the phases | `runner.ts`, `engine/` |
+| 7 | [§9–§10](#9-execution-engine) | Execution engine (cursor-sdk / opencode / opencode-v2) runs the phases | `runner.ts`, `engine/` |
 | 8 | [§12](#12-json-response-and-parser) | Extracts JSON; filters score ≥ AGENTIC_CODE_REVIEWERS_SCORE_MIN (default 6) | `parser/`, `post-comments.ts` |
 | 9 | [§13](#13-round-budget-and-escalation) | Escalation (optional) | `round-state.ts` |
 | 10 | [§14](#14-posting-to-azure-devops) | Resolves threads → posts new → summary | `post-comments.ts` |

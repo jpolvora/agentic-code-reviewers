@@ -13,6 +13,7 @@ import {
 import {
   buildOpencodeV2AuthHeader,
   createEmbeddedOpencodeV2Server,
+  formatOpencodeV2NotFoundError,
   parseOpencodeV2ServerListenUrl,
   parseOpencodeV2ServerPassword,
 } from '../src/engine/opencode-v2/server.js';
@@ -111,6 +112,25 @@ describe('opencode-v2 server bootstrap', () => {
   });
 
   it(
+    'formats the not-found error with the v2 installer and install dir',
+    { skip: process.platform === 'win32' },
+    () => {
+      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-home-'));
+      try {
+        setEnv('HOME', homeDir);
+        const message = formatOpencodeV2NotFoundError();
+
+        assert.match(message, /@opencode\/cli/);
+        assert.match(message, /opencode2/);
+        assert.ok(message.includes(path.join(homeDir, '.opencode', 'bin')), message);
+        assert.doesNotMatch(message, /opencode\.ai\/install/);
+      } finally {
+        fs.rmSync(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
     'spawns the serve command and exposes the parsed url and password',
     { skip: process.platform === 'win32' },
     async () => {
@@ -127,7 +147,7 @@ describe('opencode-v2 server bootstrap', () => {
           `printf '%s\\n' "$@" > "${argsFile}"`,
           `echo "server listening on ${url}"`,
           'echo "server password s3cret-token"',
-          'sleep 30',
+          'exec sleep 30',
         ].join('\n'),
       );
       fs.chmodSync(binary, 0o755);
@@ -164,6 +184,7 @@ describe('opencode-v2 server bootstrap', () => {
       try {
         writeFakeBinary(tempDir, 'opencode2', ['echo "1.19.6"', 'exit 0']);
         writeFakeBinary(tempDir, 'opencode', ['echo "1.19.6"', 'exit 0']);
+        setEnv('HOME', tempDir);
         setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', undefined);
         setEnv('PATH', `${tempDir}${path.delimiter}${process.env.PATH ?? ''}`);
 
@@ -186,6 +207,52 @@ describe('opencode-v2 server bootstrap', () => {
   );
 
   it(
+    'falls back to the ~/.opencode/bin install dir when PATH has no v2 CLI',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-install-'));
+      const installBin = path.join(tempDir, '.opencode', 'bin');
+      const pathDir = path.join(tempDir, 'path');
+      const resolvedFile = path.join(tempDir, 'resolved.txt');
+      const url = 'http://127.0.0.1:43121';
+      let server: StartedServer | undefined;
+      try {
+        fs.mkdirSync(installBin, { recursive: true });
+        fs.mkdirSync(pathDir, { recursive: true });
+        writeFakeBinary(pathDir, 'which', ['exit 1']);
+        writeFakeBinary(installBin, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `printf '%s' "$0" > "${resolvedFile}"`,
+          `echo "server listening on ${url}"`,
+          'echo "server password install-token"',
+          'exec /bin/sleep 30',
+        ]);
+        setEnv('HOME', tempDir);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', undefined);
+        setEnv('PATH', pathDir);
+
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 10_000,
+        });
+
+        assert.equal(server.url, url);
+        assert.equal(server.port, 43121);
+        assert.equal(server.password, 'install-token');
+        assert.equal(
+          fs.readFileSync(resolvedFile, 'utf8'),
+          path.join(installBin, 'opencode2'),
+          'must start the CLI from the install dir',
+        );
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
     'skips an incompatible explicit binary and uses a v2 fallback on PATH',
     { skip: process.platform === 'win32' },
     async () => {
@@ -198,7 +265,7 @@ describe('opencode-v2 server bootstrap', () => {
           'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
           `echo "server listening on ${url}"`,
           'echo "server password fallback-token"',
-          'sleep 30',
+          'exec sleep 30',
         ]);
         setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', v1);
         setEnv('PATH', `${tempDir}${path.delimiter}${process.env.PATH ?? ''}`);
@@ -245,7 +312,7 @@ describe('opencode-v2 server bootstrap', () => {
           `echo $$ > "${pidFile}"`,
           'echo "server listening on http://127.0.0.1:4097"',
           'echo "server password collision-token"',
-          'sleep 30',
+          'exec sleep 30',
         ]);
         setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
 
