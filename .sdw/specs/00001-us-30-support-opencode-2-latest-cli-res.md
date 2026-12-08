@@ -5,7 +5,7 @@ title: "Add OpenCode 2 engine adapter alongside OpenCode 1"
 source: github
 type: feature
 priority: high
-status: ready-to-implement
+status: implemented
 specDate: 2026-12-08
 ---
 # Specification — Add OpenCode 2 engine adapter alongside OpenCode 1

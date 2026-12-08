@@ -12,3 +12,4 @@ Central repository index tracking specification lifecycle states, metadata, and 
 
 | Prefix | Slug | Title | Status | Priority | Source | Spec Date | Validation | Archival Date |
 |---|---|---|---|---|---|---|---|---|
+| 00001 | 00001-us-30-support-opencode-2-latest-cli-res | Add OpenCode 2 engine adapter alongside OpenCode 1 | completed | high | github | 2026-12-08 | PASS | - |
