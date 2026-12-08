@@ -26,6 +26,8 @@ export type EmbeddedOpencodeV2Server = {
 };
 
 const DEFAULT_PORT = 4096;
+/** Portas sequenciais após a preferida antes de tentar uma porta efêmera. */
+const PORT_ATTEMPTS = 10;
 const OPENCODE_V2_INSTALL_BIN = path.join(os.homedir(), '.opencode', 'bin');
 const OPENCODE_V2_FALLBACKS = ['opencode2', 'opencode'] as const;
 
@@ -104,17 +106,21 @@ export function resolveOpencodeV2Binary(explicit?: string): string {
   return fromEnv || 'opencode2';
 }
 
-/**
- * Sobe `opencode serve` (v2) e aguarda a URL e a senha do servidor.
- * Rejeita em exit/timeout com o output acumulado do processo.
- */
-export async function createEmbeddedOpencodeV2Server(
-  options: EmbeddedOpencodeV2ServerOptions = {},
-): Promise<EmbeddedOpencodeV2Server> {
-  const hostname = options.hostname ?? '127.0.0.1';
-  const port = options.port ?? DEFAULT_PORT;
+type StartedOpencodeV2Server = {
+  proc: ChildProcess;
+  url: string;
+  password: string;
+  removeAbort(): void;
+};
+
+/** Uma única tentativa de spawn em uma porta; rejeita no exit/timeout com o output acumulado. */
+async function startOnPort(
+  binary: string,
+  hostname: string,
+  port: number,
+  options: EmbeddedOpencodeV2ServerOptions,
+): Promise<StartedOpencodeV2Server> {
   const timeout = options.timeout ?? 30_000;
-  const binary = resolveOpencodeV2Binary();
 
   const args = ['serve', `--hostname=${hostname}`, `--port=${port}`];
   if (options.config?.logLevel) {
@@ -130,7 +136,6 @@ export async function createEmbeddedOpencodeV2Server(
   });
 
   let removeAbort = () => {};
-  let onAbort = () => {};
 
   const waitForReady = new Promise<{ url: string; password: string }>((resolve, reject) => {
     let output = '';
@@ -180,7 +185,7 @@ export async function createEmbeddedOpencodeV2Server(
       fail(error);
     });
 
-    onAbort = () => {
+    const onAbort = () => {
       stopProcess(proc);
       const reason = options.signal?.reason;
       fail(reason instanceof Error ? reason : new Error('OpenCode 2 server startup aborted'));
@@ -191,30 +196,95 @@ export async function createEmbeddedOpencodeV2Server(
     removeAbort = () => options.signal?.removeEventListener('abort', onAbort);
   });
 
-  let ready: { url: string; password: string };
   try {
-    ready = await waitForReady;
+    const ready = await waitForReady;
+    return { proc, ...ready, removeAbort: () => removeAbort() };
   } catch (error) {
     removeAbort();
     proc.stdout?.destroy();
     proc.stderr?.destroy();
     throw error;
   }
+}
 
-  if (options.logServerOutput && options.logger) {
-    pipeServerLines(proc.stdout, 'info', options.logger);
-    pipeServerLines(proc.stderr, 'warn', options.logger);
+function isPortCollisionError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /ServeError|EADDRINUSE|address already in use|is port .* in use/i.test(message);
+}
+
+/**
+ * Sobe `opencode serve` (v2) e aguarda a URL e a senha do servidor.
+ * Tenta a porta preferida, portas sequenciais e por fim uma porta efêmera (0),
+ * repetindo apenas em falhas de colisão de porta. Rejeita outras falhas de imediato.
+ */
+export async function createEmbeddedOpencodeV2Server(
+  options: EmbeddedOpencodeV2ServerOptions = {},
+): Promise<EmbeddedOpencodeV2Server> {
+  const hostname = options.hostname ?? '127.0.0.1';
+  const preferredPort = options.port ?? DEFAULT_PORT;
+  const binary = resolveOpencodeV2Binary();
+
+  const ports: number[] = [];
+  if (preferredPort > 0) {
+    for (let offset = 0; offset <= PORT_ATTEMPTS; offset++) {
+      ports.push(preferredPort + offset);
+    }
+  }
+  ports.push(0);
+
+  let lastError: Error | undefined;
+
+  for (let index = 0; index < ports.length; index++) {
+    const port = ports[index]!;
+
+    if (options.signal?.aborted) {
+      const reason = options.signal.reason;
+      throw reason instanceof Error ? reason : new Error('OpenCode 2 server startup aborted');
+    }
+
+    try {
+      const started = await startOnPort(binary, hostname, port, options);
+
+      if (preferredPort > 0 && port !== preferredPort) {
+        options.logger?.warn(
+          `OpenCode v2: porta preferida ${preferredPort} indisponível; servidor embutido em ${started.url}`,
+        );
+      }
+
+      if (options.logServerOutput && options.logger) {
+        pipeServerLines(started.proc.stdout, 'info', options.logger);
+        pipeServerLines(started.proc.stderr, 'warn', options.logger);
+      }
+
+      return {
+        url: started.url,
+        port: parseUrlPort(started.url),
+        password: started.password,
+        close() {
+          started.removeAbort();
+          stopProcess(started.proc);
+          started.proc.stdout?.destroy();
+          started.proc.stderr?.destroy();
+        },
+      };
+    } catch (error) {
+      if (!isPortCollisionError(error)) throw error;
+
+      lastError = error instanceof Error ? error : new Error(String(error));
+      const next = ports[index + 1];
+      if (next !== undefined) {
+        options.logger?.warn(
+          `OpenCode v2: porta ${port} indisponível; tentando ${
+            next === 0 ? 'porta efêmera' : `porta ${next}`
+          }...`,
+        );
+      }
+    }
   }
 
-  return {
-    url: ready.url,
-    port: parseUrlPort(ready.url),
-    password: ready.password,
-    close() {
-      removeAbort();
-      stopProcess(proc);
-      proc.stdout?.destroy();
-      proc.stderr?.destroy();
-    },
-  };
+  throw new Error(
+    `Não foi possível iniciar servidor OpenCode 2 embutido em ${hostname}: ${
+      lastError?.message ?? 'todas as portas falharam'
+    }`,
+  );
 }

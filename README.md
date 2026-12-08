@@ -147,7 +147,9 @@ Resolução do binário: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2
 
 Eventos SSE mantêm os tags `[status]`, `[tool]`, `[reasoning]` e `[assistant]`; `permission.asked` é rejeitado automaticamente. Modelo no formato `provider/model` ou `provider/model#variant` (default `anthropic/claude-sonnet-4-6`).
 
-Limitações: credenciais `opencode-go` não são migradas automaticamente para o storage v2 (configure `auth.json` ou `OPENCODE_API_KEY`); servidor externo via `AGENTIC_CODE_REVIEWERS_OPENCODE_URL` precisa falar o contrato v2; `opencode-v2` não reutiliza a config embutida do v1.
+Porta preferida `4096`; se ocupada, tenta portas sequenciais e por fim uma porta efêmera (`AGENTIC_CODE_REVIEWERS_OPENCODE_PORT=0` = só efêmera).
+
+Limitações: credenciais `opencode-go` não são migradas automaticamente para o storage v2 (configure `auth.json` ou `OPENCODE_API_KEY`); `opencode-v2` sempre sobe um servidor embutido e ignora `AGENTIC_CODE_REVIEWERS_OPENCODE_URL`; `opencode-v2` não reutiliza a config embutida do v1.
 
 ---
 
@@ -172,7 +174,7 @@ cp .env.example .env
 | `AGENTIC_CODE_REVIEWERS_ENGINE` | `cursor-sdk` | Engine LLM: `cursor-sdk`, `opencode` ou `opencode-v2`. |
 | `AGENTIC_CODE_REVIEWERS_MODEL` | por engine | **`cursor-sdk`:** ID do catálogo live da conta (`Cursor.models.list()`, validado em runtime). **`opencode` / `opencode-v2`:** `provider/model` (v2 aceita `#variant`). |
 | `AGENTIC_CODE_REVIEWERS_VARIANT` | — | Variante do modelo / reasoning effort (`none`, `low`, `medium`, `high`, `max` no OpenCode). |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_URL` | — | Servidor OpenCode **externo**. Omitir = embutido (padrão). |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_URL` | — | Servidor OpenCode **externo** (apenas engine `opencode` v1). Omitir = embutido (padrão). Ignorado por `opencode-v2`, que sempre sobe servidor embutido. |
 | `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` | — | PAT ADO para testes locais. |
 | `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | Token GitHub (`sdw-ship-pr`, publicação, **resolver threads**). Fallback: `GITHUB_TOKEN`, `GH_TOKEN`. Em CI, `github.token` publica comentários mas **não** fecha threads — veja [Resolução de threads](#resolução-automática-de-threads-github). |
 | `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH` | `refs/heads/master` | Branch de comparação do diff. |
