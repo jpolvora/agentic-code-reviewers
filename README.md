@@ -107,7 +107,7 @@ AGENTIC_CODE_REVIEWERS_ENGINE=opencode
 AGENTIC_CODE_REVIEWERS_MODEL=opencode-go/deepseek-v4-flash
 OPENCODE_API_KEY=sk-...                    # CI: run.sh grava auth.json (não lido por env.ts)
 # opcional: AGENTIC_CODE_REVIEWERS_OPENCODE_HOSTNAME, _PORT (4096 | 0), _AGENT, _BIN
-# AGENTIC_CODE_REVIEWERS_OPENCODE_KILL_PORT=false
+# AGENTIC_CODE_REVIEWERS_OPENCODE_KILL_PORT=false   # v1 only
 # AGENTIC_CODE_REVIEWERS_OPENCODE_SERVER_LOG=true
 # AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL=DEBUG
 ```
@@ -190,7 +190,7 @@ Defaults sensatos — omita salvo necessidade explícita.
 | :--- | :--- | :--- |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_HOSTNAME` | `127.0.0.1` | Host do servidor embutido. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_PORT` | `4096` | Porta preferida (`0` = porta livre). |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_KILL_PORT` | `false` | Mata ocupante da porta preferida. |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_KILL_PORT` | `false` | (v1 only) Mata ocupante da porta preferida; v2 tenta portas sequenciais e depois uma efêmera. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` | PATH / `~/.opencode/bin` | Caminho do CLI OpenCode 1.x. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` | PATH / `~/.opencode/bin` (`opencode2` / `opencode`, major ≥ 2) | Caminho do CLI OpenCode 2.x. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` | `600000` | Janela sem eventos SSE antes da sonda de saúde (v1/v2). |

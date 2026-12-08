@@ -16,6 +16,7 @@ import {
   formatOpencodeV2NotFoundError,
   parseOpencodeV2ServerListenUrl,
   parseOpencodeV2ServerPassword,
+  redactOpencodeV2ServerLogLine,
 } from '../src/engine/opencode-v2/server.js';
 import {
   DEFAULT_OPENCODE_V2_LOG_LEVEL,
@@ -27,6 +28,7 @@ import {
   buildOpencodeV2SessionPromptInput,
   resolveOpencodeV2AssistantTurn,
 } from '../src/engine/opencode-v2/session.js';
+import { formatTerminalFailure } from '../src/engine/opencode-v2/stream.js';
 import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
 
 const savedEnv = new Map<string, string | undefined>();
@@ -109,6 +111,15 @@ describe('opencode-v2 server bootstrap', () => {
   it('builds the HTTP Basic header for opencode:<password>', () => {
     const expected = `Basic ${Buffer.from('opencode:s3cret-token').toString('base64')}`;
     assert.equal(buildOpencodeV2AuthHeader('s3cret-token'), expected);
+  });
+
+  it('redacts the server password from captured log lines', () => {
+    const redacted = redactOpencodeV2ServerLogLine(
+      '  2026-01-01 INFO server password s3cret-token  ',
+    );
+
+    assert.equal(redacted, '2026-01-01 INFO server password ***');
+    assert.doesNotMatch(redacted, /s3cret-token/);
   });
 
   it(
@@ -497,6 +508,30 @@ describe('opencode-v2 session contract', () => {
     assert.deepEqual(input.model, { providerID: 'anthropic', id: 'claude-sonnet-4-6' });
   });
 
+  it('includes a trimmed agent in the session input when provided', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'anthropic/claude-sonnet-4-6',
+      agent: '  explore  ',
+    });
+
+    assert.equal(input.agent, 'explore');
+  });
+
+  it('omits the agent when it is absent or blank', () => {
+    for (const agent of [undefined, '', '   ']) {
+      const input = buildOpencodeV2SessionCreateInput({
+        title: 'PR review',
+        directory: '/repo',
+        model: 'anthropic/claude-sonnet-4-6',
+        agent,
+      });
+
+      assert.equal('agent' in input, false, String(agent));
+    }
+  });
+
   it('builds the v2 session prompt input', () => {
     assert.deepEqual(buildOpencodeV2SessionPromptInput('ses_123', 'Review this PR'), {
       sessionID: 'ses_123',
@@ -543,6 +578,35 @@ describe('opencode-v2 session contract', () => {
 
   it('throws when the context has no assistant message', () => {
     assert.throws(() => resolveOpencodeV2AssistantTurn([]), /assistant/i);
+  });
+
+  it('throws with the provider error type and message from the assistant message', () => {
+    assert.throws(
+      () =>
+        resolveOpencodeV2AssistantTurn([
+          {
+            type: 'assistant',
+            id: 'assistant-1',
+            error: { type: 'provider_error', message: 'rate limited' },
+          },
+        ]),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /provider_error/);
+        assert.match(error.message, /rate limited/);
+        return true;
+      },
+    );
+  });
+
+  it('throws when the assistant message finished with an error but has no error object', () => {
+    assert.throws(
+      () =>
+        resolveOpencodeV2AssistantTurn([
+          { type: 'assistant', id: 'assistant-1', finish: 'error' },
+        ]),
+      /assistant error: error — no detail/,
+    );
   });
 });
 
@@ -614,5 +678,28 @@ describe('opencode-v2 event mapping', () => {
     assert.equal(mapOpencodeV2Event({ type: 'session.created', data: { sessionID: 'ses_1' } }), undefined);
     assert.equal(mapOpencodeV2Event({ type: 'server.connected' }), undefined);
     assert.equal(mapOpencodeV2Event(undefined), undefined);
+  });
+});
+
+describe('opencode-v2 terminal failures', () => {
+  it('formats an interrupted execution with the event reason', () => {
+    const message = formatTerminalFailure({
+      type: 'session.execution.interrupted',
+      data: { reason: 'user cancelled' },
+    });
+
+    assert.match(message, /interrompida/i);
+    assert.match(message, /user cancelled/);
+  });
+
+  it('formats a failed execution with the error type and message', () => {
+    const message = formatTerminalFailure({
+      type: 'session.execution.failed',
+      data: { error: { type: 'provider_error', message: 'rate limited' } },
+    });
+
+    assert.match(message, /falhou/i);
+    assert.match(message, /provider_error/);
+    assert.match(message, /rate limited/);
   });
 });

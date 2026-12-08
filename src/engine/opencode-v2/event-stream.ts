@@ -32,6 +32,14 @@ const TERMINAL_EVENT_TYPES = new Set([
   'session.execution.interrupted',
 ]);
 
+/** The SSE iterator ended after `ready` without a terminal event. */
+export class OpencodeV2StreamEndedError extends Error {
+  constructor(message = 'OpenCode v2 event stream ended before a terminal event') {
+    super(message);
+    this.name = 'OpencodeV2StreamEndedError';
+  }
+}
+
 function readEvent(raw: unknown): OpencodeV2Event | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const event = raw as Record<string, unknown>;
@@ -271,6 +279,7 @@ export async function consumeOpencodeV2EventStream(
   const watchdog = createWatchdog(options, abort, signal);
   const streamState: StreamState = { last: 'other' };
   let ready = false;
+  let terminalSeen = false;
 
   try {
     const events = options.client.event.subscribe({
@@ -304,6 +313,7 @@ export async function consumeOpencodeV2EventStream(
       if (!belongsToSession(event, options.sessionID)) continue;
 
       if (TERMINAL_EVENT_TYPES.has(event.type)) {
+        terminalSeen = true;
         options.onTerminal?.(event);
       }
 
@@ -322,11 +332,16 @@ export async function consumeOpencodeV2EventStream(
       options.logger.info(`${entry.tag} ${entry.message}`);
     }
 
-    if (!signal.aborted) {
-      options.logger.warn('OpenCode v2 event stream encerrado pelo servidor');
+    if (!signal.aborted && ready && !terminalSeen) {
+      const error = new OpencodeV2StreamEndedError();
+      options.logger.error(error.message);
+      options.fatalAbort?.abort(error);
+      throw error;
     }
     if (!ready) {
-      options.onStartupError?.(new Error('OpenCode v2 event stream encerrado antes do primeiro evento'));
+      options.onStartupError?.(
+        new Error('OpenCode v2 event stream ended before the first event'),
+      );
     }
 
     const reason = abort.signal.reason;
@@ -359,6 +374,7 @@ export function startOpencodeV2EventStream(
     : controller.signal;
 
   let settled = false;
+  let readySeen = false;
   let resolveReady!: () => void;
   let rejectReady!: (error: unknown) => void;
   const ready = new Promise<void>((resolve, reject) => {
@@ -380,23 +396,27 @@ export function startOpencodeV2EventStream(
   const task = consumeOpencodeV2EventStream({
     ...options,
     signal: linkedSignal,
-    onReady: () => settle(),
+    onReady: () => {
+      readySeen = true;
+      settle();
+    },
     onStartupError: (error) => settle(error),
     onTerminal: options.onTerminal,
   }).catch((error) => {
     settle(error);
     if (controller.signal.aborted) return;
 
+    const message = error instanceof Error ? error.message : String(error);
+
     if (error instanceof OpencodeV2StreamInactivityError) {
-      options.logger.error(error.message);
+      options.logger.error(message);
       options.fatalAbort?.abort(error);
       return;
     }
 
-    if (linkedSignal.aborted) return;
-    options.logger.warn(
-      `OpenCode v2 event stream encerrado: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    if (linkedSignal.aborted || !readySeen) return;
+    options.logger.error(`OpenCode v2 event stream ended: ${message}`);
+    options.fatalAbort?.abort(error);
   });
 
   return {

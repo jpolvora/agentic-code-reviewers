@@ -63,7 +63,7 @@ function resolvePort(): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_PORT;
 }
 
-function formatTerminalFailure(event: OpencodeV2Event): string {
+export function formatTerminalFailure(event: OpencodeV2Event): string {
   if (event.type === 'session.execution.interrupted') {
     const reason = event.data?.reason;
     const detail = typeof reason === 'string' && reason ? reason : 'sem detalhe';

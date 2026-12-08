@@ -9,8 +9,10 @@ import {
   resolveStreamProbeMs,
 } from '../src/engine/stream-watchdog.js';
 import {
+  OpencodeV2StreamEndedError,
   OpencodeV2StreamInactivityError,
   consumeOpencodeV2EventStream,
+  startOpencodeV2EventStream,
 } from '../src/engine/opencode-v2/event-stream.js';
 
 const INACTIVITY_ENV = 'AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS';
@@ -74,6 +76,18 @@ function silentEventStream(signal: AbortSignal): AsyncIterable<never> {
         }
         signal.addEventListener('abort', () => resolve(), { once: true });
       });
+    },
+  };
+}
+
+/** Async iterable that yields the provided events and then ends or throws. */
+function finiteEventStream(events: unknown[], error?: Error): AsyncIterable<unknown> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const event of events) {
+        yield event;
+      }
+      if (error) throw error;
     },
   };
 }
@@ -224,5 +238,70 @@ describe('v2 stream watchdog behavior (fake client, short windows)', () => {
     );
 
     assert.equal(fatalAbort.signal.aborted, true);
+  });
+
+  it(
+    'rejects and aborts fatalAbort when the stream ends after ready without a terminal event',
+    { timeout: 5_000 },
+    async () => {
+      const { logger } = createLoggerStub();
+      const fatalAbort = new AbortController();
+
+      const client = {
+        event: {
+          subscribe: () => finiteEventStream([{ type: 'server.connected' }]),
+        },
+      };
+
+      await assert.rejects(
+        consumeOpencodeV2EventStream({
+          client: client as never,
+          sessionID: 'ses_1',
+          directory: '/repo',
+          logger: logger as never,
+          signal: new AbortController().signal,
+          verbose: true,
+          streamInactivityMs: 60_000,
+          fatalAbort,
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof OpencodeV2StreamEndedError);
+          assert.match((error as Error).message, /before a terminal event/i);
+          return true;
+        },
+      );
+
+      assert.equal(fatalAbort.signal.aborted, true);
+    },
+  );
+
+  it('rejects and aborts fatalAbort when the stream throws after ready', { timeout: 5_000 }, async () => {
+    const { logger } = createLoggerStub();
+    const client = {
+      event: {
+        subscribe: () =>
+          finiteEventStream([{ type: 'server.connected' }], new Error('ECONNRESET')),
+      },
+    };
+
+    const options = {
+      client: client as never,
+      sessionID: 'ses_1',
+      directory: '/repo',
+      logger: logger as never,
+      signal: new AbortController().signal,
+      verbose: true,
+      streamInactivityMs: 60_000,
+    };
+
+    await assert.rejects(consumeOpencodeV2EventStream({ ...options }), /ECONNRESET/);
+
+    const fatalAbort = new AbortController();
+    const handle = startOpencodeV2EventStream({ ...options, fatalAbort });
+    await handle.ready;
+    await waitFor(() => fatalAbort.signal.aborted, 1_000);
+
+    assert.equal(fatalAbort.signal.aborted, true);
+    assert.match(String((fatalAbort.signal.reason as Error).message), /ECONNRESET/);
   });
 });

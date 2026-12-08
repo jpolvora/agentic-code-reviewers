@@ -578,7 +578,7 @@ AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_T
 
 ### OpenCode stops after `Session created` with no progress
 
-1. Confirm `opencode` is in `PATH` and credentials (`auth.json` or `OPENCODE_API_KEY`) exist.
+1. Confirm `opencode` is in `PATH` and credentials (`auth.json` or `OPENCODE_API_KEY`) exist. For `opencode-v2`, confirm `opencode2` (or `opencode` major ≥ 2) is in `PATH` or `~/.opencode/bin`.
 2. Enable logs: `AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL=DEBUG` (v1 default; `info` on v2).
 3. Verify the preferred port is free, or use `AGENTIC_CODE_REVIEWERS_OPENCODE_PORT=0` or let the runner pick a free port automatically.
 4. In non-interactive CI, do **not** use `ask` permissions — the runner denies automatically in the embedded config.

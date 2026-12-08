@@ -49,7 +49,7 @@ bash run.sh --local --dry-run --gh --pr-id 42 --source-branch feat/x --target-br
 
 **Behavior:** uses the current branch as source; diff is `target...HEAD` (plus uncommitted if `--include-uncommitted`). No HTTP calls unless you pass `--pr-id` + provider context. Exit `0` unless fatal.
 
-**Requirements:** `CURSOR_API_KEY` (`cursor-sdk`) or `OPENCODE_API_KEY`/`auth.json` (`opencode`). Optional `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` for ADO context tests.
+**Requirements:** `CURSOR_API_KEY` (`cursor-sdk`) or `OPENCODE_API_KEY`/`auth.json` (`opencode`/`opencode-v2`). Optional `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` for ADO context tests.
 
 **Seed E2E:** `npm run test:seed` — installs defect fixtures, runs dry-run, validates detection against [`SEED-ISSUES.md`](../SEED-ISSUES.md), uninstalls. See [`index.md`](index.md) § 11.
 
@@ -451,7 +451,7 @@ SSE stream surfaces `[status]`, `[tool]`, `[reasoning]` (when the model emits re
 
 Adapter for the [OpenCode](https://opencode.ai/) 2.x product line via `@opencode/client`, alongside the v1 `opencode` engine. It spawns an **embedded** `opencode serve` (parsed `server listening on <url>` + `server password <token>`, HTTP Basic `opencode:<password>`), creates sessions scoped to `location: { directory }`, reads the final assistant text from `session.context`, and maps `session.*` events to `[status]`, `[tool]`, `[reasoning]`, `[assistant]`. Permission requests (`permission.asked`) are auto-rejected. Default model: `anthropic/claude-sonnet-4-6`; input accepts `provider/model#variant`.
 
-CLI resolution order: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode`, requiring `--version` major ≥ 2. Install with `npm i -g @opencode/cli@2.4.6` (provides `opencode2`); `run.sh` installs `@opencode/cli@latest` only when no matching CLI exists. v1 remains selected by `--engine opencode` with `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
+CLI resolution order: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode` no PATH → `~/.opencode/bin`, requiring `--version` major ≥ 2. Install with `npm i -g @opencode/cli@2.4.6` (provides `opencode2`); `run.sh` installs `@opencode/cli@latest` only when no matching CLI exists. v1 remains selected by `--engine opencode` with `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
 
 Both OpenCode adapters share the stream watchdog: `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`) is the event-less window before a health probe, and `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`) bounds that probe. A successful probe logs `busy` and keeps waiting; a failed probe aborts with a `server gone` error. `.github/workflows/engine-matrix.yml` exercises the suite against OpenCode `1.19.6` and `2.4.6`.
 

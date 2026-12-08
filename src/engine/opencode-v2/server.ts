@@ -48,6 +48,11 @@ function stopProcess(proc: ChildProcess): void {
   proc.kill();
 }
 
+/** Trims a captured server line and redacts the v2 `server password` token. */
+export function redactOpencodeV2ServerLogLine(line: string): string {
+  return line.trim().replace(SERVER_PASSWORD_LINE, 'server password ***');
+}
+
 function pipeServerLines(
   stream: NodeJS.ReadableStream | null | undefined,
   level: 'info' | 'warn',
@@ -61,9 +66,8 @@ function pipeServerLines(
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
     for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const redacted = trimmed.replace(SERVER_PASSWORD_LINE, 'server password ***');
+      const redacted = redactOpencodeV2ServerLogLine(line);
+      if (!redacted) continue;
       const message = `[opencode-v2-server] ${redacted}`;
       if (level === 'warn') {
         logger.warn(message);
