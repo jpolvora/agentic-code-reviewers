@@ -16,6 +16,10 @@ jobs:
   test:
     name: OpenCode ${{ matrix.opencode }} (${{ matrix.package }})
     runs-on: ubuntu-latest
+    env:
+      # loadConfig requires a provider token even for dry-run; tests never call GitHub.
+      AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: test-token
+      GITHUB_TOKEN: test-token
     strategy:
       fail-fast: false
       matrix:
