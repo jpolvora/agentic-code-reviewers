@@ -34,6 +34,7 @@
     "@connectrpc/connect-node": "^2.1.2",
     "@cursor/sdk": "^1.0.19",
     "@opencode-ai/sdk": "^1.17.11",
+    "@opencode/client": "^2.4.6",
     "undici": "^7.28.0"
   },
   "devDependencies": {
