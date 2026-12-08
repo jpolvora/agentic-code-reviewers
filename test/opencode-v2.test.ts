@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { mapOpencodeV2Event } from '../src/engine/opencode-v2/event-stream.js';
+import { Logger } from '../src/logger.js';
 import {
   assertOpencodeV2Model,
   DEFAULT_OPENCODE_V2_MODEL,
@@ -50,6 +51,28 @@ afterEach(() => {
   }
   savedEnv.clear();
 });
+
+type StartedServer = Awaited<ReturnType<typeof createEmbeddedOpencodeV2Server>>;
+
+function writeFakeBinary(dir: string, name: string, lines: string[]): string {
+  const binary = path.join(dir, name);
+  fs.writeFileSync(binary, ['#!/bin/sh', ...lines].join('\n'));
+  fs.chmodSync(binary, 0o755);
+  return binary;
+}
+
+async function waitForProcessExit(pid: number, timeoutMs = 2_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
 
 describe('opencode-v2 server bootstrap', () => {
   it('parses the v2 listening URL', () => {
@@ -100,6 +123,7 @@ describe('opencode-v2 server bootstrap', () => {
         binary,
         [
           '#!/bin/sh',
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
           `printf '%s\\n' "$@" > "${argsFile}"`,
           `echo "server listening on ${url}"`,
           'echo "server password s3cret-token"',
@@ -109,7 +133,7 @@ describe('opencode-v2 server bootstrap', () => {
       fs.chmodSync(binary, 0o755);
       setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
 
-      let server: { url: string; port: number; password: string; close(): void } | undefined;
+      let server: StartedServer | undefined;
       try {
         server = await createEmbeddedOpencodeV2Server({
           hostname: '127.0.0.1',
@@ -127,6 +151,155 @@ describe('opencode-v2 server bootstrap', () => {
         assert.ok(args.some((arg) => /^--port=\d+$/.test(arg)));
       } finally {
         server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'rejects a v1-only PATH quickly with the major requirement error',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-v1-'));
+      try {
+        writeFakeBinary(tempDir, 'opencode2', ['echo "1.19.6"', 'exit 0']);
+        writeFakeBinary(tempDir, 'opencode', ['echo "1.19.6"', 'exit 0']);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', undefined);
+        setEnv('PATH', `${tempDir}${path.delimiter}${process.env.PATH ?? ''}`);
+
+        const startedAt = Date.now();
+        await assert.rejects(createEmbeddedOpencodeV2Server({ timeout: 30_000 }), (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /major\s*>=\s*2/i);
+          assert.match(error.message, /detected major 1/);
+          assert.ok(error.message.includes(tempDir), error.message);
+          return true;
+        });
+        assert.ok(
+          Date.now() - startedAt < 5_000,
+          'version gate must fail before the server startup timeout',
+        );
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'skips an incompatible explicit binary and uses a v2 fallback on PATH',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-fallback-'));
+      const url = 'http://127.0.0.1:43119';
+      let server: StartedServer | undefined;
+      try {
+        const v1 = writeFakeBinary(tempDir, 'opencode-v1', ['echo "1.19.6"', 'exit 0']);
+        writeFakeBinary(tempDir, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `echo "server listening on ${url}"`,
+          'echo "server password fallback-token"',
+          'sleep 30',
+        ]);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', v1);
+        setEnv('PATH', `${tempDir}${path.delimiter}${process.env.PATH ?? ''}`);
+
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 10_000,
+        });
+
+        assert.equal(server.url, url);
+        assert.equal(server.port, 43119);
+        assert.equal(server.password, 'fallback-token');
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'retries on a port collision and closes the server on the next port',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-collision-'));
+      const pidFile = path.join(tempDir, 'pid.txt');
+      const warnings: string[] = [];
+      const logger = new Logger(false);
+      logger.warn = (message: string) => warnings.push(message);
+      let server: StartedServer | undefined;
+      try {
+        const binary = writeFakeBinary(tempDir, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          'for arg in "$@"; do',
+          '  case "$arg" in',
+          '    --port=*) port="${arg#--port=}" ;;',
+          '  esac',
+          'done',
+          'if [ "$port" = "4096" ]; then',
+          '  echo "ServeError: Failed to start server. Is port 4096 in use?" >&2',
+          '  sleep 0.2',
+          '  exit 1',
+          'fi',
+          `echo $$ > "${pidFile}"`,
+          'echo "server listening on http://127.0.0.1:4097"',
+          'echo "server password collision-token"',
+          'sleep 30',
+        ]);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
+
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 4096,
+          timeout: 10_000,
+          logger,
+        });
+
+        assert.equal(server.url, 'http://127.0.0.1:4097');
+        assert.equal(server.port, 4097);
+        assert.equal(server.password, 'collision-token');
+        assert.ok(
+          warnings.some((warning) => warning.includes('4096')),
+          `expected a collision warning, got: ${warnings.join(' | ')}`,
+        );
+
+        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        assert.ok(pid > 0);
+        server.close();
+        server = undefined;
+        assert.equal(await waitForProcessExit(pid), true, 'close() must terminate the child process');
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'does not retry on a non-collision startup error',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-fatal-'));
+      const invocationsFile = path.join(tempDir, 'invocations.txt');
+      try {
+        const binary = writeFakeBinary(tempDir, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `printf '%s\\n' "$*" >> "${invocationsFile}"`,
+          'echo "Invalid log level: bogus" >&2',
+          'exit 1',
+        ]);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
+
+        await assert.rejects(
+          createEmbeddedOpencodeV2Server({ hostname: '127.0.0.1', port: 4096, timeout: 10_000 }),
+          /exited with code 1/,
+        );
+
+        const invocations = fs.readFileSync(invocationsFile, 'utf8').trim().split(/\r?\n/);
+        assert.equal(invocations.length, 1);
+        assert.match(invocations[0]!, /--port=4096/);
+      } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     },

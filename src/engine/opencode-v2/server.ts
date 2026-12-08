@@ -91,17 +91,51 @@ export function formatOpencodeV2NotFoundError(): string {
   );
 }
 
-/** Resolve o executável do OpenCode 2 (env, `opencode2`, depois `opencode`). */
+/** Major reportado por `--version`; `0` quando o comando falha ou o output não é parseável. */
+function readOpencodeV2MajorVersion(binary: string): number {
+  const out = spawnSync(binary, ['--version'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  });
+  if (out.error || out.status !== 0) return 0;
+
+  const version = out.stdout?.trim().split(/\r?\n/)[0]?.trim();
+  const major = Number(version?.match(/(\d+)/)?.[1] ?? NaN);
+  return Number.isFinite(major) ? major : 0;
+}
+
+function formatOpencodeV2VersionError(rejected: string[]): string {
+  return (
+    `OpenCode 2 CLI rejected: ${rejected.join(', ')}. ` +
+    `"--version" must report major >= 2. ` +
+    `Set ${ENV.OPENCODE_V2_BIN} to an OpenCode 2.x binary (default install: ${OPENCODE_V2_INSTALL_BIN}) ` +
+    `or install with npm i -g @opencode/cli@2.4.6.`
+  );
+}
+
+/** Resolve o executável do OpenCode 2 (env, `opencode2`, depois `opencode`), exigindo major >= 2. */
 export function resolveOpencodeV2Binary(explicit?: string): string {
   const fromEnv = explicit?.trim() || env.opencodeV2Bin()?.trim();
-  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
+  const rejected = new Set<string>();
+
+  const accept = (binary: string): boolean => {
+    const major = readOpencodeV2MajorVersion(binary);
+    if (major >= 2) return true;
+    rejected.add(`${binary} (detected major ${major})`);
+    return false;
+  };
+
+  if (fromEnv && fs.existsSync(fromEnv) && accept(fromEnv)) return fromEnv;
 
   const whichCmd = process.platform === 'win32' ? 'where' : 'which';
   for (const name of OPENCODE_V2_FALLBACKS) {
     const which = spawnSync(whichCmd, [name], { encoding: 'utf8', windowsHide: true });
     const resolved = which.status === 0 ? which.stdout?.trim().split(/\r?\n/)[0]?.trim() : undefined;
-    if (resolved) return resolved;
+    if (resolved && accept(resolved)) return resolved;
   }
+
+  if (rejected.size > 0) throw new Error(formatOpencodeV2VersionError([...rejected]));
 
   return fromEnv || 'opencode2';
 }
