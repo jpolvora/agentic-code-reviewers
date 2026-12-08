@@ -1,0 +1,125 @@
+import { ENGINE_METRIC_KEYS } from '../types.js';
+import { resolveOpencodeV2ModelSelection } from './model.js';
+
+export interface OpencodeV2SessionCreateInput {
+  title: string;
+  location: { directory: string };
+  model: {
+    providerID: string;
+    id: string;
+    variant?: string;
+  };
+}
+
+export interface OpencodeV2SessionPromptInput {
+  sessionID: string;
+  text: string;
+}
+
+export interface OpencodeV2TokenUsage {
+  input: number;
+  output: number;
+  reasoning?: number;
+  cache?: {
+    read?: number;
+    write?: number;
+  };
+}
+
+export interface OpencodeV2AssistantContent {
+  type: string;
+  text?: string;
+}
+
+export interface OpencodeV2ContextMessage {
+  type: string;
+  id: string;
+  content?: readonly OpencodeV2AssistantContent[];
+  tokens?: OpencodeV2TokenUsage;
+  finish?: string;
+  error?: {
+    type?: string;
+    message?: string;
+  };
+}
+
+export interface OpencodeV2AssistantTurn {
+  runId: string;
+  status: string;
+  fullText: string;
+  metrics: Record<string, number>;
+}
+
+/** Sessão v2 é scoped por location; o model usa `{ providerID, id, variant? }`. */
+export function buildOpencodeV2SessionCreateInput(input: {
+  title: string;
+  directory: string;
+  model: string;
+  variant?: string;
+}): OpencodeV2SessionCreateInput {
+  const selection = resolveOpencodeV2ModelSelection(input.model);
+  const variant = input.variant?.trim() || selection.variant;
+
+  return {
+    title: input.title,
+    location: { directory: input.directory },
+    model: {
+      providerID: selection.providerID,
+      id: selection.modelID,
+      ...(variant ? { variant } : {}),
+    },
+  };
+}
+
+export function buildOpencodeV2SessionPromptInput(
+  sessionID: string,
+  text: string,
+): OpencodeV2SessionPromptInput {
+  return { sessionID, text };
+}
+
+function tokenMetrics(tokens: OpencodeV2TokenUsage | undefined): Record<string, number> {
+  if (!tokens) return {};
+
+  const input = tokens.input ?? 0;
+  const output = tokens.output ?? 0;
+  const metrics: Record<string, number> = {
+    [ENGINE_METRIC_KEYS.inputTokens]: input,
+    [ENGINE_METRIC_KEYS.outputTokens]: output,
+    [ENGINE_METRIC_KEYS.totalTokens]: input + output,
+  };
+
+  const cacheRead = tokens.cache?.read ?? 0;
+  const cacheWrite = tokens.cache?.write ?? 0;
+  if (cacheRead > 0) {
+    metrics[ENGINE_METRIC_KEYS.cacheReadTokens] = cacheRead;
+  }
+  if (cacheWrite > 0) {
+    metrics[ENGINE_METRIC_KEYS.cacheWriteTokens] = cacheWrite;
+  }
+
+  return metrics;
+}
+
+/** Última mensagem assistant do `session.context` → texto final + métricas de tokens. */
+export function resolveOpencodeV2AssistantTurn(
+  messages: readonly OpencodeV2ContextMessage[],
+): OpencodeV2AssistantTurn {
+  const assistant = [...messages].reverse().find((message) => message.type === 'assistant');
+  if (!assistant) {
+    throw new Error('OpenCode v2: nenhuma mensagem assistant encontrada no contexto da sessão');
+  }
+
+  const fullText = (assistant.content ?? [])
+    .filter((part) => part.type === 'text')
+    .map((part) => part.text ?? '')
+    .join('')
+    .trim();
+
+  return {
+    runId: assistant.id,
+    status: assistant.finish ?? 'completed',
+    fullText,
+    metrics: tokenMetrics(assistant.tokens),
+  };
+}

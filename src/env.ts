@@ -30,6 +30,7 @@ export const ENV = {
   OPENCODE_KILL_PORT: primaryKey('OPENCODE_KILL_PORT'),
   OPENCODE_STREAM_REASONING: primaryKey('OPENCODE_STREAM_REASONING'),
   OPENCODE_BIN: primaryKey('OPENCODE_BIN'),
+  OPENCODE_V2_BIN: primaryKey('OPENCODE_V2_BIN'),
   VARIANT: primaryKey('VARIANT'),
   /** Credencial OpenCode Go — lida por `run.sh`/CI, não por `env.*`. */
   OPENCODE_API_KEY: 'OPENCODE_API_KEY',
@@ -85,6 +86,7 @@ export const env = {
   opencodeKillPort: () => readEnv('OPENCODE_KILL_PORT'),
   opencodeStreamReasoning: () => readEnv('OPENCODE_STREAM_REASONING'),
   opencodeBin: () => readEnv('OPENCODE_BIN'),
+  opencodeV2Bin: () => readEnv('OPENCODE_V2_BIN'),
   variant: () => readEnv('VARIANT'),
   azureDevOpsPat: () => readEnv('AZURE_DEVOPS_PAT'),
   githubToken: () =>
