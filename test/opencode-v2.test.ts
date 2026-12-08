@@ -1,0 +1,378 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { mapOpencodeV2Event } from '../src/engine/opencode-v2/event-stream.js';
+import {
+  assertOpencodeV2Model,
+  DEFAULT_OPENCODE_V2_MODEL,
+  resolveOpencodeV2ModelSelection,
+} from '../src/engine/opencode-v2/model.js';
+import {
+  buildOpencodeV2AuthHeader,
+  createEmbeddedOpencodeV2Server,
+  parseOpencodeV2ServerListenUrl,
+  parseOpencodeV2ServerPassword,
+} from '../src/engine/opencode-v2/server.js';
+import {
+  DEFAULT_OPENCODE_V2_LOG_LEVEL,
+  OPENCODE_V2_LOG_LEVELS,
+  resolveOpencodeV2LogLevel,
+} from '../src/engine/opencode-v2/server-config.js';
+import {
+  buildOpencodeV2SessionCreateInput,
+  buildOpencodeV2SessionPromptInput,
+  resolveOpencodeV2AssistantTurn,
+} from '../src/engine/opencode-v2/session.js';
+import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
+
+const savedEnv = new Map<string, string | undefined>();
+
+function setEnv(key: string, value: string | undefined): void {
+  if (!savedEnv.has(key)) {
+    savedEnv.set(key, process.env[key]);
+  }
+  if (value === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = value;
+  }
+}
+
+afterEach(() => {
+  for (const [key, value] of savedEnv) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+  savedEnv.clear();
+});
+
+describe('opencode-v2 server bootstrap', () => {
+  it('parses the v2 listening URL', () => {
+    assert.equal(
+      parseOpencodeV2ServerListenUrl('server listening on http://127.0.0.1:4096'),
+      'http://127.0.0.1:4096',
+    );
+  });
+
+  it('also parses the v1 listening line', () => {
+    assert.equal(
+      parseOpencodeV2ServerListenUrl('opencode server listening on http://127.0.0.1:4097'),
+      'http://127.0.0.1:4097',
+    );
+  });
+
+  it('ignores lines without a listening URL', () => {
+    assert.equal(parseOpencodeV2ServerListenUrl('starting...'), undefined);
+    assert.equal(parseOpencodeV2ServerListenUrl('server failed'), undefined);
+  });
+
+  it('parses the v2 server password', () => {
+    assert.equal(parseOpencodeV2ServerPassword('server password s3cret-token'), 's3cret-token');
+  });
+
+  it('returns undefined when the output has no password', () => {
+    assert.equal(
+      parseOpencodeV2ServerPassword('server listening on http://127.0.0.1:4096'),
+      undefined,
+    );
+  });
+
+  it('builds the HTTP Basic header for opencode:<password>', () => {
+    const expected = `Basic ${Buffer.from('opencode:s3cret-token').toString('base64')}`;
+    assert.equal(buildOpencodeV2AuthHeader('s3cret-token'), expected);
+  });
+
+  it(
+    'spawns the serve command and exposes the parsed url and password',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-server-'));
+      const argsFile = path.join(tempDir, 'args.txt');
+      const binary = path.join(tempDir, 'opencode2');
+      const url = 'http://127.0.0.1:43117';
+
+      fs.writeFileSync(
+        binary,
+        [
+          '#!/bin/sh',
+          `printf '%s\\n' "$@" > "${argsFile}"`,
+          `echo "server listening on ${url}"`,
+          'echo "server password s3cret-token"',
+          'sleep 30',
+        ].join('\n'),
+      );
+      fs.chmodSync(binary, 0o755);
+      setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
+
+      let server: { url: string; port: number; password: string; close(): void } | undefined;
+      try {
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 10_000,
+        });
+
+        assert.equal(server.url, url);
+        assert.equal(server.port, 43117);
+        assert.equal(server.password, 's3cret-token');
+
+        const args = fs.readFileSync(argsFile, 'utf8').trim().split(/\r?\n/);
+        assert.equal(args[0], 'serve');
+        assert.ok(args.includes('--hostname=127.0.0.1'));
+        assert.ok(args.some((arg) => /^--port=\d+$/.test(arg)));
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe('opencode-v2 log level normalization', () => {
+  it('exposes exactly the legal v2 levels', () => {
+    assert.deepEqual(
+      [...OPENCODE_V2_LOG_LEVELS],
+      ['all', 'trace', 'debug', 'info', 'warn', 'warning', 'error', 'fatal', 'none'],
+    );
+  });
+
+  it('normalizes the env value regardless of case', () => {
+    setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL', 'WaRn');
+    assert.equal(resolveOpencodeV2LogLevel(), 'warn');
+
+    setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL', 'ERROR');
+    assert.equal(resolveOpencodeV2LogLevel(), 'error');
+  });
+
+  it('normalizes explicit values regardless of case', () => {
+    for (const level of OPENCODE_V2_LOG_LEVELS) {
+      assert.equal(resolveOpencodeV2LogLevel(level.toUpperCase()), level);
+    }
+    assert.equal(resolveOpencodeV2LogLevel('Warning'), 'warning');
+  });
+
+  it('falls back to the default level and emits a warning for an illegal value', () => {
+    const warnings: string[] = [];
+
+    const level = resolveOpencodeV2LogLevel('BOGUS', (message) => warnings.push(message));
+
+    assert.equal(level, DEFAULT_OPENCODE_V2_LOG_LEVEL);
+    assert.ok(OPENCODE_V2_LOG_LEVELS.includes(level));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /BOGUS/);
+  });
+
+  it('returns the default level for BOGUS without throwing', () => {
+    assert.equal(resolveOpencodeV2LogLevel('BOGUS'), DEFAULT_OPENCODE_V2_LOG_LEVEL);
+  });
+
+  it('does not warn for legal values', () => {
+    const warnings: string[] = [];
+    resolveOpencodeV2LogLevel('INFO', (message) => warnings.push(message));
+    assert.deepEqual(warnings, []);
+  });
+});
+
+describe('opencode-v2 model selection', () => {
+  it('defaults to the same model as the v1 adapter', () => {
+    assert.equal(DEFAULT_OPENCODE_V2_MODEL, 'anthropic/claude-sonnet-4-6');
+  });
+
+  it('splits provider/model', () => {
+    const selection = resolveOpencodeV2ModelSelection('anthropic/claude-sonnet-4-6');
+
+    assert.equal(selection.providerID, 'anthropic');
+    assert.equal(selection.modelID, 'claude-sonnet-4-6');
+    assert.equal(selection.variant, undefined);
+  });
+
+  it('maps provider/model#variant onto the v2 model shape', () => {
+    const selection = resolveOpencodeV2ModelSelection('anthropic/claude-sonnet-4-6#high');
+
+    assert.equal(selection.providerID, 'anthropic');
+    assert.equal(selection.modelID, 'claude-sonnet-4-6');
+    assert.equal(selection.variant, 'high');
+  });
+
+  it('accepts a provider whose model id contains a slash', () => {
+    const selection = resolveOpencodeV2ModelSelection('openrouter/anthropic/claude-3.5');
+
+    assert.equal(selection.providerID, 'openrouter');
+    assert.equal(selection.modelID, 'anthropic/claude-3.5');
+  });
+
+  it('rejects a model without provider', () => {
+    assert.throws(() => resolveOpencodeV2ModelSelection('composer-2.5'), /Modelo opencode.*inválido/i);
+  });
+
+  it('assertOpencodeV2Model returns the trimmed model', () => {
+    assert.equal(assertOpencodeV2Model(` ${DEFAULT_OPENCODE_V2_MODEL} `), DEFAULT_OPENCODE_V2_MODEL);
+  });
+});
+
+describe('opencode-v2 session contract', () => {
+  it('builds a location-scoped session input with model and variant', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'opencode-go/deepseek-v4-flash',
+      variant: 'high',
+    });
+
+    assert.equal(input.title, 'PR review');
+    assert.deepEqual(input.location, { directory: '/repo' });
+    assert.deepEqual(input.model, {
+      providerID: 'opencode-go',
+      id: 'deepseek-v4-flash',
+      variant: 'high',
+    });
+  });
+
+  it('maps the provider/model#variant composite onto the session model', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'anthropic/claude-sonnet-4-6#high',
+    });
+
+    assert.deepEqual(input.model, {
+      providerID: 'anthropic',
+      id: 'claude-sonnet-4-6',
+      variant: 'high',
+    });
+  });
+
+  it('omits variant when neither the model nor the variant option defines it', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'anthropic/claude-sonnet-4-6',
+    });
+
+    assert.deepEqual(input.model, { providerID: 'anthropic', id: 'claude-sonnet-4-6' });
+  });
+
+  it('builds the v2 session prompt input', () => {
+    assert.deepEqual(buildOpencodeV2SessionPromptInput('ses_123', 'Review this PR'), {
+      sessionID: 'ses_123',
+      text: 'Review this PR',
+    });
+  });
+
+  it('resolves the final assistant text and token metrics from the session context', () => {
+    const turn = resolveOpencodeV2AssistantTurn([
+      { type: 'user', id: 'user-1', content: [{ type: 'text', text: 'Review this PR' }] },
+      {
+        type: 'assistant',
+        id: 'assistant-1',
+        finish: 'stop',
+        content: [
+          { type: 'reasoning', text: 'internal reasoning' },
+          { type: 'text', text: '{"reviews":[]}' },
+        ],
+        tokens: { input: 100, output: 50, reasoning: 7, cache: { read: 10, write: 5 } },
+      },
+    ]);
+
+    assert.equal(turn.runId, 'assistant-1');
+    assert.equal(turn.status, 'stop');
+    assert.equal(turn.fullText, '{"reviews":[]}');
+    assert.deepEqual(turn.metrics, {
+      [ENGINE_METRIC_KEYS.inputTokens]: 100,
+      [ENGINE_METRIC_KEYS.outputTokens]: 50,
+      [ENGINE_METRIC_KEYS.totalTokens]: 150,
+      [ENGINE_METRIC_KEYS.cacheReadTokens]: 10,
+      [ENGINE_METRIC_KEYS.cacheWriteTokens]: 5,
+    });
+  });
+
+  it('uses the last assistant message in the context', () => {
+    const turn = resolveOpencodeV2AssistantTurn([
+      { type: 'assistant', id: 'assistant-1', content: [{ type: 'text', text: 'first' }] },
+      { type: 'assistant', id: 'assistant-2', content: [{ type: 'text', text: 'second' }] },
+    ]);
+
+    assert.equal(turn.runId, 'assistant-2');
+    assert.equal(turn.fullText, 'second');
+  });
+
+  it('throws when the context has no assistant message', () => {
+    assert.throws(() => resolveOpencodeV2AssistantTurn([]), /assistant/i);
+  });
+});
+
+describe('opencode-v2 event mapping', () => {
+  it('maps session.status to [status]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.status',
+      data: { sessionID: 'ses_1', status: { type: 'busy' } },
+    });
+
+    assert.equal(entry?.tag, '[status]');
+    assert.match(entry!.message, /busy/);
+  });
+
+  it('maps session.status retry details to [status]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.status',
+      data: { sessionID: 'ses_1', status: { type: 'retry', attempt: 2, message: 'rate limited' } },
+    });
+
+    assert.equal(entry?.tag, '[status]');
+    assert.match(entry!.message, /retry/);
+    assert.match(entry!.message, /rate limited/);
+  });
+
+  it('maps session.idle to [status]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.idle',
+      data: { sessionID: 'ses_1' },
+    });
+
+    assert.equal(entry?.tag, '[status]');
+    assert.match(entry!.message, /idle/);
+  });
+
+  it('maps every tool lifecycle event to [tool]', () => {
+    for (const type of ['session.tool.called', 'session.tool.success', 'session.tool.failed']) {
+      const entry = mapOpencodeV2Event({
+        type,
+        data: { sessionID: 'ses_1', assistantMessageID: 'assistant-1', id: 'call-1' },
+      });
+
+      assert.equal(entry?.tag, '[tool]', type);
+      assert.match(entry!.message, /call-1/, type);
+    }
+  });
+
+  it('maps session.reasoning.delta to [reasoning]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.reasoning.delta',
+      data: { sessionID: 'ses_1', delta: 'thinking' },
+    });
+
+    assert.equal(entry?.tag, '[reasoning]');
+    assert.equal(entry!.message, 'thinking');
+  });
+
+  it('maps session.text.delta to [assistant]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.text.delta',
+      data: { sessionID: 'ses_1', delta: 'hello' },
+    });
+
+    assert.equal(entry?.tag, '[assistant]');
+    assert.equal(entry!.message, 'hello');
+  });
+
+  it('ignores unrelated events', () => {
+    assert.equal(mapOpencodeV2Event({ type: 'session.created', data: { sessionID: 'ses_1' } }), undefined);
+    assert.equal(mapOpencodeV2Event({ type: 'server.connected' }), undefined);
+    assert.equal(mapOpencodeV2Event(undefined), undefined);
+  });
+});
