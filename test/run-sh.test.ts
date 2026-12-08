@@ -36,6 +36,13 @@ describe('run.sh', () => {
     assert.match(output, /Engine inválida/i);
   });
 
+  it('--help documenta opencode-v2 e as variáveis de pin dos CLIs v1/v2', () => {
+    const output = runShArgs(['--help']);
+    assert.match(output, /opencode-v2/);
+    assert.match(output, /AGENTIC_CODE_REVIEWERS_OPENCODE_BIN/);
+    assert.match(output, /AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN/);
+  });
+
   it('normaliza cursor para cursor-sdk via env', () => {
     const output = execFileSync(
       'bash',
@@ -69,10 +76,17 @@ describe('run.sh', () => {
       fs.mkdirSync(mockBinDir, { recursive: true });
       fs.mkdirSync(mockHome, { recursive: true });
 
-      // Write mock opencode binary
-      const opencodePath = path.join(mockBinDir, 'opencode');
-      fs.writeFileSync(opencodePath, '#!/bin/sh\nexit 0\n');
-      fs.chmodSync(opencodePath, 0o755);
+      // Mock OpenCode CLIs: report the tested version line, exit 0 otherwise.
+      function writeMockCli(name: string, version: string): void {
+        const cliPath = path.join(mockBinDir, name);
+        fs.writeFileSync(
+          cliPath,
+          `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo "${version}"\n  exit 0\nfi\nexit 0\n`,
+        );
+        fs.chmodSync(cliPath, 0o755);
+      }
+      writeMockCli('opencode', '1.19.6');
+      writeMockCli('opencode2', '2.4.5');
 
       // Write mock npx binary
       const npxPath = path.join(mockBinDir, 'npx');
@@ -91,6 +105,52 @@ describe('run.sh', () => {
       if (tempDir && fs.existsSync(tempDir)) {
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
+    });
+
+    /**
+     * Runs `run.sh` in local mode with the mock CLIs first on PATH and a mock
+     * `npx` that exits 0, so `prepare_opencode` is exercised without network.
+     */
+    function runLocalReviewer(engine: string): string {
+      const mockBinDirSafe = mockBinDir.replace(/\\/g, '/');
+      const mockHomeUnix = toBashHomePath(mockHome);
+      const originalPath = process.env.PATH || '';
+
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.AGENTIC_CODE_REVIEWERS_OPENCODE_BIN;
+      delete env.AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN;
+      delete env.AGENTIC_CODE_REVIEWERS_USE_TSX;
+      delete env.OPENCODE_API_KEY;
+
+      return execFileSync('bash', ['-c', `HOME="${mockHomeUnix}" bash "${runSh}"`], {
+        cwd: repoRoot,
+        env: {
+          ...env,
+          PATH: `${mockBinDirSafe}${path.delimiter}${originalPath}`,
+          AGENTIC_CODE_REVIEWERS_LOCAL: 'true',
+          AGENTIC_CODE_REVIEWERS_ENGINE: engine,
+          MSYS_NO_PATHCONV: '1',
+        },
+        encoding: 'utf8',
+      });
+    }
+
+    it('seleciona o CLI v1 (opencode) e loga caminho e versão', () => {
+      const output = runLocalReviewer('opencode');
+
+      assert.match(output, /Engine: opencode/);
+      assert.match(output, /[\\/]opencode\b/);
+      assert.match(output, /1\.19\.6/);
+      assert.doesNotMatch(output, /2\.4\.5/);
+    });
+
+    it('seleciona o CLI v2 (opencode2) e loga caminho e versão', () => {
+      const output = runLocalReviewer('opencode-v2');
+
+      assert.match(output, /Engine: opencode-v2/);
+      assert.match(output, /[\\/]opencode2\b/);
+      assert.match(output, /2\.4\.5/);
+      assert.doesNotMatch(output, /1\.19\.6/);
     });
 
     it('trims OPENCODE_API_KEY with surrounding spaces and writes it to auth.json', () => {

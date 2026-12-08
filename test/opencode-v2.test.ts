@@ -1,0 +1,705 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { mapOpencodeV2Event } from '../src/engine/opencode-v2/event-stream.js';
+import { Logger } from '../src/logger.js';
+import {
+  assertOpencodeV2Model,
+  DEFAULT_OPENCODE_V2_MODEL,
+  resolveOpencodeV2ModelSelection,
+} from '../src/engine/opencode-v2/model.js';
+import {
+  buildOpencodeV2AuthHeader,
+  createEmbeddedOpencodeV2Server,
+  formatOpencodeV2NotFoundError,
+  parseOpencodeV2ServerListenUrl,
+  parseOpencodeV2ServerPassword,
+  redactOpencodeV2ServerLogLine,
+} from '../src/engine/opencode-v2/server.js';
+import {
+  DEFAULT_OPENCODE_V2_LOG_LEVEL,
+  OPENCODE_V2_LOG_LEVELS,
+  resolveOpencodeV2LogLevel,
+} from '../src/engine/opencode-v2/server-config.js';
+import {
+  buildOpencodeV2SessionCreateInput,
+  buildOpencodeV2SessionPromptInput,
+  resolveOpencodeV2AssistantTurn,
+} from '../src/engine/opencode-v2/session.js';
+import { formatTerminalFailure } from '../src/engine/opencode-v2/stream.js';
+import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
+
+const savedEnv = new Map<string, string | undefined>();
+
+function setEnv(key: string, value: string | undefined): void {
+  if (!savedEnv.has(key)) {
+    savedEnv.set(key, process.env[key]);
+  }
+  if (value === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = value;
+  }
+}
+
+afterEach(() => {
+  for (const [key, value] of savedEnv) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+  savedEnv.clear();
+});
+
+type StartedServer = Awaited<ReturnType<typeof createEmbeddedOpencodeV2Server>>;
+
+function writeFakeBinary(dir: string, name: string, lines: string[]): string {
+  const binary = path.join(dir, name);
+  fs.writeFileSync(binary, ['#!/bin/sh', ...lines].join('\n'));
+  fs.chmodSync(binary, 0o755);
+  return binary;
+}
+
+async function waitForProcessExit(pid: number, timeoutMs = 2_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
+describe('opencode-v2 server bootstrap', () => {
+  it('parses the v2 listening URL', () => {
+    assert.equal(
+      parseOpencodeV2ServerListenUrl('server listening on http://127.0.0.1:4096'),
+      'http://127.0.0.1:4096',
+    );
+  });
+
+  it('also parses the v1 listening line', () => {
+    assert.equal(
+      parseOpencodeV2ServerListenUrl('opencode server listening on http://127.0.0.1:4097'),
+      'http://127.0.0.1:4097',
+    );
+  });
+
+  it('ignores lines without a listening URL', () => {
+    assert.equal(parseOpencodeV2ServerListenUrl('starting...'), undefined);
+    assert.equal(parseOpencodeV2ServerListenUrl('server failed'), undefined);
+  });
+
+  it('parses the v2 server password', () => {
+    assert.equal(parseOpencodeV2ServerPassword('server password s3cret-token'), 's3cret-token');
+  });
+
+  it('returns undefined when the output has no password', () => {
+    assert.equal(
+      parseOpencodeV2ServerPassword('server listening on http://127.0.0.1:4096'),
+      undefined,
+    );
+  });
+
+  it('builds the HTTP Basic header for opencode:<password>', () => {
+    const expected = `Basic ${Buffer.from('opencode:s3cret-token').toString('base64')}`;
+    assert.equal(buildOpencodeV2AuthHeader('s3cret-token'), expected);
+  });
+
+  it('redacts the server password from captured log lines', () => {
+    const redacted = redactOpencodeV2ServerLogLine(
+      '  2026-01-01 INFO server password s3cret-token  ',
+    );
+
+    assert.equal(redacted, '2026-01-01 INFO server password ***');
+    assert.doesNotMatch(redacted, /s3cret-token/);
+  });
+
+  it(
+    'formats the not-found error with the v2 installer and install dir',
+    { skip: process.platform === 'win32' },
+    () => {
+      const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-home-'));
+      try {
+        setEnv('HOME', homeDir);
+        const message = formatOpencodeV2NotFoundError();
+
+        assert.match(message, /@opencode\/cli/);
+        assert.match(message, /opencode2/);
+        assert.ok(message.includes(path.join(homeDir, '.opencode', 'bin')), message);
+        assert.doesNotMatch(message, /opencode\.ai\/install/);
+      } finally {
+        fs.rmSync(homeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'spawns the serve command and exposes the parsed url and password',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-server-'));
+      const argsFile = path.join(tempDir, 'args.txt');
+      const binary = path.join(tempDir, 'opencode2');
+      const url = 'http://127.0.0.1:43117';
+
+      fs.writeFileSync(
+        binary,
+        [
+          '#!/bin/sh',
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `printf '%s\\n' "$@" > "${argsFile}"`,
+          `echo "server listening on ${url}"`,
+          'echo "server password s3cret-token"',
+          'exec sleep 30',
+        ].join('\n'),
+      );
+      fs.chmodSync(binary, 0o755);
+      setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
+
+      let server: StartedServer | undefined;
+      try {
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 10_000,
+        });
+
+        assert.equal(server.url, url);
+        assert.equal(server.port, 43117);
+        assert.equal(server.password, 's3cret-token');
+
+        const args = fs.readFileSync(argsFile, 'utf8').trim().split(/\r?\n/);
+        assert.equal(args[0], 'serve');
+        assert.ok(args.includes('--hostname=127.0.0.1'));
+        assert.ok(args.some((arg) => /^--port=\d+$/.test(arg)));
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'rejects a v1-only PATH quickly with the major requirement error',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-v1-'));
+      try {
+        writeFakeBinary(tempDir, 'opencode2', ['echo "1.19.6"', 'exit 0']);
+        writeFakeBinary(tempDir, 'opencode', ['echo "1.19.6"', 'exit 0']);
+        setEnv('HOME', tempDir);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', undefined);
+        setEnv('PATH', `${tempDir}${path.delimiter}${process.env.PATH ?? ''}`);
+
+        const startedAt = Date.now();
+        await assert.rejects(createEmbeddedOpencodeV2Server({ timeout: 30_000 }), (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /major\s*>=\s*2/i);
+          assert.match(error.message, /detected major 1/);
+          assert.ok(error.message.includes(tempDir), error.message);
+          return true;
+        });
+        assert.ok(
+          Date.now() - startedAt < 5_000,
+          'version gate must fail before the server startup timeout',
+        );
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'falls back to the ~/.opencode/bin install dir when PATH has no v2 CLI',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-install-'));
+      const installBin = path.join(tempDir, '.opencode', 'bin');
+      const pathDir = path.join(tempDir, 'path');
+      const resolvedFile = path.join(tempDir, 'resolved.txt');
+      const url = 'http://127.0.0.1:43121';
+      let server: StartedServer | undefined;
+      try {
+        fs.mkdirSync(installBin, { recursive: true });
+        fs.mkdirSync(pathDir, { recursive: true });
+        writeFakeBinary(pathDir, 'which', ['exit 1']);
+        writeFakeBinary(installBin, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `printf '%s' "$0" > "${resolvedFile}"`,
+          `echo "server listening on ${url}"`,
+          'echo "server password install-token"',
+          'exec /bin/sleep 30',
+        ]);
+        setEnv('HOME', tempDir);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', undefined);
+        setEnv('PATH', pathDir);
+
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 10_000,
+        });
+
+        assert.equal(server.url, url);
+        assert.equal(server.port, 43121);
+        assert.equal(server.password, 'install-token');
+        assert.equal(
+          fs.readFileSync(resolvedFile, 'utf8'),
+          path.join(installBin, 'opencode2'),
+          'must start the CLI from the install dir',
+        );
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'skips an incompatible explicit binary and uses a v2 fallback on PATH',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-fallback-'));
+      const url = 'http://127.0.0.1:43119';
+      let server: StartedServer | undefined;
+      try {
+        const v1 = writeFakeBinary(tempDir, 'opencode-v1', ['echo "1.19.6"', 'exit 0']);
+        writeFakeBinary(tempDir, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `echo "server listening on ${url}"`,
+          'echo "server password fallback-token"',
+          'exec sleep 30',
+        ]);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', v1);
+        setEnv('PATH', `${tempDir}${path.delimiter}${process.env.PATH ?? ''}`);
+
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 10_000,
+        });
+
+        assert.equal(server.url, url);
+        assert.equal(server.port, 43119);
+        assert.equal(server.password, 'fallback-token');
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'retries on a port collision and closes the server on the next port',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-collision-'));
+      const pidFile = path.join(tempDir, 'pid.txt');
+      const warnings: string[] = [];
+      const logger = new Logger(false);
+      logger.warn = (message: string) => warnings.push(message);
+      let server: StartedServer | undefined;
+      try {
+        const binary = writeFakeBinary(tempDir, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          'for arg in "$@"; do',
+          '  case "$arg" in',
+          '    --port=*) port="${arg#--port=}" ;;',
+          '  esac',
+          'done',
+          'if [ "$port" = "4096" ]; then',
+          '  echo "ServeError: Failed to start server. Is port 4096 in use?" >&2',
+          '  sleep 0.2',
+          '  exit 1',
+          'fi',
+          `echo $$ > "${pidFile}"`,
+          'echo "server listening on http://127.0.0.1:4097"',
+          'echo "server password collision-token"',
+          'exec sleep 30',
+        ]);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
+
+        server = await createEmbeddedOpencodeV2Server({
+          hostname: '127.0.0.1',
+          port: 4096,
+          timeout: 10_000,
+          logger,
+        });
+
+        assert.equal(server.url, 'http://127.0.0.1:4097');
+        assert.equal(server.port, 4097);
+        assert.equal(server.password, 'collision-token');
+        assert.ok(
+          warnings.some((warning) => warning.includes('4096')),
+          `expected a collision warning, got: ${warnings.join(' | ')}`,
+        );
+
+        const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        assert.ok(pid > 0);
+        server.close();
+        server = undefined;
+        assert.equal(await waitForProcessExit(pid), true, 'close() must terminate the child process');
+      } finally {
+        server?.close();
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'does not retry on a non-collision startup error',
+    { skip: process.platform === 'win32' },
+    async () => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-v2-fatal-'));
+      const invocationsFile = path.join(tempDir, 'invocations.txt');
+      try {
+        const binary = writeFakeBinary(tempDir, 'opencode2', [
+          'if [ "$1" = "--version" ]; then echo "2.4.6"; exit 0; fi',
+          `printf '%s\\n' "$*" >> "${invocationsFile}"`,
+          'echo "Invalid log level: bogus" >&2',
+          'exit 1',
+        ]);
+        setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN', binary);
+
+        await assert.rejects(
+          createEmbeddedOpencodeV2Server({ hostname: '127.0.0.1', port: 4096, timeout: 10_000 }),
+          /exited with code 1/,
+        );
+
+        const invocations = fs.readFileSync(invocationsFile, 'utf8').trim().split(/\r?\n/);
+        assert.equal(invocations.length, 1);
+        assert.match(invocations[0]!, /--port=4096/);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe('opencode-v2 log level normalization', () => {
+  it('exposes exactly the legal v2 levels', () => {
+    assert.deepEqual(
+      [...OPENCODE_V2_LOG_LEVELS],
+      ['all', 'trace', 'debug', 'info', 'warn', 'warning', 'error', 'fatal', 'none'],
+    );
+  });
+
+  it('normalizes the env value regardless of case', () => {
+    setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL', 'WaRn');
+    assert.equal(resolveOpencodeV2LogLevel(), 'warn');
+
+    setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL', 'ERROR');
+    assert.equal(resolveOpencodeV2LogLevel(), 'error');
+  });
+
+  it('normalizes explicit values regardless of case', () => {
+    for (const level of OPENCODE_V2_LOG_LEVELS) {
+      assert.equal(resolveOpencodeV2LogLevel(level.toUpperCase()), level);
+    }
+    assert.equal(resolveOpencodeV2LogLevel('Warning'), 'warning');
+  });
+
+  it('falls back to the default level and emits a warning for an illegal value', () => {
+    const warnings: string[] = [];
+
+    const level = resolveOpencodeV2LogLevel('BOGUS', (message) => warnings.push(message));
+
+    assert.equal(level, DEFAULT_OPENCODE_V2_LOG_LEVEL);
+    assert.ok(OPENCODE_V2_LOG_LEVELS.includes(level));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /BOGUS/);
+  });
+
+  it('returns the default level for BOGUS without throwing', () => {
+    assert.equal(resolveOpencodeV2LogLevel('BOGUS'), DEFAULT_OPENCODE_V2_LOG_LEVEL);
+  });
+
+  it('does not warn for legal values', () => {
+    const warnings: string[] = [];
+    resolveOpencodeV2LogLevel('INFO', (message) => warnings.push(message));
+    assert.deepEqual(warnings, []);
+  });
+});
+
+describe('opencode-v2 model selection', () => {
+  it('defaults to the same model as the v1 adapter', () => {
+    assert.equal(DEFAULT_OPENCODE_V2_MODEL, 'anthropic/claude-sonnet-4-6');
+  });
+
+  it('splits provider/model', () => {
+    const selection = resolveOpencodeV2ModelSelection('anthropic/claude-sonnet-4-6');
+
+    assert.equal(selection.providerID, 'anthropic');
+    assert.equal(selection.modelID, 'claude-sonnet-4-6');
+    assert.equal(selection.variant, undefined);
+  });
+
+  it('maps provider/model#variant onto the v2 model shape', () => {
+    const selection = resolveOpencodeV2ModelSelection('anthropic/claude-sonnet-4-6#high');
+
+    assert.equal(selection.providerID, 'anthropic');
+    assert.equal(selection.modelID, 'claude-sonnet-4-6');
+    assert.equal(selection.variant, 'high');
+  });
+
+  it('accepts a provider whose model id contains a slash', () => {
+    const selection = resolveOpencodeV2ModelSelection('openrouter/anthropic/claude-3.5');
+
+    assert.equal(selection.providerID, 'openrouter');
+    assert.equal(selection.modelID, 'anthropic/claude-3.5');
+  });
+
+  it('rejects a model without provider', () => {
+    assert.throws(() => resolveOpencodeV2ModelSelection('composer-2.5'), /Modelo opencode.*inválido/i);
+  });
+
+  it('assertOpencodeV2Model returns the trimmed model', () => {
+    assert.equal(assertOpencodeV2Model(` ${DEFAULT_OPENCODE_V2_MODEL} `), DEFAULT_OPENCODE_V2_MODEL);
+  });
+});
+
+describe('opencode-v2 session contract', () => {
+  it('builds a location-scoped session input with model and variant', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'opencode-go/deepseek-v4-flash',
+      variant: 'high',
+    });
+
+    assert.equal(input.title, 'PR review');
+    assert.deepEqual(input.location, { directory: '/repo' });
+    assert.deepEqual(input.model, {
+      providerID: 'opencode-go',
+      id: 'deepseek-v4-flash',
+      variant: 'high',
+    });
+  });
+
+  it('maps the provider/model#variant composite onto the session model', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'anthropic/claude-sonnet-4-6#high',
+    });
+
+    assert.deepEqual(input.model, {
+      providerID: 'anthropic',
+      id: 'claude-sonnet-4-6',
+      variant: 'high',
+    });
+  });
+
+  it('omits variant when neither the model nor the variant option defines it', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'anthropic/claude-sonnet-4-6',
+    });
+
+    assert.deepEqual(input.model, { providerID: 'anthropic', id: 'claude-sonnet-4-6' });
+  });
+
+  it('includes a trimmed agent in the session input when provided', () => {
+    const input = buildOpencodeV2SessionCreateInput({
+      title: 'PR review',
+      directory: '/repo',
+      model: 'anthropic/claude-sonnet-4-6',
+      agent: '  explore  ',
+    });
+
+    assert.equal(input.agent, 'explore');
+  });
+
+  it('omits the agent when it is absent or blank', () => {
+    for (const agent of [undefined, '', '   ']) {
+      const input = buildOpencodeV2SessionCreateInput({
+        title: 'PR review',
+        directory: '/repo',
+        model: 'anthropic/claude-sonnet-4-6',
+        agent,
+      });
+
+      assert.equal('agent' in input, false, String(agent));
+    }
+  });
+
+  it('builds the v2 session prompt input', () => {
+    assert.deepEqual(buildOpencodeV2SessionPromptInput('ses_123', 'Review this PR'), {
+      sessionID: 'ses_123',
+      text: 'Review this PR',
+    });
+  });
+
+  it('resolves the final assistant text and token metrics from the session context', () => {
+    const turn = resolveOpencodeV2AssistantTurn([
+      { type: 'user', id: 'user-1', content: [{ type: 'text', text: 'Review this PR' }] },
+      {
+        type: 'assistant',
+        id: 'assistant-1',
+        finish: 'stop',
+        content: [
+          { type: 'reasoning', text: 'internal reasoning' },
+          { type: 'text', text: '{"reviews":[]}' },
+        ],
+        tokens: { input: 100, output: 50, reasoning: 7, cache: { read: 10, write: 5 } },
+      },
+    ]);
+
+    assert.equal(turn.runId, 'assistant-1');
+    assert.equal(turn.status, 'stop');
+    assert.equal(turn.fullText, '{"reviews":[]}');
+    assert.deepEqual(turn.metrics, {
+      [ENGINE_METRIC_KEYS.inputTokens]: 100,
+      [ENGINE_METRIC_KEYS.outputTokens]: 50,
+      [ENGINE_METRIC_KEYS.totalTokens]: 150,
+      [ENGINE_METRIC_KEYS.cacheReadTokens]: 10,
+      [ENGINE_METRIC_KEYS.cacheWriteTokens]: 5,
+    });
+  });
+
+  it('uses the last assistant message in the context', () => {
+    const turn = resolveOpencodeV2AssistantTurn([
+      { type: 'assistant', id: 'assistant-1', content: [{ type: 'text', text: 'first' }] },
+      { type: 'assistant', id: 'assistant-2', content: [{ type: 'text', text: 'second' }] },
+    ]);
+
+    assert.equal(turn.runId, 'assistant-2');
+    assert.equal(turn.fullText, 'second');
+  });
+
+  it('throws when the context has no assistant message', () => {
+    assert.throws(() => resolveOpencodeV2AssistantTurn([]), /assistant/i);
+  });
+
+  it('throws with the provider error type and message from the assistant message', () => {
+    assert.throws(
+      () =>
+        resolveOpencodeV2AssistantTurn([
+          {
+            type: 'assistant',
+            id: 'assistant-1',
+            error: { type: 'provider_error', message: 'rate limited' },
+          },
+        ]),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /provider_error/);
+        assert.match(error.message, /rate limited/);
+        return true;
+      },
+    );
+  });
+
+  it('throws when the assistant message finished with an error but has no error object', () => {
+    assert.throws(
+      () =>
+        resolveOpencodeV2AssistantTurn([
+          { type: 'assistant', id: 'assistant-1', finish: 'error' },
+        ]),
+      /assistant error: error — no detail/,
+    );
+  });
+});
+
+describe('opencode-v2 event mapping', () => {
+  it('maps session.status to [status]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.status',
+      data: { sessionID: 'ses_1', status: { type: 'busy' } },
+    });
+
+    assert.equal(entry?.tag, '[status]');
+    assert.match(entry!.message, /busy/);
+  });
+
+  it('maps session.status retry details to [status]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.status',
+      data: { sessionID: 'ses_1', status: { type: 'retry', attempt: 2, message: 'rate limited' } },
+    });
+
+    assert.equal(entry?.tag, '[status]');
+    assert.match(entry!.message, /retry/);
+    assert.match(entry!.message, /rate limited/);
+  });
+
+  it('maps session.idle to [status]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.idle',
+      data: { sessionID: 'ses_1' },
+    });
+
+    assert.equal(entry?.tag, '[status]');
+    assert.match(entry!.message, /idle/);
+  });
+
+  it('maps every tool lifecycle event to [tool]', () => {
+    for (const type of ['session.tool.called', 'session.tool.success', 'session.tool.failed']) {
+      const entry = mapOpencodeV2Event({
+        type,
+        data: { sessionID: 'ses_1', assistantMessageID: 'assistant-1', id: 'call-1' },
+      });
+
+      assert.equal(entry?.tag, '[tool]', type);
+      assert.match(entry!.message, /call-1/, type);
+    }
+  });
+
+  it('maps session.reasoning.delta to [reasoning]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.reasoning.delta',
+      data: { sessionID: 'ses_1', delta: 'thinking' },
+    });
+
+    assert.equal(entry?.tag, '[reasoning]');
+    assert.equal(entry!.message, 'thinking');
+  });
+
+  it('maps session.text.delta to [assistant]', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.text.delta',
+      data: { sessionID: 'ses_1', delta: 'hello' },
+    });
+
+    assert.equal(entry?.tag, '[assistant]');
+    assert.equal(entry!.message, 'hello');
+  });
+
+  it('ignores unrelated events', () => {
+    assert.equal(mapOpencodeV2Event({ type: 'session.created', data: { sessionID: 'ses_1' } }), undefined);
+    assert.equal(mapOpencodeV2Event({ type: 'server.connected' }), undefined);
+    assert.equal(mapOpencodeV2Event(undefined), undefined);
+  });
+});
+
+describe('opencode-v2 terminal failures', () => {
+  it('formats an interrupted execution with the event reason', () => {
+    const message = formatTerminalFailure({
+      type: 'session.execution.interrupted',
+      data: { reason: 'user cancelled' },
+    });
+
+    assert.match(message, /interrompida/i);
+    assert.match(message, /user cancelled/);
+  });
+
+  it('formats a failed execution with the error type and message', () => {
+    const message = formatTerminalFailure({
+      type: 'session.execution.failed',
+      data: { error: { type: 'provider_error', message: 'rate limited' } },
+    });
+
+    assert.match(message, /falhou/i);
+    assert.match(message, /provider_error/);
+    assert.match(message, /rate limited/);
+  });
+});

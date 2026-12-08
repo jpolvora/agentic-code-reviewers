@@ -1,6 +1,7 @@
 import type { ReviewerConfig } from '../config.js';
 import { CursorSdkEngine } from './cursor-sdk/engine.js';
 import { OpencodeEngine } from './opencode/engine.js';
+import { OpencodeV2Engine } from './opencode-v2/engine.js';
 import type { ExecutionEngine } from './types.js';
 
 export type {
@@ -19,6 +20,7 @@ type EngineFactory = () => ExecutionEngine;
 const ENGINE_REGISTRY: Record<ReviewerEngineName, EngineFactory> = {
   'cursor-sdk': () => new CursorSdkEngine(),
   opencode: () => new OpencodeEngine(),
+  'opencode-v2': () => new OpencodeV2Engine(),
 };
 
 /** Accepted `--engine` / env inputs (canonical names + aliases). Derived from the registry. */
@@ -26,6 +28,9 @@ const ENGINE_ALIASES: Record<string, ReviewerEngineName> = {
   cursor: 'cursor-sdk',
   'cursor-sdk': 'cursor-sdk',
   opencode: 'opencode',
+  opencode2: 'opencode-v2',
+  'opencode-2': 'opencode-v2',
+  'opencode-v2': 'opencode-v2',
 };
 
 export function listSupportedEngines(): ReviewerEngineName[] {

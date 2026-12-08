@@ -19,7 +19,7 @@ flowchart TD
     C -->|No + no ADO| D[End]
     C -->|No + ADO| E[Skip agent; evaluate gate]
     C -->|Yes| F[Collect ADO: work items + threads]
-    F --> G[LLM engine: cursor-sdk / opencode (Phases 1–2)]
+    F --> G[LLM engine: cursor-sdk / opencode / opencode-v2 (Phases 1–2)]
     G --> H[JSON parser]
     H --> I[Filter score &lt; AGENTIC_CODE_REVIEWERS_SCORE_MIN (default 6) + summary policy]
     I --> J[Dedup file+line]

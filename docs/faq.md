@@ -36,7 +36,7 @@
 
 ### What is Agentic Code Reviewers?
 
-**Answer:** A pluggable, extensible **multi-agent code reviewer** for Pull Requests on **Azure DevOps** and **GitHub**. It orchestrates agentic engines (`cursor-sdk`, `opencode`, extensible via `ExecutionEngine`) over the diff, applies project rules (`AGENTS.md`, `.cursor/rules/`, code-review skill) and **publishes threads** on the PR. **It does not modify code.** Fork it, add your engine or provider, review and open a PR.
+**Answer:** A pluggable, extensible **multi-agent code reviewer** for Pull Requests on **Azure DevOps** and **GitHub**. It orchestrates agentic engines (`cursor-sdk`, `opencode`, `opencode-v2`, extensible via `ExecutionEngine`) over the diff, applies project rules (`AGENTS.md`, `.cursor/rules/`, code-review skill) and **publishes threads** on the PR. **It does not modify code.** Fork it, add your engine or provider, review and open a PR.
 
 *Evidence:* `README.md`; `src/index.ts`.
 
@@ -105,7 +105,7 @@ flowchart TD
 | 4 | [§6](#6-pre-mapped-rules) | Pre-maps `.cursor/rules/*.mdc` | `src/project/rules-map.ts` |
 | 5 | [**§7**](#7-user-story-task-and-ado-context) | **Work items (US/Task), PR description, threads** | `work-items.ts`, `pull-request.ts`, `review-context.ts` |
 | 6 | [§8](#8-prompt-assembly-system_prompt-vs-runtime) | Builds single prompt, calls agent | `src/agent/prompt.ts` |
-| 7 | [§9–§10](#9-execution-engine) | Execution engine (cursor-sdk / opencode) runs the phases | `runner.ts`, `engine/` |
+| 7 | [§9–§10](#9-execution-engine) | Execution engine (cursor-sdk / opencode / opencode-v2) runs the phases | `runner.ts`, `engine/` |
 | 8 | [§12](#12-json-response-and-parser) | Extracts JSON; filters score ≥ AGENTIC_CODE_REVIEWERS_SCORE_MIN (default 6) | `parser/`, `post-comments.ts` |
 | 9 | [§13](#13-round-budget-and-escalation) | Escalation (optional) | `round-state.ts` |
 | 10 | [§14](#14-posting-to-azure-devops) | Resolves threads → posts new → summary | `post-comments.ts` |
@@ -131,13 +131,13 @@ flowchart TD
 
 ### How do I configure the LLM model?
 
-**Answer:** Precedence: (1) CLI `--model <id>`; (2) env `AGENTIC_CODE_REVIEWERS_MODEL`; (3) engine default (`composer-2.5` in `cursor-sdk`, `anthropic/claude-sonnet-4-6` in `opencode`). Validation: `cursor-sdk` → runtime live catalog (`Cursor.models.list()`, `src/engine/cursor-sdk/model.ts`) at engine execution time — config parse is shape-only; `opencode` → `provider/model` format in `src/engine/opencode/model.ts`. Errors distinguish unsupported model (with discovered IDs) from catalog failure (auth/network/API, no silent fallback). Unexpanded ADO macro → default. Model availability depends on the authenticated account catalog.
+**Answer:** Precedence: (1) CLI `--model <id>`; (2) env `AGENTIC_CODE_REVIEWERS_MODEL`; (3) engine default (`composer-2.5` in `cursor-sdk`, `anthropic/claude-sonnet-4-6` in `opencode`/`opencode-v2`). Validation: `cursor-sdk` → runtime live catalog (`Cursor.models.list()`, `src/engine/cursor-sdk/model.ts`) at engine execution time — config parse is shape-only; `opencode` → `provider/model` format in `src/engine/opencode/model.ts`; `opencode-v2` → `provider/model[#variant]` in `src/engine/opencode-v2/model.ts`. Errors distinguish unsupported model (with discovered IDs) from catalog failure (auth/network/API, no silent fallback). Unexpanded ADO macro → default. Model availability depends on the authenticated account catalog.
 
 *Evidence:* `src/config.ts` (`AGENTIC_CODE_REVIEWERS_ENGINE`, `resolveReviewerModel`); `src/engine/`.
 
 ### What's required to run?
 
-**Answer:** With `cursor-sdk`: `CURSOR_API_KEY`. With `opencode`: `OPENCODE_API_KEY` (or `auth.json`). PAT/OAuth only needed for ADO (US/Task, threads, publication).
+**Answer:** With `cursor-sdk`: `CURSOR_API_KEY`. With `opencode`/`opencode-v2`: `OPENCODE_API_KEY` (or `auth.json`). PAT/OAuth only needed for ADO (US/Task, threads, publication).
 
 ### Do I need a PAT locally?
 
@@ -149,7 +149,7 @@ flowchart TD
 
 ### Which env variables are most used?
 
-**Answer:** `CURSOR_API_KEY` (cursor-sdk) or `OPENCODE_API_KEY` (opencode); `AGENTIC_CODE_REVIEWERS_MODEL`, `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT`, `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` (fallback `GITHUB_TOKEN`/`GH_TOKEN`), `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH`, `AGENTIC_CODE_REVIEWERS_MAX_ROUNDS` (default 10), `AGENTIC_CODE_REVIEWERS_TIMEOUT_MS`, `AGENTIC_CODE_REVIEWERS_REPO_ROOT`, `AGENTIC_CODE_REVIEWERS_STACK`. Full list: [`../README.md`](../README.md) and [`workflows.md`](workflows.md).
+**Answer:** `CURSOR_API_KEY` (cursor-sdk) or `OPENCODE_API_KEY` (opencode/opencode-v2); `AGENTIC_CODE_REVIEWERS_MODEL`, `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT`, `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` (fallback `GITHUB_TOKEN`/`GH_TOKEN`), `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH`, `AGENTIC_CODE_REVIEWERS_MAX_ROUNDS` (default 10), `AGENTIC_CODE_REVIEWERS_TIMEOUT_MS`, `AGENTIC_CODE_REVIEWERS_REPO_ROOT`, `AGENTIC_CODE_REVIEWERS_STACK`. Full list: [`../README.md`](../README.md) and [`workflows.md`](workflows.md).
 
 *Evidence:* `src/config.ts`; `test/config.test.ts`.
 
@@ -359,7 +359,7 @@ If none of the heuristics identify a stack, the runner assumes `ABP/Angular` as 
 
 **Answer:** Default **`composer-2.5`**. Precedence: `--model` > `AGENTIC_CODE_REVIEWERS_MODEL` > default. Details: [§4](#4-configuration-and-prerequisites).
 
-*Evidence:* `src/engine/cursor-sdk/model.ts`, `src/engine/opencode/model.ts`; `src/config.ts`.
+*Evidence:* `src/engine/cursor-sdk/model.ts`, `src/engine/opencode/model.ts`, `src/engine/opencode-v2/model.ts`; `src/config.ts`.
 
 ---
 
@@ -409,9 +409,9 @@ If none of the heuristics identify a stack, the runner assumes `ABP/Angular` as 
 
 *Evidence:* `src/config.ts`; `src/agent/prompt.ts`; `src/ado/safe-outputs.ts`; `README.md`.
 
-### Is `score_min` the same for cursor-sdk and opencode?
+### Is `score_min` the same for cursor-sdk, opencode and opencode-v2?
 
-**Answer:** **Yes.** Both engines use the same `config.scoreMin` via `buildAgentPrompt` and `parseCodeReviewResponse`. There is no per-engine threshold.
+**Answer:** **Yes.** All engines use the same `config.scoreMin` via `buildAgentPrompt` and `parseCodeReviewResponse`. There is no per-engine threshold.
 
 *Evidence:* `src/agent/runner.ts`; `src/index.ts`.
 
@@ -578,8 +578,8 @@ AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_T
 
 ### OpenCode stops after `Session created` with no progress
 
-1. Confirm `opencode` is in `PATH` and credentials (`auth.json` or `OPENCODE_API_KEY`) exist.
-2. Enable logs: `AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL=DEBUG` (default).
+1. Confirm `opencode` is in `PATH` and credentials (`auth.json` or `OPENCODE_API_KEY`) exist. For `opencode-v2`, confirm `opencode2` (or `opencode` major ≥ 2) is in `PATH` or `~/.opencode/bin`.
+2. Enable logs: `AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL=DEBUG` (v1 default; `info` on v2).
 3. Verify the preferred port is free, or use `AGENTIC_CODE_REVIEWERS_OPENCODE_PORT=0` or let the runner pick a free port automatically.
 4. In non-interactive CI, do **not** use `ask` permissions — the runner denies automatically in the embedded config.
 
@@ -653,7 +653,7 @@ Use `--dry-run` on the review runner to validate threads without publishing; aut
 |-------|-----------|
 | Orchestration | `src/index.ts` |
 | Config / CLI / env | `src/config.ts` |
-| LLM model | `src/engine/cursor-sdk/model.ts`, `src/engine/opencode/model.ts` |
+| LLM model | `src/engine/cursor-sdk/model.ts`, `src/engine/opencode/model.ts`, `src/engine/opencode-v2/model.ts` |
 | Git diff | `src/git/diff.ts`, `src/git/diff-prompt.ts` |
 | Prompt assembly | `src/agent/prompt.ts` |
 | Agent execution | `src/agent/runner.ts`, `src/engine/` (`getEngine`) |
@@ -683,7 +683,7 @@ Use `--dry-run` on the review runner to validate threads without publishing; aut
 | Does the bot fix code? | **Standard review: no.** `--auto-fix` / `auto-fix.yml` mode: **yes** (commit + push). |
 | Does it block merge? | **No** — exit 0 with issues (a GitHub ruleset can require resolved threads). |
 | Auto-fix vs local fix? | CI: `auto-fix.yml` + `--auto-fix`. Local: `sdw-fixer` + `sdw-ship-pr`. |
-| Per-engine `score_min`? | **No** — same `config.scoreMin` for cursor-sdk and opencode. |
+| Per-engine `score_min`? | **No** — same `config.scoreMin` for cursor-sdk, opencode and opencode-v2. |
 | How is the prompt assembled? | System Prompt + CODE_REVIEW + context + diff + rules + ADO + 2-phase workflow (`prompt.ts`). |
 | Does the agent read the repo? | **Yes** — tools with `settingSources: ['project']` and read-only sandbox. |
 | How many analysis phases? | **Two** in the same execution: triage → investigation. |

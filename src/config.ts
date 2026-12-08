@@ -5,6 +5,10 @@ import {
   resolveCursorModelShape,
 } from './engine/cursor-sdk/model.js';
 import { assertOpencodeModel, DEFAULT_OPENCODE_MODEL } from './engine/opencode/model.js';
+import {
+  assertOpencodeV2Model,
+  DEFAULT_OPENCODE_V2_MODEL,
+} from './engine/opencode-v2/model.js';
 import { parseEngineName } from './engine/index.js';
 import type { ReviewerEngineName } from './engine/types.js';
 import { buildBotTag } from './bot-tag.js';
@@ -293,12 +297,16 @@ function parseEngine(value: string | undefined): ReviewerEngineName {
 }
 
 function resolveReviewerModel(engine: ReviewerEngineName, cliModel?: string): string {
-  const raw = resolveOptionalEnv(
-    cliModel ?? env.model(),
-    engine === 'opencode' ? DEFAULT_OPENCODE_MODEL : DEFAULT_MODEL,
-  );
+  const fallback =
+    engine === 'opencode-v2'
+      ? DEFAULT_OPENCODE_V2_MODEL
+      : engine === 'opencode'
+        ? DEFAULT_OPENCODE_MODEL
+        : DEFAULT_MODEL;
+  const raw = resolveOptionalEnv(cliModel ?? env.model(), fallback);
   // Shape-only at parse time. Cursor catalog validation (`Cursor.models.list()`)
   // is async and runs at engine execution time via the engine model capability.
+  if (engine === 'opencode-v2') return assertOpencodeV2Model(raw);
   return engine === 'opencode' ? assertOpencodeModel(raw) : resolveCursorModelShape(raw);
 }
 
@@ -951,7 +959,7 @@ Opções:
   --target-branch REF    Branch de comparação do diff (default: refs/heads/master)
   --org, --project, --repo, --pr-id   Contexto Azure DevOps/GitHub
   --model ID             Modelo LLM (default por engine)
-  --engine NAME          Engine: cursor-sdk, cursor ou opencode (default: cursor-sdk)
+  --engine NAME          Engine: cursor-sdk, cursor, opencode, opencode2 ou opencode-v2 (default: cursor-sdk)
   --variant NAME         Variante do modelo / reasoning effort (ex: low, medium, high, max — OpenCode)
   --repo-root PATH       Raiz do repositório alvo
   --ado / --gh           Define a estratégia de execução/plataforma (Azure DevOps ou GitHub)

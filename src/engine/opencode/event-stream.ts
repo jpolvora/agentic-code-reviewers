@@ -2,6 +2,7 @@ import type { Event, GlobalEvent, OpencodeClient, Part, Permission } from '@open
 import path from 'node:path';
 import { env } from '../../env.js';
 import type { Logger } from '../../logger.js';
+import { resolveStreamInactivityMs, resolveStreamProbeMs } from '../stream-watchdog.js';
 
 export type OpencodeEventStreamOptions = {
   client: OpencodeClient;
@@ -15,7 +16,7 @@ export type OpencodeEventStreamOptions = {
   verbose: boolean;
   /** Stream reasoning parts (default: env / true). */
   streamReasoning?: boolean;
-  /** Intervalo sem eventos SSE antes de sondar o servidor (default: 30s). */
+  /** Intervalo sem eventos SSE antes de sondar o servidor (default: 600s). */
   streamInactivityMs?: number;
 };
 
@@ -25,9 +26,6 @@ export class OpencodeStreamInactivityError extends Error {
     this.name = 'OpencodeStreamInactivityError';
   }
 }
-
-const DEFAULT_STREAM_INACTIVITY_MS = 30_000;
-const STREAM_HEALTH_PROBE_MS = 5_000;
 
 type PermissionReply = 'once' | 'always' | 'reject';
 
@@ -324,22 +322,15 @@ function writeStreamDelta(
   process.stdout.write(delta);
 }
 
-function resolveStreamInactivityMs(options: OpencodeEventStreamOptions): number {
-  const configured = options.streamInactivityMs;
-  if (configured !== undefined && Number.isFinite(configured) && configured > 0) {
-    return configured;
-  }
-  return DEFAULT_STREAM_INACTIVITY_MS;
-}
-
 /** Sonda session.get para confirmar que o servidor OpenCode ainda responde. */
 export async function checkOpencodeStreamHealth(
   options: Pick<OpencodeEventStreamOptions, 'client' | 'sessionId' | 'directory'>,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  const probeMs = resolveStreamProbeMs();
   const probeSignal = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(STREAM_HEALTH_PROBE_MS)])
-    : AbortSignal.timeout(STREAM_HEALTH_PROBE_MS);
+    ? AbortSignal.any([signal, AbortSignal.timeout(probeMs)])
+    : AbortSignal.timeout(probeMs);
 
   try {
     const result = await options.client.session.get({
@@ -359,7 +350,7 @@ function failStreamOnInactivity(
   inactivityMs: number,
 ): void {
   const error = new OpencodeStreamInactivityError(
-    `OpenCode server não responde após ${Math.round(inactivityMs / 1000)}s sem eventos no stream SSE`,
+    `OpenCode: server gone — sem resposta após ${Math.round(inactivityMs / 1000)}s sem eventos no stream SSE`,
   );
   options.fatalAbort?.abort(error);
   streamAbort.abort(error);
@@ -375,7 +366,7 @@ function createInactivityWatchdog(
   streamAbort: AbortController,
   streamSignal: AbortSignal,
 ): InactivityWatchdog {
-  const inactivityMs = resolveStreamInactivityMs(options);
+  const inactivityMs = resolveStreamInactivityMs(options.streamInactivityMs);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let checkRunning = false;
 
@@ -400,13 +391,13 @@ function createInactivityWatchdog(
       if (streamSignal.aborted) return;
       if (healthy) {
         options.logger.info(
-          `OpenCode: sem eventos há ${Math.round(inactivityMs / 1000)}s, servidor OK — aguardando...`,
+          `OpenCode: sem eventos há ${Math.round(inactivityMs / 1000)}s, servidor busy — aguardando...`,
         );
         schedule();
         return;
       }
       options.logger.error(
-        `OpenCode: sem eventos há ${Math.round(inactivityMs / 1000)}s e session.get falhou — encerrando stream`,
+        `OpenCode: server gone — sem eventos há ${Math.round(inactivityMs / 1000)}s e session.get falhou`,
       );
       failStreamOnInactivity(options, streamAbort, inactivityMs);
     } finally {

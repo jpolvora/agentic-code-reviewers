@@ -132,16 +132,16 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 |---|---|---|
 | `CURSOR_API_KEY` | — | Required with `cursor-sdk` engine |
 | `OPENCODE_API_KEY` | — | OpenCode Go in CI (`run.sh` → `auth.json`; not via `env.*`) |
-| `AGENTIC_CODE_REVIEWERS_ENGINE` | `cursor-sdk` | `cursor-sdk` \| `opencode` |
-| `AGENTIC_CODE_REVIEWERS_MODEL` | per engine | Cursor ID or `provider/model` |
+| `AGENTIC_CODE_REVIEWERS_ENGINE` | `cursor-sdk` | `cursor-sdk` \| `opencode` (v1) \| `opencode-v2` |
+| `AGENTIC_CODE_REVIEWERS_MODEL` | per engine | Cursor ID or `provider/model` (`provider/model#variant` in v2) |
 | `AGENTIC_CODE_REVIEWERS_VARIANT` | — | Model variant / reasoning effort (`none`, `low`, `medium`, `high`, `max` in OpenCode) |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_URL` | — | External server; **empty = embedded** |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_URL` | — | External server (v1 `opencode` only); **empty = embedded**. Ignored by `opencode-v2`, which always spawns an embedded server |
 | `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` | — | ADO PAT (local) |
 | `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | GitHub token (local); fallback `GITHUB_TOKEN` / `GH_TOKEN` |
 | `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH` | `refs/heads/master` | Diff comparison branch |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Include runner in diff (CI of this repo) |
 
-**Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin/log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
+**Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
 
 **`run.sh` only:** `AGENTIC_CODE_REVIEWERS_REPO_URL`, `AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH`, `AGENTIC_CODE_REVIEWERS_LOCAL`, `AGENTIC_CODE_REVIEWERS_USE_TSX`.
 
@@ -162,7 +162,9 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/index.ts` | Entry point: prepares workspace, collects PR context, triggers agent, posts comments. |
 | `src/config.ts` | CLI arguments and environment variables. |
 | `src/env.ts` | `AGENTIC_CODE_REVIEWERS_*` prefix, unprefixed credentials, `env.*` readers. |
-| `src/engine/` | `ExecutionEngine` interface (incl. `validateModel` capability) + registry-based `getEngine()`/`parseEngineName()` factory (`src/engine/index.ts`). Engines: `cursor-sdk` (default), `opencode` (`@opencode-ai/sdk`); extensible via PR (register implementation + aliases). |
+| `src/engine/` | `ExecutionEngine` interface (incl. `validateModel` capability) + registry-based `getEngine()`/`parseEngineName()` factory (`src/engine/index.ts`). Engines: `cursor-sdk` (default), `opencode` (`@opencode-ai/sdk`), `opencode-v2` (`@opencode/client`, aliases `opencode2`/`opencode-2`); extensible via PR (register implementation + aliases). |
+| `src/engine/stream-watchdog.ts` | Shared SSE watchdog: inactivity/probe resolvers (`OPENCODE_STREAM_INACTIVITY_MS` / `OPENCODE_STREAM_PROBE_MS`, defaults 600000/300000), busy log and typed server-gone error consumed by both OpenCode adapters. |
+| `src/engine/opencode-v2/` | OpenCode 2.x adapter: embedded-only `opencode serve` bootstrap (port fallback, ignores `OPENCODE_URL`) with Basic auth, location-scoped sessions, event mapping and permission auto-reject. |
 | `src/engine/opencode/stream.ts` | OpenCode session, prompt, SSE event stream, timeout/abort. |
 | `src/engine/opencode/fetch.ts` | `undici` fetch with `headersTimeout` aligned to `TIMEOUT_MS` + `AbortSignal`. |
 | `src/engine/opencode/server.ts` | `createEmbeddedOpencodeServer` — spawns `opencode serve`; does not reuse an external server without a harness. |
@@ -170,8 +172,9 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/engine/opencode/harness-instructions.ts` | `instructions` globs injected into the embedded server (parity with `settingSources: ['project']`). |
 | `src/engine/opencode/event-stream.ts` | Consumes `/global/event` and auto-replies to permission prompts. |
 | `src/engine/cursor-sdk/stream.ts` | **Coupled to `@cursor/sdk`.** Streaming, timeout, sandbox, token usage. |
-| `run.sh` | Portable runner: **remote** mode (clone `release`) or **local** (`--local`, CI of this repo). |
+| `run.sh` | Portable runner: **remote** mode (clone `release`) or **local** (`--local`, CI of this repo). Resolves the CLI matching the engine (v1 major 1, v2 major ≥ 2), logs path+version, installs only when missing. |
 | `.github/workflows/code-review.yml` | CI of this repo — `run.sh --local`, engine matrix. |
+| `.github/workflows/engine-matrix.yml` | PR/push test matrix against OpenCode `1.19.6` (`opencode-ai`) and `2.4.6` (`@opencode/cli`). |
 | `.github/rulesets/agentic-main.json` | Branch ruleset on **`main`**: PR required, all review threads resolved before merge. Apply via `scripts/apply-rulesets.sh`. |
 | `.github/workflows/review-remote.yml` | Reusable workflow for consumer repositories. |
 | `.github/workflows/auto-fix.yml` | CI self-healing loop — triggers after successful code review (`workflow_run`) |
@@ -311,7 +314,7 @@ Before marking any runner change complete:
 1. **Behavior proved by tests** — `npm test` passes; new logic has unit/integration coverage for happy path and material edge cases.
 2. **Documentation updated** — every user- or agent-visible change reflected in the doc checklist under *Invariant Behavior* (README, AGENTS.md, docs/, skills/, `.agents/skills/`, `.sdw/`, `.env.example`, workflow examples as applicable).
 3. **No stale references** — remove or update mentions of removed flags, env vars, workflows, or skills; do not document features that no longer exist.
-4. **Cross-engine parity** — `cursor-sdk` and `opencode` share the same prompt, gate, `config.scoreMin`, and `ExecutionEngine` model capability (`validateModel`); engine names/aliases derive from the registry (`src/engine/index.ts`). `cursor-sdk` models validate against the live account catalog (`Cursor.models.list()`, no hardcoded allow-list); verify both paths when changing orchestration or validation.
+4. **Cross-engine parity** — `cursor-sdk`, `opencode` (v1) and `opencode-v2` share the same prompt, gate, `config.scoreMin`, and `ExecutionEngine` model capability (`validateModel`); engine names/aliases derive from the registry (`src/engine/index.ts`). `cursor-sdk` models validate against the live account catalog (`Cursor.models.list()`, no hardcoded allow-list); verify all paths when changing orchestration or validation.
 
 ### SDW Skills — Quick Reference
 

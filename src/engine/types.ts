@@ -1,7 +1,7 @@
 import type { ReviewerConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 
-export type ReviewerEngineName = 'cursor-sdk' | 'opencode';
+export type ReviewerEngineName = 'cursor-sdk' | 'opencode' | 'opencode-v2';
 
 /** Chaves padronizadas em EngineRunResult.metrics. */
 export const ENGINE_METRIC_KEYS = {

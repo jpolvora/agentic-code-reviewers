@@ -42,9 +42,10 @@ The LLM layer is pluggable via `AGENTIC_CODE_REVIEWERS_ENGINE`. The orchestrator
 |--------|---------|-------------|
 | `cursor-sdk` (default) | `@cursor/sdk` | CI; native Cursor models |
 | `opencode` | `@opencode-ai/sdk` | Local dev / OpenCode providers (Zen, Go, LM Studio); embedded server by default |
+| `opencode-v2` | `@opencode/client` | OpenCode 2.x (`opencode2`); embedded server with Basic auth and location-scoped sessions |
 | Custom | your adapter | Fork, implement `ExecutionEngine`, open a PR |
 
-The same `config.scoreMin` flows into prompt, gate and Safe Outputs for both engines. See [`../README.md`](../README.md) § Engines and [`workflows.md`](workflows.md) § Engines.
+The same `config.scoreMin` flows into prompt, gate and Safe Outputs for all three engines. Latest OpenCode CLIs are pinned per engine: `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (v1) and `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` (v2). Shared stream watchdogs read `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`) and `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`). See [`../README.md`](../README.md) § Engines and [`workflows.md`](workflows.md) § Engines.
 
 ---
 
