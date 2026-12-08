@@ -276,7 +276,7 @@ After resolution, `index.ts` **refreshes** pending threads before posting new re
 
 ## Convergence — round budget (`ado/round-state.ts`)
 
-Guarantees termination of the **fix ↔ review** loop (manual, `solve-pr`, or CI auto-fix):
+Guarantees termination of the **fix ↔ review** loop (manual, `sdw-fixer`, or CI auto-fix):
 
 - **Persistent state:** general thread (no `filePath`) with marker `<!-- reviewer-round-state -->` and `Rodada: N`. Read via `parseRoundStateFromThreads` (from `allThreads`), updated via PATCH (a single thread, no spam).
 - **Current round** = previous rounds + 1 (only with ADO context).

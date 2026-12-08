@@ -57,10 +57,11 @@ Para detalhes arquiteturais e teóricos profundos, consulte a pasta [`docs/`](do
 *   **📦 Execução Remota via cURL:** Permite rodar o reviewer remotamente baixando apenas o script `run.sh` da branch `release`, dispensando o clone completo do repositório ou a presença de dependências de desenvolvimento.
 *   **🔄 Auto-Fix e ciclo self-healing (GitHub):** Modo `--auto-fix` (ou workflow [`auto-fix.yml`](.github/workflows/auto-fix.yml)) lê threads ativas do bot, aplica correções cirúrgicas via subagentes (`skills/AUTO_FIX.md`), commit (`fix(#N): auto-fix issues from review threads [threadId, ...]`), **build de validação**, resolução de threads, push na branch da PR, e **publica sumário detalhado** (arquivos alterados, threads resolvidas com links) no PR — re-disparando code review. Proteções: build pós-commit, resolução parcial por linha alterada, `MAX_ROUNDS`, concurrency por PR, falha explícita se todos os engines falharem. Requer PAT com push (`AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN`). Detalhes: [`docs/auto-fix.md`](docs/auto-fix.md).
 *   **📏 Limiar de publicação (`score_min`) end-to-end:** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` / `--score-min` (precedência CLI > env > default **6**) controla quais achados viram threads — injetado no prompt, gate TypeScript (`isPublishableReview`) e Safe Outputs (`severity-score`). Mesmo valor para `cursor-sdk` e `opencode`.
-*   **🤖 Skills agênticas do runner (`.agents/skills/`):** Skills versionadas neste repositório para uso no Cursor/IDE ao desenvolver ou operar o **agentic-code-reviewers**:
-    *   **`code-review-self`** — Executa o pipeline de review (duas fases, gate, rodadas) pelo próprio agente do IDE, sem `@cursor/sdk`; útil para dry-run local e validação do comportamento do runner.
-    *   **`megabrain`** — Revisão com threads persistentes (`[Thread #1]`, `[Thread #2]`, …); em rodadas seguintes avalia se cada thread foi `RESOLVED` ou permanece `UNRESOLVED`.
-    *   **`solve-pr`** — Automatiza o ciclo cooperativo: busca todas as threads abertas no GitHub, aplica fixes, commit/push e aguarda nova rodada do reviewer.
+*   **🤖 Spec-Driven Workflow (`.agents/skills/` + `.sdw/`):** Skills SDW versionadas neste repositório para especificação, desenvolvimento e entrega autônoma:
+    *   **`sdw-rules` / `sdw-router`** — Regras obrigatórias e roteamento de intenção entre todas as skills SDW (autoload).
+    *   **`sdw-spec` / `sdw-run` / `sdw-batch`** — Especificações EARS, pipeline de entrega de uma spec e filas de múltiplas specs.
+    *   **`sdw-code-review` / `sdw-fixer` / `sdw-ship-pr`** — Revisão profunda, correção cirúrgica e publicação de PR com convergência de threads.
+    *   **`sdw-config` / `sdw-doctor` / `sdw-security-checks` / `sdw-memory` / `sdw-retro` / `sdw-changelog`** — Configuração, saúde da instalação, segredos, memória, retrospectiva e changelog.
 
 ---
 
@@ -154,7 +155,7 @@ cp .env.example .env
 | `AGENTIC_CODE_REVIEWERS_VARIANT` | — | Variante do modelo / reasoning effort (`none`, `low`, `medium`, `high`, `max` no OpenCode). |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_URL` | — | Servidor OpenCode **externo**. Omitir = embutido (padrão). |
 | `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` | — | PAT ADO para testes locais. |
-| `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | Token GitHub (`solve-pr`, publicação, **resolver threads**). Fallback: `GITHUB_TOKEN`, `GH_TOKEN`. Em CI, `github.token` publica comentários mas **não** fecha threads — veja [Resolução de threads](#resolução-automática-de-threads-github). |
+| `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | Token GitHub (`sdw-ship-pr`, publicação, **resolver threads**). Fallback: `GITHUB_TOKEN`, `GH_TOKEN`. Em CI, `github.token` publica comentários mas **não** fecha threads — veja [Resolução de threads](#resolução-automática-de-threads-github). |
 | `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH` | `refs/heads/master` | Branch de comparação do diff. |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Incluir o runner no diff (CI deste repo). |
 
@@ -357,17 +358,19 @@ A arquitetura é modular e extensível. Para adicionar suporte a uma nova stack 
 
 ---
 
-### Skills locais do runner (`.agents/skills/`)
+### Skills do Spec-Driven Workflow (`.agents/skills/` + `.sdw/`)
 
-Skills para o **Cursor/IDE** — distintas dos prompts em `skills/` que o runner embute em CI. Roteamento completo: [`AGENTS.md`](../AGENTS.md#skills--roteamento-e-gestão).
+Skills SDW instaladas via `npx skills add jpolvora/spec-driven-workflow --all` e fixadas em [`skills-lock.json`](skills-lock.json). São distintas dos prompts em `skills/` que o runner embute em CI. Configuração do workspace: [`.sdw/config.json`](.sdw/config.json). Autoload e roteamento completos: [`AGENTS.md`](AGENTS.md#sdw-autoload).
 
-| Skill | Invocação | Quando usar |
-| :--- | :--- | :--- |
-| `code-review-self` | `/code-review-self` | Dry-run local espelhando `src/index.ts` sem `@cursor/sdk` |
-| `megabrain` | `/megabrain` | Revisão iterativa com `[Thread #N]` |
-| `solve-pr` | `/solve-pr` | Corrigir threads abertas no GitHub e republicar |
+| Skill | Uso |
+| :--- | :--- |
+| `sdw-rules` / `sdw-router` | Regras obrigatórias e roteamento (sempre aplicados) |
+| `sdw-spec` / `sdw-run` / `sdw-batch` | Especificações, pipeline de entrega e filas |
+| `sdw-code-review` / `sdw-fixer` | Revisão profunda e correção cirúrgica |
+| `sdw-ship-pr` / `sdw-security-checks` | Publicação de PR e gate de segredos |
+| `sdw-config` / `sdw-doctor` / `sdw-memory` / `sdw-retro` / `sdw-changelog` | Configuração, saúde, memória, retrospectiva e changelog |
 
-Prompts de runtime (`skills/SYSTEM_PROMPT.md`, `skills/CODE_REVIEW.md`, `skills/stacks/`) são carregados automaticamente pelo runner — não requerem invocação manual.
+Prompts de runtime (`skills/SYSTEM_PROMPT.md`, `skills/CODE_REVIEW.md`, `skills/stacks/`) são carregados automaticamente pelo runner — não requerem invocação manual. Como atualizar as skills: [`AGENTS.md`](AGENTS.md#updating-sdw-skills-from-upstream).
 
 ---
 
@@ -451,7 +454,7 @@ O `GITHUB_TOKEN` padrão do Actions (`github.token`) tem `pull-requests: write` 
 AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
 ```
 
-Sem o PAT, resolva threads manualmente na PR ou use a skill [`solve-pr`](.agents/skills/solve-pr/SKILL.md) localmente com um token que tenha escopo de escrita. O ruleset [`agentic-main`](.github/rulesets/agentic-main.json) bloqueia merge em **`main`** enquanto houver threads de review abertas.
+Sem o PAT, resolva threads manualmente na PR ou use as skills [`sdw-ship-pr`](.agents/skills/sdw-ship-pr/SKILL.md) / [`sdw-fixer`](.agents/skills/sdw-fixer/SKILL.md) localmente com um token que tenha escopo de escrita. O ruleset [`agentic-main`](.github/rulesets/agentic-main.json) bloqueia merge em **`main`** enquanto houver threads de review abertas.
 
 ##### Release e deploy (`release.yml`)
 
@@ -681,7 +684,8 @@ npm run review -- --dry-run --engine opencode --model opencode-go/deepseek-v4-fl
 *   `src/orchestrator/` : Paralelismo in-process (`parallel-runner.ts`), merge (`merge-reviews.ts`), meta-reviewer e **auto-fix** (`autofix-runner.ts` — inclui sumário detalhado pós-push).
 *   `src/git/autofix-commit.ts` : Commit consolidado (`fix(#N): auto-fix issues from review threads [...]`) e push após auto-fix.
 *   `skills/` : Contratos de prompts estáticos (`SYSTEM_PROMPT.md`, `CODE_REVIEW.md`, `AUTO_FIX.md`) e subpasta `skills/stacks/` com recomendações por stack.
-*   `.agents/skills/` : Skills agênticas do ecossistema do runner (`code-review-self`, `megabrain`, `solve-pr` e scripts auxiliares).
+*   `.agents/skills/` : Skills do Spec-Driven Workflow (`sdw-*` e `ws-memo`) instaladas via `npx skills`, fixadas em `skills-lock.json`.
+*   `.sdw/` : Workspace SDW (`config.json`, `specs/`, `state/`, `memory/`).
 *   `.github/workflows/auto-fix.yml` : Pipeline de auto-fix (self-healing) acionada após code review.
 *   `run.sh` : Runner portátil (modo remoto via branch `release` ou `--local` para CI/dev).
 *   `examples/consumer-github-workflow.yml` : Template de workflow para repositórios consumidores.

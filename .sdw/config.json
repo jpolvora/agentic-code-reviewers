@@ -1,0 +1,99 @@
+{
+  "$schema": "./config.schema.json",
+  "specsDir": "{projectRoot}/.sdw/specs",
+  "skillsRoot": "{projectRoot}/.agents/skills",
+  "enableTestingFeatures": true,
+  "scoreMin": 8,
+  "scoring": {
+    "judgeMode": "subagent",
+    "judgeTimeoutMs": 600000,
+    "judgeCommand": null,
+    "judgeModel": null,
+    "judgeProvider": null,
+    "judgeEffort": null,
+    "judgeApiEndpoint": null,
+    "judgeCriticity": "strict"
+  },
+  "codeReview": {
+    "mode": "subagent",
+    "maxIterations": 5,
+    "command": null,
+    "model": null,
+    "effort": null
+  },
+  "scmCodeReviewEnabled": true,
+  "pushDelivery": true,
+  "automation": {
+    "autoShip": true,
+    "autoMerge": false
+  },
+  "changelogEnabled": true,
+  "changelogFile": "{projectRoot}/CHANGELOG.md",
+  "stateDir": "{projectRoot}/.sdw/state",
+  "sandboxDir": "{projectRoot}/.sdw/sandbox",
+  "autoResolveGaps": true,
+  "securityChecksEnabled": true,
+  "useWorktrees": false,
+  "useFeatureBranches": true,
+  "branching": {
+    "strategy": "github",
+    "featurePrefix": "feature/",
+    "workBranch": "main",
+    "integrationBranch": "main",
+    "updateWorkBranch": true,
+    "syncWorkBranchAfterMerge": true,
+    "pushSyncedWorkBranch": false
+  },
+  "scmProvider": "github",
+  "implementation": {
+    "mode": "subagent",
+    "command": null,
+    "timeoutMs": 1800000,
+    "segregateTests": true,
+    "testPatterns": [
+      "test/**",
+      "**/*.test.ts",
+      "tests/**"
+    ],
+    "envAllowlist": [
+      "PATH",
+      "HOME",
+      "USERPROFILE",
+      "TEMP",
+      "TMP",
+      "LANG",
+      "LC_ALL"
+    ]
+  },
+  "verification": {
+    "buildCommand": "npm run build",
+    "testCommand": "npm test",
+    "timeoutMs": 600000
+  },
+  "requiredBuild": true,
+  "runAllTests": true,
+  "prePrCommand": "",
+  "prePrInstructions": "Run npm run build and npm test. Update AGENTS.md, README.md, docs/, skills/, and .env.example for any behavior, CLI, environment-variable, stack, engine, or workflow change. Never commit secrets or tokens.",
+  "prePrDiscovery": "warn",
+  "reviewFixCommand": "",
+  "maxPreemptions": 10,
+  "retro": {
+    "enabled": false,
+    "followUp": "queue",
+    "transcripts": []
+  },
+  "memory": {
+    "backends": {
+      "wsMemo": true,
+      "traps": true,
+      "files": true
+    }
+  },
+  "harness": {
+    "adapter": "auto",
+    "subagent": {
+      "defaultModel": "opencode-go/deepseek-v4.1-flash",
+      "defaultEffort": "low"
+    }
+  }
+}

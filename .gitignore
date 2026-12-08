@@ -38,8 +38,12 @@ ehthumbs.db
 coverage/
 .nyc_output/
 
+# SDW ephemeral state
+.sdw/state/
+.sdw/sandbox/
+.sdw/worktrees/
+
 # Misc
 output*.txt
 .tmp-*
 output.seed-test.tmp.txt
-.agents/skills/solve-pr/*.txt
