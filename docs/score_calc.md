@@ -53,7 +53,7 @@ The agent prompt (`src/agent/prompt.ts`) and TypeScript gates (`review-validatio
 | Shared model | `.agents/skills/code-review/SKILL.md`, `skills/SYSTEM_PROMPT.md` | 0–10 scale and judgment axes |
 | Safe Outputs | `src/ado/safe-outputs.ts` | `severity-score` uses the same `scoreMin` from `config` |
 | Configuration | `src/config.ts` | `AGENTIC_CODE_REVIEWERS_SCORE_MIN` (env) / `--score-min` (CLI); `AGENTIC_CODE_REVIEWERS_ENGINE`; default `6` / `cursor-sdk` |
-| LLM execution | `src/engine/` | `getEngine(config)` — `cursor-sdk` (`@cursor/sdk`) or `opencode` (`@opencode-ai/sdk`) |
+| LLM execution | `src/engine/` | `getEngine(config)` — `cursor-sdk` (`@cursor/sdk`), `opencode` (`@opencode-ai/sdk`) or `opencode-v2` (`@opencode/client`) |
 | Programmatic gate | `src/ado/review-validation.ts` | `DEFAULT_SCORE_MIN = 6`, `MAX_PUBLISHABLE_SCORE = 10`; `isPublishableReview(review, scoreMin)` |
 | Parser | `src/parser/review-response.ts` | Normalizes score; invalid severity → default `warning` |
 | ADO formatting | `src/ado/format-thread.ts` | `🛑 CRITICAL` / `⚠️ WARNING` / `💡 SUGGESTION` prefix |

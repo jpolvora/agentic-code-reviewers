@@ -29,6 +29,8 @@ const DEFAULT_PORT = 4096;
 /** Portas sequenciais após a preferida antes de tentar uma porta efêmera. */
 const PORT_ATTEMPTS = 10;
 const OPENCODE_V2_FALLBACKS = ['opencode2', 'opencode'] as const;
+/** Nunca propaga o token do servidor v2 para o log do runner. */
+const SERVER_PASSWORD_LINE = /\bserver password\s+\S+/g;
 
 /** Diretório default do instalador oficial; resolvido por chamada para isolar `HOME` em testes. */
 function opencodeV2InstallBin(): string {
@@ -61,7 +63,8 @@ function pipeServerLines(
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const message = `[opencode-v2-server] ${trimmed}`;
+      const redacted = trimmed.replace(SERVER_PASSWORD_LINE, 'server password ***');
+      const message = `[opencode-v2-server] ${redacted}`;
       if (level === 'warn') {
         logger.warn(message);
       } else {

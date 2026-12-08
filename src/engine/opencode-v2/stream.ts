@@ -9,6 +9,7 @@ import {
   isHeadersTimeoutError,
   withAbortSignal,
 } from '../opencode/fetch.js';
+import { resolveServerLogEnabled } from '../opencode/server-config.js';
 import {
   OpencodeV2StreamInactivityError,
   startOpencodeV2EventStream,
@@ -63,13 +64,18 @@ function resolvePort(): number {
 }
 
 function formatTerminalFailure(event: OpencodeV2Event): string {
+  if (event.type === 'session.execution.interrupted') {
+    const reason = event.data?.reason;
+    const detail = typeof reason === 'string' && reason ? reason : 'sem detalhe';
+    return `OpenCode v2: execução interrompida (${detail}).`;
+  }
+
   const error = event.data?.error;
   const detail =
     error && typeof error === 'object'
       ? `${(error as { type?: string }).type ?? 'error'} — ${(error as { message?: string }).message ?? 'sem detalhe'}`
       : 'sem detalhe';
-  const status = event.type === 'session.execution.interrupted' ? 'interrompida' : 'falhou';
-  return `OpenCode v2: execução ${status} (${detail}).`;
+  return `OpenCode v2: execução falhou (${detail}).`;
 }
 
 export async function runOpencodeV2Stream(
@@ -82,12 +88,14 @@ export async function runOpencodeV2Stream(
   const timeoutMs = resolveTimeoutMs();
   const hostname = resolveHostname();
   const port = resolvePort();
+  const agent = env.opencodeAgent()?.trim() || undefined;
   const directory = config.repoRoot;
 
   logger.info(`Modelo (config): ${config.model}`);
   if (config.variant) {
     logger.info(`Variant: ${config.variant}`);
   }
+  logger.info(`Agent: ${agent ?? 'default'}`);
   logger.info(`CWD: ${directory}`);
   logger.info(`Timeout: ${(timeoutMs / 1000).toFixed(0)}s`);
   logger.debug('Prompt length (chars):', options.prompt.length);
@@ -123,6 +131,7 @@ export async function runOpencodeV2Stream(
       timeout: 30_000,
       config: serverConfig,
       logger,
+      logServerOutput: resolveServerLogEnabled(),
     });
     logger.info(`OpenCode v2 server: ${server.url} (porta ${server.port})`);
     if (serverConfig.instructions?.length) {
@@ -148,6 +157,7 @@ export async function runOpencodeV2Stream(
         directory,
         model: config.model,
         variant: config.variant,
+        agent,
       }),
       { signal: abortController.signal },
     );

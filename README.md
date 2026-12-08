@@ -23,7 +23,7 @@ A execução do LLM é **plugável** via `AGENTIC_CODE_REVIEWERS_ENGINE`:
 O revisor publica threads acionáveis nas linhas afetadas da PR. **Não altera arquivos** no repositório; aplicar correções ou encerrar threads é decisão do desenvolvedor.
 
 > [!IMPORTANT]
-> **Modo somente leitura:** commits, push, formatters e scripts modificadores estão fora do escopo. No `cursor-sdk`, um sandbox reforça isso no nível do SDK; no `opencode`, permissões de escrita são negadas na config do servidor embutido.
+> **Modo somente leitura:** commits, push, formatters e scripts modificadores estão fora do escopo. No `cursor-sdk`, um sandbox reforça isso no nível do SDK; nos engines `opencode` e `opencode-v2`, permissões de escrita são negadas na config do servidor embutido.
 
 ---
 
@@ -195,9 +195,9 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` | PATH / `~/.opencode/bin` (`opencode2` / `opencode`, major ≥ 2) | Caminho do CLI OpenCode 2.x. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` | `600000` | Janela sem eventos SSE antes da sonda de saúde (v1/v2). |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` | `300000` | Timeout da sonda de saúde do stream (v1/v2). |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_AGENT` | `explore` | Agente read-only na sessão. |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_SERVER_LOG` | `true` | Pipe stdout/stderr do `opencode serve`. |
-| `AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL` | `DEBUG` | Nível do servidor embutido. |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_AGENT` | `explore` (v1); omitido = default do servidor (v2) | Agente read-only na sessão. |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_SERVER_LOG` | `true` | Pipe stdout/stderr do `opencode serve` (v1/v2; senha redigida no v2). |
+| `AGENTIC_CODE_REVIEWERS_OPENCODE_LOG_LEVEL` | `DEBUG` (v1) / `info` (v2) | Nível do servidor embutido. |
 | `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING` | `true` | Stream SSE `[reasoning]`. |
 | `AGENTIC_CODE_REVIEWERS_VERBOSE` | `true` | Logs; `[assistant]` no SSE (`--quiet` desativa). |
 | `AGENTIC_CODE_REVIEWERS_TIMEOUT_MS` | `600000` | Timeout da sessão (10 min). |
@@ -285,10 +285,10 @@ npm run review -- [argumentos]
 [Coletar Contexto do Provedor] ──► Puxa Work Items linkados + Threads ativas do bot (Anti Whack-a-mole)
         │
         ▼
-[Resolução da Engine LLM] ──► getEngine(config) decide qual adapter instanciar (cursor-sdk ou opencode)
+[Resolução da Engine LLM] ──► getEngine(config) decide qual adapter instanciar (cursor-sdk, opencode ou opencode-v2)
         │
         ▼
-[Inicialização da Engine] ──► `cursor-sdk`: Inicia cliente | `opencode`: Sobe servidor embutido e assina stream SSE
+[Inicialização da Engine] ──► `cursor-sdk`: Inicia cliente | `opencode`/`opencode-v2`: Sobe servidor embutido e assina stream SSE
         │
         ▼
 [Montagem do Prompt] ──► Injeta SYSTEM_PROMPT, scoreMin, regras da stack, rules locais (.cursor/rules/) e diff
@@ -485,7 +485,7 @@ Sem o PAT, resolva threads manualmente na PR ou use as skills [`sdw-ship-pr`](.a
 Após merge em **`main`**, o workflow de release:
 
 1. Roda `npm test`
-2. Compila TypeScript (`npm run build`) — **todas** as engines (`cursor-sdk`, `opencode`, …)
+2. Compila TypeScript (`npm run build`) — **todas** as engines (`cursor-sdk`, `opencode`, `opencode-v2`)
 3. Valida artefatos em `dist/engine/`
 4. Incrementa versão patch em `main` (`[skip ci]` evita loop)
 5. Publica artefatos de runtime na branch **`release`** (consumida pelo `run.sh`)

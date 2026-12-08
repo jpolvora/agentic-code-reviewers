@@ -4,6 +4,7 @@ import { resolveOpencodeV2ModelSelection } from './model.js';
 export interface OpencodeV2SessionCreateInput {
   title: string;
   location: { directory: string };
+  agent?: string;
   model: {
     providerID: string;
     id: string;
@@ -56,13 +57,16 @@ export function buildOpencodeV2SessionCreateInput(input: {
   directory: string;
   model: string;
   variant?: string;
+  agent?: string;
 }): OpencodeV2SessionCreateInput {
   const selection = resolveOpencodeV2ModelSelection(input.model);
   const variant = input.variant?.trim() || selection.variant;
+  const agent = input.agent?.trim() || undefined;
 
   return {
     title: input.title,
     location: { directory: input.directory },
+    ...(agent ? { agent } : {}),
     model: {
       providerID: selection.providerID,
       id: selection.modelID,
@@ -108,6 +112,12 @@ export function resolveOpencodeV2AssistantTurn(
   const assistant = [...messages].reverse().find((message) => message.type === 'assistant');
   if (!assistant) {
     throw new Error('OpenCode v2: nenhuma mensagem assistant encontrada no contexto da sessão');
+  }
+
+  if (assistant.error || assistant.finish === 'error') {
+    const type = assistant.error?.type ?? 'error';
+    const message = assistant.error?.message ?? 'no detail';
+    throw new Error(`OpenCode v2 assistant error: ${type} — ${message}`);
   }
 
   const fullText = (assistant.content ?? [])
