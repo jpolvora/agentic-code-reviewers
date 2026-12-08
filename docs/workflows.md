@@ -22,9 +22,9 @@ flowchart TD
     D --> D1[reusable review-remote.yml]
     D --> D2[curl run.sh @release]
     D --> D3[two-workflow loop<br/>code-review + auto-fix]
-    E --> E1[/code-review-self<br/>read-only]
-    E --> E2[/megabrain<br/>iterative threads]
-    E --> E3[/solve-pr<br/>fix+push GitHub]
+    E --> E1[/sdw-run<br/>delivery pipeline]
+    E --> E2[/sdw-code-review<br/>review + fixes]
+    E --> E3[/sdw-ship-pr<br/>PR convergence]
 ```
 
 ---
@@ -240,9 +240,12 @@ jobs:
 
       - name: Check for active threads
         env:
-          AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN }}
         run: |
-          ACTIVE_THREADS=$(node .agents/skills/solve-pr/scripts/fetch_threads.cjs ${{ github.event.pull_request.number }} --json | jq '.activeThreads | length')
+          ACTIVE_THREADS=$(gh api graphql \
+            -f query='query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved}}}}}' \
+            -F owner="${{ github.repository_owner }}" -F repo="${{ github.event.repository.name }}" -F number=${{ github.event.pull_request.number }} \
+            --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length')
           echo "Active threads: $ACTIVE_THREADS"
           if [ "$ACTIVE_THREADS" -gt 0 ]; then
             echo "Unresolved threads found."
@@ -307,9 +310,12 @@ jobs:
       - name: Check for active threads
         id: check-threads
         env:
-          AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN }}
         run: |
-          ACTIVE_THREADS=$(node .agents/skills/solve-pr/scripts/fetch_threads.cjs ${{ steps.pr-info.outputs.pr_number }} --json | jq '.activeThreads | length')
+          ACTIVE_THREADS=$(gh api graphql \
+            -f query='query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved}}}}}' \
+            -F owner="${{ github.repository_owner }}" -F repo="${{ github.event.repository.name }}" -F number=${{ steps.pr-info.outputs.pr_number }} \
+            --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false)] | length')
           echo "active_threads_count=$ACTIVE_THREADS" >> "$GITHUB_OUTPUT"
           echo "Active threads: $ACTIVE_THREADS"
 
@@ -409,23 +415,21 @@ Full cycle and failure modes: [`auto-fix.md`](auto-fix.md).
 
 ---
 
-## 6. `solve-pr` IDE skill
+## 6. Spec-Driven Workflow skills
 
-[`.agents/skills/solve-pr/`](../.agents/skills/solve-pr/) — invoked manually in Cursor/IDE. Fetches **all** open GitHub threads of the PR (bot or human), applies fixes, commits and pushes, then waits for the next runner round. Same cooperative gate as the CI auto-fix (`skills/COOPERATIVE_FIX.md`).
+The [Spec-Driven Workflow](https://github.com/jpolvora/spec-driven-workflow) skills in [`.agents/skills/`](../.agents/skills/) drive spec authoring and delivery. Autoload contract and update commands: [`../AGENTS.md`](../AGENTS.md) § SDW Autoload.
 
-Use this when you want the local fix cycle but don't want to depend on the `auto-fix.yml` workflow. Requires a GitHub token with `pull_requests: write`.
+| Skill | Use |
+|-------|-----|
+| `sdw-run` | End-to-end delivery pipeline: spec → DAG → implement → review → PR |
+| `sdw-batch` | Queue multiple specs; each runs as its own `sdw-run` pipeline |
+| `sdw-spec` | Author, validate (EARS), and index specifications in `.sdw/specs/` |
+| `sdw-code-review` / `sdw-fixer` | Deep working-tree review and surgical remediation |
+| `sdw-ship-pr` | Pre-PR checks, PR creation/reuse, review-thread convergence |
+| `sdw-security-checks` | Pre-commit secrets and credential leak gate |
+| `sdw-memory` / `sdw-retro` / `sdw-changelog` | Traps, retrospectives, delivery records |
 
----
-
-## 7. `megabrain` IDE skill
-
-[`.agents/skills/megabrain/`](../.agents/skills/megabrain/) — iterative review with persistent numbered threads (`[Thread #1]`, `[Thread #2]`, …). On follow-up rounds each thread is inspected and marked `RESOLVED` or `UNRESOLVED`. Useful for conversational follow-up across commits without relying on CI threads.
-
----
-
-## 8. `code-review-self` IDE skill
-
-[`.agents/skills/code-review-self/`](../.agents/skills/code-review-self/) — runs the full review pipeline (triage, gate, rounds, Safe Outputs, identical JSON contract) using the IDE's own agent **without** `@cursor/sdk`. Useful for dry-run validation of the prompt/gate before merging changes to the runner.
+The local fix cycle can also be run manually with `sdw-ship-pr` and `sdw-fixer` against open GitHub threads (same cooperative gate as the CI auto-fix, `skills/COOPERATIVE_FIX.md`). Requires a GitHub token with `pull_requests: write`.
 
 ---
 

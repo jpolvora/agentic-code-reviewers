@@ -125,17 +125,21 @@ Full cycle, PAT setup, failure modes: [`auto-fix.md`](auto-fix.md).
 
 ---
 
-## 10. IDE skills
+## 10. Spec-Driven Workflow skills
 
-Layered on top of the CI runtime prompts in `skills/`, the repo ships IDE-only skills in [`.agents/skills/`](../.agents/skills/):
+Layered on top of the CI runtime prompts in `skills/`, the repo ships the [Spec-Driven Workflow](https://github.com/jpolvora/spec-driven-workflow) skills in [`.agents/skills/`](../.agents/skills/), configured by [`.sdw/config.json`](../.sdw/config.json) and pinned in [`skills-lock.json`](../skills-lock.json):
 
-| Skill | Invocation | Mode |
-|-------|------------|------|
-| `code-review-self` | `/code-review-self` | Read-only dry-run mirroring `src/index.ts` without `@cursor/sdk` |
-| `megabrain` | `/megabrain` | Iterative review with persistent `[Thread #N]` tracking |
-| `solve-pr` | `/solve-pr` | Fetches open GitHub threads → fix → commit/push → wait for next review |
+| Skill | Purpose |
+|-------|---------|
+| `sdw-rules` / `sdw-router` | Mandatory engineering rules and intent routing (always applied) |
+| `sdw-config` / `sdw-doctor` | `.sdw/` configuration and installation health |
+| `sdw-spec` | Spec authoring, EARS validation, index sync |
+| `sdw-run` / `sdw-batch` | Single-spec delivery pipeline / multi-spec queue |
+| `sdw-code-review` / `sdw-fixer` | Deep review and surgical remediation |
+| `sdw-ship-pr` / `sdw-security-checks` | PR shipping and secrets gate |
+| `sdw-memory` / `sdw-retro` / `sdw-changelog` | Traps, retrospectives, delivery records |
 
-Routing and authoring guide: [`../AGENTS.md`](../AGENTS.md) § Skills — Routing and Management.
+Autoload contract and update commands: [`../AGENTS.md`](../AGENTS.md#sdw-autoload).
 
 ---
 

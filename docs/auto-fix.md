@@ -46,7 +46,7 @@ If the Auto-Fix agent processes the threads but fails to formulate concrete code
 
 ### 3. Cooperative gate (build → resolve → push)
 
-Order aligned with the IDE skill [`solve-pr`](../.agents/skills/solve-pr/SKILL.md) and the [`COOPERATIVE_FIX.md`](../skills/COOPERATIVE_FIX.md) contract:
+Order aligned with the SDW skills [`sdw-fixer`](../.agents/skills/sdw-fixer/SKILL.md)/[`sdw-ship-pr`](../.agents/skills/sdw-ship-pr/SKILL.md) and the [`COOPERATIVE_FIX.md`](../skills/COOPERATIVE_FIX.md) contract:
 
 1. **Local** commit
 2. Validation **build** (`npm test` when `package.json` has `scripts.test`, else `npm run build`, or `AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND`). Failure aborts the job (exit ≠ 0).

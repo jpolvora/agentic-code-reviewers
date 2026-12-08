@@ -20,6 +20,7 @@ Operational guide for AI agents in this repository (**Multi Agent Code Reviewer*
   - **`README.md`** — user-facing features, CLI, workflows, env tables
   - **`docs/`** — `index.md` (lean overview + links), `workflows.md` (all execution paths), `faq.md`, and topic docs (`flow-analysis.md`, `score_calc.md`, `auto-fix.md`, `two-phase-execution-model.md`) as applicable. Docs are English-only; `index.md` links to each deep dive.
   - **`skills/`** — when prompts, JSON contract, or gate policy change (`SYSTEM_PROMPT.md`, `AUTO_FIX.md`, stacks)
+  - **`.agents/skills/` + `.sdw/`** — when the installed SDW skill set, autoload contract, or project config changes
   - **`.env.example`** — when env vars are added, renamed, or defaults change
   - **Workflow examples** — `examples/`, `.github/workflows/` when CI inputs or behavior change
   - Run **`npm test`** (and `npm run test:seed` when review/detection behavior changes) before considering the task done.
@@ -179,7 +180,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/git/autofix-commit.ts` | Consolidated commit and push after auto-fix |
 | `src/git/autofix-build.ts` | Post-commit build gate before thread resolution/push |
 | `skills/AUTO_FIX.md` | Auto-fix subagent prompt (surgical fixes, JSON replacements) |
-| `skills/COOPERATIVE_FIX.md` | Shared fix contract (Auto-Fix CI ↔ solve-pr IDE, no code coupling) |
+| `skills/COOPERATIVE_FIX.md` | Shared fix contract for Auto-Fix CI (no code coupling) |
 | `.cursor/rules/karpathy-guidelines.mdc` | Behavioral guidelines referenced by auto-fix and developer agents |
 | `src/agent/runner.ts` | Builds the prompt and delegates to the injected `ExecutionEngine`. |
 | `src/provider/` | `PlatformProvider` interface + `AdoProvider` and `GithubProvider` implementations. |
@@ -189,19 +190,18 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `skills/stacks/` | Per-stack Markdown recommendations (loaded by the runner). |
 | `skills/SYSTEM_PROMPT.md` | JSON contract, score, severity, publishing policy. |
 | `skills/CODE_REVIEW.md` | Generic code review harness (injected into the prompt). |
-| `.agents/skills/` | Agentic skills for **Cursor/IDE** (outside `@cursor/sdk`). |
+| `.agents/skills/` | Installed **Spec-Driven Workflow (SDW)** skills (see § SDW Autoload). |
+| `.sdw/` | SDW workspace: `config.json`, specs, run state, memory (see § SDW Autoload). |
 
 ### Skills — Routing and Management
 
-The repository has **two layers** of "skills": **Runtime prompts** (`skills/` loaded during execution) and **IDE skills** (`.agents/skills/` invoked manually in the IDE).
-
-<details>
-<summary><b>🔍 View Detailed Skill Routing and Management Instructions</b></summary>
+The repository has three layers of skills and workflow context:
 
 | Layer | Location | Loaded by | When |
 |---|---|---|---|
 | **Runtime prompts** | `skills/` | `buildAgentPrompt()` in `src/agent/prompt.ts` | Every execution via `npm run review`, CI, or `run.sh` |
-| **IDE skills** | `.agents/skills/<name>/SKILL.md` | Cursor agent when the user invokes `/<name>` | Local development, manual dry-runs, fix/review cycle |
+| **SDW workflow skills** | `.agents/skills/<name>/SKILL.md` | Agent harness (autoload + `sdw-router`) | Development, spec authoring, delivery |
+| **SDW project config** | `.sdw/config.json` | `sdw-*` scripts | Every SDW run |
 
 #### Runtime Prompts (`skills/`)
 
@@ -215,55 +215,61 @@ Prompt assembly order in `buildAgentPrompt`:
 
 The CI agent does **not** read `.agents/skills/` automatically — only what the runner embeds in the prompt. Cross-reference in the prompt: the target project's generic code-review skill at `.agents/skills/code-review/SKILL.md` (if it exists in `repoRoot`).
 
-#### IDE Skills (`.agents/skills/`)
+#### SDW Autoload
 
-| Skill | Invocation | Mode | Mirrored pipeline |
-|---|---|---|---|
-| [`code-review-self`](.agents/skills/code-review-self/SKILL.md) | `/code-review-self` | Read-only | `src/index.ts` — triage, gate, rounds, identical JSON |
-| [`megabrain`](.agents/skills/megabrain/SKILL.md) | `/megabrain` | Read-only | Iterative review with `[Thread #N]`; evaluates `RESOLVED`/`UNRESOLVED` |
-| [`solve-pr`](.agents/skills/solve-pr/SKILL.md) | `/solve-pr` | Read + write | Fetches all open GitHub threads → fix → commit/push → new CI round |
+This repository follows the **Spec-Driven Workflow (SDW)** for specifications, governance, and autonomous delivery. All **development** agents operating on this workspace must autoload and follow the rules below. Scope: the read-only **Analyzer Agent** that reviews pull requests must never invoke SDW delivery skills (`sdw-run`, `sdw-ship-pr`, `sdw-fixer`) or modify the target repository.
 
-**Routing — which to use?**
+- **`sdw-rules`** (`.agents/skills/sdw-rules/SKILL.md`) — mandatory engineering principles:
+  1. *Plan Before Unsolicited Change* — state assumptions, investigate read-only, present tradeoffs, confirm before changing files.
+  2. *Explicit Authorization & Modes* — execute clear non-destructive instructions; confirm destructive actions.
+  3. *Think & Ask Before Acting* — never silently assume or expand scope.
+  4. *Simplicity First (YAGNI)* — minimal code satisfying acceptance criteria; no speculative abstractions.
+  5. *Surgical Scope Enclosure* — touch only what the task requires; no drive-by refactorings.
+  6. *Empirical Goal-Driven Verification* — state verifiable checks and prove pass/fail before completion.
+  7. *Memory-First* — consult and update traps via `sdw-memory` before and after implementations.
+- **`sdw-router`** (`.agents/skills/sdw-router/SKILL.md`) — always-autoloaded dispatcher. At the start of every session or task prompt, evaluate intent:
 
-```
-PR in CI (ADO/GitHub)      → automatic runner (npm run review / workflow)
-Local dry-run without SDK  → code-review-self
-Follow-up after fixes      → megabrain (human threads) or runner (bot threads)
-Fix review threads locally      → solve-pr (GitHub) or manual dev
-```
-
-| Scenario | Skill / path |
+| Intent | Skill |
 |---|---|
-| Validate gate and prompt before merge | `code-review-self` + `npm test` |
-| Conversational review with stable IDs | `megabrain` |
-| Bot published threads; want auto-fix in CI | `auto-fix.yml` + `--auto-fix` (see `skills/COOPERATIVE_FIX.md`) |
-| Open review threads; want local fix cycle | `/solve-pr` (same cooperative gate as Auto-Fix CI) |
-| Production / pipeline | No IDE skill — runner + `skills/` only |
+| `.sdw/` configuration, checks, workspace health | `sdw-config`, `sdw-doctor` |
+| Specification authoring, validation, indexing | `sdw-spec` |
+| Spec implementation and delivery pipeline | `sdw-run` |
+| Multi-spec queues | `sdw-batch` |
+| Deep review and fix planning | `sdw-code-review`, `sdw-fixer` |
+| Pull request shipping and review convergence | `sdw-ship-pr` |
+| Secrets and credential leak gate | `sdw-security-checks` |
+| Knowledge, traps, and retrospectives | `sdw-memory`, `sdw-retro` |
+| Changelog records | `sdw-changelog` |
+| General coding, conversation, non-SDW tasks | pass through cleanly |
 
-#### Adding or Modifying an IDE Skill
+`sdw-rules` and `sdw-router` are always applied; every other `sdw-*` skill loads on demand through the router. The SDW workspace is initialized in [`.sdw/`](.sdw/) and driven by [`.sdw/config.json`](.sdw/config.json). `skillsRoot` points at `.agents/skills`, because the repository's own `skills/` folder holds runtime prompts, not SDW skills.
 
-1. Create `.agents/skills/<name>/SKILL.md` with `name` + `description` frontmatter (Cursor trigger).
-2. Document mode (read-only vs. write), env prerequisites, and step-by-step flow.
-3. Auxiliary scripts in `.agents/skills/<name>/scripts/` (e.g., `solve-pr`).
-4. Update **this** `AGENTS.md`, [`README.md`](README.md), and the table in [`docs/index.md`](docs/index.md).
-5. Generic skills reusable across projects → [workflow-skills](https://github.com/jpolvora/workflow-skills).
+**SDW commands**
 
-#### Adding a Runtime Stack
+```bash
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check   # config + workspace health
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check   # installed skills health
+node .agents/skills/sdw-router/scripts/sdw_router.cjs scan    # discover skills
+node .agents/skills/sdw-spec/scripts/sdw_spec.cjs sync        # reconcile .sdw/specs/index.specs.md
+```
 
-1. Register in `STACKS` + `getStackConfig` (`src/config.ts`).
-2. Create `skills/stacks/<name>.md`.
-3. Cover auto-detection in `test/config.test.ts`.
-4. **Sync** `README.md`, `AGENTS.md`, `docs/`, and `.env.example` when changing env vars, workflows, stacks, or engines.
+#### Updating SDW Skills from Upstream
 
-</details>
+Canonical source: [`jpolvora/spec-driven-workflow`](https://github.com/jpolvora/spec-driven-workflow). Project-scope skills live in `.agents/skills/` and are pinned per skill in [`skills-lock.json`](skills-lock.json). Requires Node.js 22.20+; run commands from the project root.
 
-#### Adding or Modifying an IDE Skill
+```bash
+npx skills list                                                        # installed skills + drift
+git ls-remote https://github.com/jpolvora/spec-driven-workflow HEAD    # upstream HEAD commit
+npx skills update -p -y                                                # update all project skills
+npx skills update sdw-run sdw-spec -p -y                               # update selected skills
+npx skills add jpolvora/spec-driven-workflow --all                     # reinstall the full set
+```
 
-1. Create `.agents/skills/<name>/SKILL.md` with `name` + `description` frontmatter (Cursor trigger).
-2. Document mode (read-only vs. write), env prerequisites, and step-by-step flow.
-3. Auxiliary scripts in `.agents/skills/<name>/scripts/` (e.g., `solve-pr`).
-4. Update **this** `AGENTS.md`, [`README.md`](README.md), and the table in [`docs/index.md`](docs/index.md).
-5. Generic skills reusable across projects → [workflow-skills](https://github.com/jpolvora/workflow-skills).
+Rules:
+
+- Upstream is the source of truth for every file under `.agents/skills/`. Never hand-edit installed skill files; fix upstream and re-run the update.
+- Review `git diff` after updating and commit the refreshed `.agents/skills/` tree together with `skills-lock.json`.
+- Never commit `.env` or secrets.
 
 #### Adding a Runtime Stack
 
@@ -286,6 +292,10 @@ npm run build             # Compiles the project (dist/index.js) — validates t
 npm test                  # Strict typecheck + unit test suite (Vitest)
 npm run test:seed         # E2E: installs fixtures locally, runs agent dry-run, validates coverage against SEED-ISSUES.md, and deallocates fixtures
 npm run seed:verify-clean # Utility to ensure the E2E suite left no tracked fixture litter in the working tree
+
+# SDW workspace (optional, for spec-driven deliveries)
+node .agents/skills/sdw-config/scripts/sdw_config.cjs check
+node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check
 ```
 
 ### Best Practices
@@ -299,18 +309,23 @@ npm run seed:verify-clean # Utility to ensure the E2E suite left no tracked fixt
 Before marking any runner change complete:
 
 1. **Behavior proved by tests** — `npm test` passes; new logic has unit/integration coverage for happy path and material edge cases.
-2. **Documentation updated** — every user- or agent-visible change reflected in the doc checklist under *Invariant Behavior* (README, AGENTS.md, docs/, skills/, `.env.example`, workflow examples as applicable).
-3. **No stale references** — remove or update mentions of removed flags, env vars, or workflows; do not document features that no longer exist.
+2. **Documentation updated** — every user- or agent-visible change reflected in the doc checklist under *Invariant Behavior* (README, AGENTS.md, docs/, skills/, `.agents/skills/`, `.sdw/`, `.env.example`, workflow examples as applicable).
+3. **No stale references** — remove or update mentions of removed flags, env vars, workflows, or skills; do not document features that no longer exist.
 4. **Cross-engine parity** — `cursor-sdk` and `opencode` share the same prompt, gate, `config.scoreMin`, and `ExecutionEngine` model capability (`validateModel`); engine names/aliases derive from the registry (`src/engine/index.ts`). `cursor-sdk` models validate against the live account catalog (`Cursor.models.list()`, no hardcoded allow-list); verify both paths when changing orchestration or validation.
 
-### Local Skills — Quick Reference
-
-See [Skills — Routing and Management](#skills--routing-and-management) above. Summary:
+### SDW Skills — Quick Reference
 
 | Skill | Usage |
 |---|---|
-| `code-review-self` | Read-only agentic review via IDE, without `@cursor/sdk`. |
-| `megabrain` | Numbered threads (`[Thread #N]`); follow-up across commits. |
-| `solve-pr` | Open GitHub threads → fix → commit/push → awaits runner. |
+| `sdw-rules` | Non-negotiable engineering rules (always applied) |
+| `sdw-router` | Intent routing across all SDW skills (always applied) |
+| `sdw-config` / `sdw-doctor` | `.sdw/` configuration and installation health |
+| `sdw-spec` | Spec authoring, EARS validation, index sync |
+| `sdw-run` / `sdw-batch` | Single-spec delivery pipeline / multi-spec queue |
+| `sdw-code-review` / `sdw-fixer` | Deep review and surgical remediation |
+| `sdw-ship-pr` | Pre-PR checks, PR shipping, review convergence |
+| `sdw-security-checks` | Secrets and credential leak gate |
+| `sdw-memory` / `sdw-retro` | Traps, knowledge store, run retrospectives |
+| `sdw-changelog` | Append delivery records to `CHANGELOG.md` |
 
-When adding or modifying skills, update this file, `README.md`, and `docs/index.md`.
+When changing SDW skills or configuration, update this file, `README.md`, and `docs/index.md`.

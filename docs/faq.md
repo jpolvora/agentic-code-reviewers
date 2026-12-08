@@ -163,9 +163,9 @@ flowchart TD
 
 **Answer:** Two layers:
 - **`skills/`** — prompts embedded by the runner in **every** CI/local execution (`SYSTEM_PROMPT.md`, `CODE_REVIEW.md`, `stacks/`, `tasks/`). Assembled by `buildAgentPrompt()`.
-- **`.agents/skills/`** — **Cursor/IDE** skills invoked manually (`/code-review-self`, `/megabrain`, `/solve-pr`).
+- **`.agents/skills/`** — installed [Spec-Driven Workflow](https://github.com/jpolvora/spec-driven-workflow) skills (`sdw-*`), configured by `.sdw/config.json`.
 
-Use the runner in production; use IDE skills for SDK-free dry-runs, conversational threads, or local GitHub fixes. Routing: [`../AGENTS.md`](../AGENTS.md) § Skills — Routing and Management; execution paths: [`workflows.md`](workflows.md).
+Use the runner in production; use SDW skills for spec authoring, implementation, code review, and PR shipping. Routing: [`../AGENTS.md`](../AGENTS.md) § SDW Autoload; execution paths: [`workflows.md`](workflows.md).
 
 ### How does tech-stack selection work?
 
@@ -443,7 +443,7 @@ If none of the heuristics identify a stack, the runner assumes `ABP/Angular` as 
 
 ### Why is there round escalation?
 
-**Answer:** To avoid the infinite **fix ↔ reviewer** loop (manual, `solve-pr`, CI auto-fix) when residual issues persist after several rounds.
+**Answer:** To avoid the infinite **fix ↔ reviewer** loop (manual, `sdw-fixer`, CI auto-fix) when residual issues persist after several rounds.
 
 ### How does escalation work?
 
@@ -607,11 +607,11 @@ Some models (especially with large diffs) finish a turn with **reasoning-only** 
 
 *Evidence:* `src/index.ts` (`config.autoFix`); `src/orchestrator/autofix-runner.ts`; [`auto-fix.md`](auto-fix.md).
 
-### What's the difference between auto-fix (CI) and the `solve-pr` skill?
+### What's the difference between auto-fix (CI) and the local `sdw-fixer` / `sdw-ship-pr` path?
 
-**Answer:** **Auto-fix CI** — triggered by `workflow_run` after code review; uses `run.sh --auto-fix` with configured engines; fixes only bot threads. **`solve-pr`** — IDE skill (`.agents/skills/solve-pr/`) for the local operator: fetches **all** open threads on the PR, fixes them, manually commits/pushes. Both require a token with PR write access.
+**Answer:** **Auto-fix CI** — triggered by `workflow_run` after code review; uses `run.sh --auto-fix` with configured engines; fixes only bot threads. **`sdw-fixer` + `sdw-ship-pr`** — local SDW path for the operator: fetch **all** open threads on the PR, apply surgical fixes, commit/push, and converge. Both require a token with PR write access.
 
-*Evidence:* `AGENTS.md` § Skills routing; [`workflows.md`](workflows.md) § Auto-fix and § solve-pr.
+*Evidence:* `AGENTS.md` § SDW Autoload; [`workflows.md`](workflows.md) § Auto-fix and § Spec-Driven Workflow skills.
 
 ### Why did the review → fix → review loop stop after the first fix?
 
@@ -682,7 +682,7 @@ Use `--dry-run` on the review runner to validate threads without publishing; aut
 |----------|--------------|
 | Does the bot fix code? | **Standard review: no.** `--auto-fix` / `auto-fix.yml` mode: **yes** (commit + push). |
 | Does it block merge? | **No** — exit 0 with issues (a GitHub ruleset can require resolved threads). |
-| Auto-fix vs solve-pr? | CI: `auto-fix.yml` + `--auto-fix`. Local IDE: `/solve-pr` skill. |
+| Auto-fix vs local fix? | CI: `auto-fix.yml` + `--auto-fix`. Local: `sdw-fixer` + `sdw-ship-pr`. |
 | Per-engine `score_min`? | **No** — same `config.scoreMin` for cursor-sdk and opencode. |
 | How is the prompt assembled? | System Prompt + CODE_REVIEW + context + diff + rules + ADO + 2-phase workflow (`prompt.ts`). |
 | Does the agent read the repo? | **Yes** — tools with `settingSources: ['project']` and read-only sandbox. |
@@ -694,7 +694,7 @@ Use `--dry-run` on the review runner to validate threads without publishing; aut
 | Can I test locally? | `npm run review -- --dry-run` at the repo root (or in the submodule if installed in `scripts/agentic-code-reviewers/`). |
 | How to contribute to the runner? | Fork → implement → `npm test` → update docs (`AGENTS.md` § Definition of Done) → PR. |
 | Where to customize criteria? | Target repo: `.agents/skills/code-review/`; runner: `skills/SYSTEM_PROMPT.md`. |
-| IDE skills vs runtime? | Runtime: `skills/` (CI); IDE: `.agents/skills/` — see [`../AGENTS.md`](../AGENTS.md) § Skills and [`workflows.md`](workflows.md). |
+| SDW skills vs runtime? | Runtime: `skills/` (CI); SDW: `.agents/skills/` + `.sdw/` — see [`../AGENTS.md`](../AGENTS.md) § SDW Autoload and [`workflows.md`](workflows.md). |
 | Work items in the review? | If linked to the PR + ADO token — step [§7](#7-user-story-task-and-ado-context); **not** in `SYSTEM_PROMPT.md`. |
 | Is US/Task part of the system prompt? | **No** — dynamic ADO API content appended to the composed prompt ([§8](#8-prompt-assembly-system_prompt-vs-runtime)). |
 | How to configure the model? | `--model` > `AGENTIC_CODE_REVIEWERS_MODEL` > default `composer-2.5`; `cursor-sdk` validated against the live account catalog (`Cursor.models.list()`). |
