@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # loadConfig requires a provider token even for dry-run; tests never call GitHub.
-      AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: test-token
+      # Keep only GITHUB_TOKEN: test/config.test.ts clears it per case for ADO isolation.
       GITHUB_TOKEN: test-token
     strategy:
       fail-fast: false
