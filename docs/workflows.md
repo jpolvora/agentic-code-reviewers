@@ -122,7 +122,23 @@ The runner's `continue-on-error: true` check **does not** block merge by itself 
 
 ### Release (`release.yml`)
 
-On merge to `main`: `npm test` → build all engines → validate `dist/engine/` → bump patch (`[skip ci]`) → publish runtime artifacts to the `release` branch (consumed by `run.sh`).
+On merge to `main`: `npm test` → build all engines (`cursor-sdk`, `opencode`, `opencode-v2`) → validate `dist/engine/` → publish runtime artifacts to the `release` branch (consumed by `run.sh`).
+
+The workflow **does not bump the version** — it deploys whatever `package.json` declares. Bump it explicitly in a reviewed PR to `main`:
+
+```bash
+npm version <x.y.z> --no-git-tag-version
+git add package.json package-lock.json
+git commit -m "chore: bump version to <x.y.z>"
+```
+
+| Branch | Role |
+|--------|------|
+| `main` | Protected source (PR + resolved threads); merges trigger the release |
+| `develop` | Integration mirror, fast-forwarded to `main`; never publishes |
+| `release` | Generated artifacts, force-pushed by CI; pinned by consumers (`run.sh`, `review-remote.yml@release`); never edited |
+
+`run.sh` reads the version from the cloned `release` branch and logs `agentic-code-reviewers v{version} ({engine})`. A `[skip ci]` head commit suppresses the deploy; a merge without a bump redeploys the same version. `npm run build:release` is the manual local alternative.
 
 Required secrets: `CURSOR_API_KEY`, `OPENCODE_API_KEY`. Optional `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` (PAT) for thread resolution.
 
