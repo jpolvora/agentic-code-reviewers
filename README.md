@@ -419,7 +419,7 @@ Utilize o template pronto do projeto: [`azure-pipelines-cursor-code-review.yml`]
 | [`.github/workflows/code-review.yml`](.github/workflows/code-review.yml) | PR → **`main`**; `workflow_dispatch` | Review deste repo via `run.sh --local` (matrix por engine) |
 | [`.github/workflows/auto-fix.yml`](.github/workflows/auto-fix.yml) | `workflow_run` após code review; `workflow_dispatch` | Auto-fix sequencial (cursor-sdk → opencode) após review bem-sucedido |
 | [`.github/workflows/review-remote.yml`](.github/workflows/review-remote.yml) | `workflow_call` | Reusable workflow para **outros repositórios** (modo remoto) |
-| [`.github/workflows/release.yml`](.github/workflows/release.yml) | Push/merge → **`main`** | Testes, build de todas as engines, bump e deploy na branch `release` |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml) | Push/merge → **`main`** | Testes, build de todas as engines e deploy da versão de `package.json` na branch `release` (o CI **não** incrementa versão) |
 
 ##### Política de merge (`main`)
 
@@ -487,8 +487,28 @@ Após merge em **`main`**, o workflow de release:
 1. Roda `npm test`
 2. Compila TypeScript (`npm run build`) — **todas** as engines (`cursor-sdk`, `opencode`, `opencode-v2`)
 3. Valida artefatos em `dist/engine/`
-4. Incrementa versão patch em `main` (`[skip ci]` evita loop)
-5. Publica artefatos de runtime na branch **`release`** (consumida pelo `run.sh`)
+4. Publica os artefatos de runtime na branch **`release`** (consumida pelo `run.sh`) com a versão declarada em `package.json`
+
+O CI **não incrementa** a versão. O bump é explícito e revisado em PR para `main`:
+
+```bash
+npm version <x.y.z> --no-git-tag-version   # atualiza package.json + package-lock.json
+git add package.json package-lock.json
+git commit -m "chore: bump version to <x.y.z>"
+# push da branch + PR para main
+```
+
+Após o merge, o deploy publica a nova versão e os logs dos consumidores passam a exibir `agentic-code-reviewers v<x.y.z>`. Commits com `[skip ci]` no head não disparam o workflow.
+
+**Modelo de branches**
+
+| Branch | Papel |
+| :--- | :--- |
+| **`main`** | Fonte revisada e protegida (PR obrigatória + threads de review resolvidas). Todo merge dispara o release. |
+| **`develop`** | Integração; acompanha `main` via fast-forward e **não** publica releases. |
+| **`release`** | Artefatos gerados (`dist/`, `skills/`, `package.json`, `run.sh`); histórico próprio, force-push do CI. **Nunca** editar à mão nem mergear `main` nela. |
+
+Local e remoto devem acompanhar as mesmas refs (`git fetch --prune`; fast-forward em `main`/`develop`; `release` apenas rastreia `origin/release`).
 
 **Secrets obrigatórios** (Settings → Secrets and variables → Actions):
 
@@ -694,6 +714,7 @@ npm run review -- --dry-run --engine opencode --model opencode-go/deepseek-v4-fl
 | `npm test` | Executa validações de tipo (`tsc --noEmit`) e a suite de testes unitários. |
 | `npm run test:seed` | Roda o teste E2E: instala fixtures temporárias de defeito, executa a análise com agente em modo dry-run/seed e valida se todos os cenários de `SEED-ISSUES.md` foram detectados pelo agente. |
 | `npm run build` | Compila o projeto TypeScript para JavaScript na pasta `dist/`. |
+| `npm run build:release` | Release manual: incrementa a versão patch, compila e publica os artefatos na branch `release`. O fluxo recomendado continua sendo o PR de bump em `main`. |
 
 ---
 
@@ -711,6 +732,7 @@ npm run review -- --dry-run --engine opencode --model opencode-go/deepseek-v4-fl
 *   `.agents/skills/` : Skills do Spec-Driven Workflow (`sdw-*` e `ws-memo`) instaladas via `npx skills`, fixadas em `skills-lock.json`.
 *   `.sdw/` : Workspace SDW (`config.json`, `specs/`, `state/`, `memory/`).
 *   `.github/workflows/auto-fix.yml` : Pipeline de auto-fix (self-healing) acionada após code review.
+*   `.github/workflows/release.yml` : Testes/build no push para `main` e deploy dos artefatos (versão de `package.json`) na branch `release`.
 *   `run.sh` : Runner portátil (modo remoto via branch `release` ou `--local` para CI/dev).
 *   `examples/consumer-github-workflow.yml` : Template de workflow para repositórios consumidores.
 *   `.github/workflows/review-remote.yml` : Reusable workflow GitHub Actions para consumidores.

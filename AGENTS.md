@@ -178,6 +178,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `.github/rulesets/agentic-main.json` | Branch ruleset on **`main`**: PR required, all review threads resolved before merge. Apply via `scripts/apply-rulesets.sh`. |
 | `.github/workflows/review-remote.yml` | Reusable workflow for consumer repositories. |
 | `.github/workflows/auto-fix.yml` | CI self-healing loop — triggers after successful code review (`workflow_run`) |
+| `.github/workflows/release.yml` | Push to `main`: `npm test` → build → validate `dist/engine/` → force-push runtime artifacts (`dist/`, `skills/`, `package.json`, `run.sh`) to `release`. Version comes from `package.json`; CI never bumps it. |
 | `examples/consumer-github-workflow.yml` | Copy-paste template for GitHub consumers. |
 | `src/orchestrator/autofix-runner.ts` | Auto-fix flow: threads abertas com arquivo+linha (`fileReviewThreads`), subagents per file, cooperative resolve |
 | `src/git/autofix-commit.ts` | Consolidated commit and push after auto-fix |
@@ -195,6 +196,24 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `skills/CODE_REVIEW.md` | Generic code review harness (injected into the prompt). |
 | `.agents/skills/` | Installed **Spec-Driven Workflow (SDW)** skills (see § SDW Autoload). |
 | `.sdw/` | SDW workspace: `config.json`, specs, run state, memory (see § SDW Autoload). |
+
+### Branching and Release
+
+- **`main`** — source of truth, protected by the `agentic-main` ruleset (PR only, review threads resolved).
+- **`develop`** — integration branch, kept fast-forwarded to `main`; never publishes a release.
+- **`release`** — generated artifact branch (own history, force-pushed by `release.yml`); never edit it or merge `main` into it. Consumed by `run.sh` and `review-remote.yml@release`.
+
+Version bumps are explicit and reviewed in a PR to `main` — the CI **does not** bump:
+
+```bash
+npm version <x.y.z> --no-git-tag-version   # package.json + package-lock.json
+git add package.json package-lock.json
+git commit -m "chore: bump version to <x.y.z>"
+```
+
+Merging the bump triggers `release.yml`, which redeploys `release` with that `package.json` version. `run.sh` reads the version from the cloned `release` branch and logs `agentic-code-reviewers v{version} ({engine})`, so consumers pick up the new version on their next run. A `[skip ci]` head commit suppresses the deploy; a merge without a bump redeploys the same version. `npm run build:release` remains the manual local path (bumps patch, builds, force-pushes `release`).
+
+Keep local branches tracking their remotes: `git fetch --prune`, fast-forward `main`/`develop`, and let `release` only track `origin/release`.
 
 ### Skills — Routing and Management
 
