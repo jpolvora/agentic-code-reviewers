@@ -1,5 +1,5 @@
-# Merge em main → testes, build de todas as engines, bump de versão e deploy na branch release.
-# Commits com [skip ci] no message (ex.: bump automático) não re-disparam este workflow.
+# Merge em main → testes, build de todas as engines e deploy da versão de package.json na branch release.
+# O CI não incrementa versão; commits com [skip ci] no message não re-disparam este workflow.
 name: Release and Deploy
 
 on:
