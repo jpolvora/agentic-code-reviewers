@@ -5,7 +5,7 @@ title: "Port documentation website from cursor-reviewer"
 source: local
 type: feature
 priority: medium
-status: draft
+status: implemented
 specDate: 2026-12-13
 ---
 # Specification — Port documentation website from cursor-reviewer
