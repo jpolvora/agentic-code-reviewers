@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agentic Code Reviewers — Multi-Engine PR Code Reviews</title>
+  <meta name="description" content="Portable multi-agent Pull Request code reviewer (Cursor SDK, OpenCode v1/v2) for GitHub and Azure DevOps CI/CD pipelines.">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
+  <link rel="stylesheet" href="assets/css/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/marked@15.0.6/marked.min.js"></script>
+</head>
+<body>
+
+<nav>
+  <div class="inner">
+    <a href="#" class="logo">Agentic Code Reviewers</a>
+    <a href="#about">About</a>
+    <a href="#how-it-works">How It Works</a>
+    <a href="#install">Install & CI</a>
+    <a href="#catalog">Skills Catalog</a>
+    <div class="nav-right">
+      <a href="https://github.com/jpolvora/agentic-code-reviewers" class="star-btn" target="_blank" rel="noopener">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"></path></svg>
+        Star repo
+      </a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <h1>Agentic <span>Code Reviewers</span></h1>
+  <p>A portable, multi-agent code review runner for Pull Requests. The LLM execution layer is pluggable (<strong>Cursor SDK</strong>, <strong>OpenCode</strong>, or <strong>OpenCode v2</strong>); the review-only agent posts surgical thread suggestions directly to your PR on GitHub or Azure DevOps.</p>
+  <div class="badges">
+    <span class="badge">16 skills</span>
+    <span class="badge">Node.js 22.13+</span>
+    <span class="badge">GitHub & ADO</span>
+    <span class="badge">MIT License</span>
+  </div>
+</header>
+
+<section id="about">
+  <h2>Product Overview</h2>
+  <div class="skill-grid" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Multi-Engine Core</div>
+      <div class="desc">One orchestrator, prompt, and gate — three swappable engines: <code>cursor-sdk</code> (default), <code>opencode</code> (v1), and <code>opencode-v2</code>. It acts as an autonomous senior code reviewer, performing triage and deep investigation on your PR diffs in read-only mode.</div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Surgical Threads</div>
+      <div class="desc">Only reports actionable problems with clear severity scoring (0–10). Avoids noise and styling nits by enforcing a strict score threshold.</div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Auto-Fix Self-Healing Loop</div>
+      <div class="desc">On GitHub, the optional auto-fix workflow applies surgical fixes to open bot threads, validates the build, commits and pushes, then resolves the threads — triggering a fresh review round. See <a href="auto-fix.md">docs/auto-fix.md</a>.</div>
+    </div>
+  </div>
+</section>
+
+<section id="how-it-works">
+  <h2>How It Works</h2>
+  <div style="background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 32px; margin-bottom: 24px;">
+    <h3 style="color: var(--accent); margin-bottom: 12px;">Two-Phase Review Model</h3>
+    <p style="color: var(--text-muted); margin-bottom: 16px; font-size: 0.95rem;">
+      To minimize false positives, the agent analyzes code in two distinct sequential phases:
+    </p>
+    <ol style="padding-left: 20px; color: var(--text-muted); font-size: 0.9rem; line-height: 1.8;">
+      <li><strong>Phase 1 — Triage:</strong> Scans the diff to identify potential bugs, logical issues, security risks, or architectural discrepancies. All non-issues, stylistic nits, and stylistic rules are immediately skipped.</li>
+      <li><strong>Phase 2 — Investigation:</strong> The agent performs structural research on the candidates by reading caller files, test cases, and adjacent models using <code>read_file</code> and <code>grep_search</code>. An issue is only reported if it satisfies a structured 4-step proof (Evidence, Scenario, Protection Gap, Alternative Discards).</li>
+      <li><strong>Deterministic Gates:</strong> Candidates must pass the score/severity gate and Safe Outputs validation (diff-line anchoring, protected paths, secret scanning) before anything is published.</li>
+    </ol>
+  </div>
+</section>
+
+<section id="install">
+  <h2>Installation & CI Integration</h2>
+  <div class="install-steps">
+    <div class="install-step">
+      <h4>Local Setup</h4>
+      <p>Configure your <code>.env</code> file with your engine credentials:</p>
+      <pre><code>AGENTIC_CODE_REVIEWERS_ENGINE=cursor-sdk
+AGENTIC_CODE_REVIEWERS_MODEL=composer-2.5
+CURSOR_API_KEY="your_api_key"</code></pre>
+      <p style="margin-top: 8px;">Run a dry-run review locally:</p>
+      <pre><code>npm run review -- --dry-run</code></pre>
+    </div>
+    <div class="install-step">
+      <h4>GitHub Actions Workflow</h4>
+      <p>Use the reusable workflow from the <code>release</code> branch:</p>
+      <pre><code>jobs:
+  review:
+    uses: jpolvora/agentic-code-reviewers/.github/workflows/review-remote.yml@release
+    with:
+      score_min: '6'
+    secrets:
+      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}</code></pre>
+    </div>
+    <div class="install-step">
+      <h4>Azure Pipelines</h4>
+      <p>Use the template in the repository root (<code>azure-pipelines-cursor-code-review.yml</code>) or run remotely via cURL:</p>
+      <pre><code>- script: |
+    curl -fsSL https://raw.githubusercontent.com/jpolvora/agentic-code-reviewers/release/run.sh | bash -s -- \
+      --engine cursor-sdk --model composer-2.5 \
+      --ado --org "MyOrg" --project "MyProject" --repo "MyRepo" \
+      --pr-id $(System.PullRequest.PullRequestId)
+  env:
+    CURSOR_API_KEY: $(CURSOR_API_KEY)
+    SYSTEM_ACCESSTOKEN: $(System.AccessToken)</code></pre>
+    </div>
+  </div>
+</section>
+
+<section id="catalog">
+  <h2>Skill Catalog</h2>
+
+  <!-- Category: Workflow &amp; Delivery -->
+  <div class="layer">
+    <h3>Workflow &amp; Delivery <span class="count">(6)</span></h3>
+    <p class="layer-desc" style="color:var(--text-muted);font-size:0.875rem;margin-bottom:16px;">Specification lifecycle, orchestration, review, fixing, and PR shipping (Spec-Driven Workflow).</p>
+    <div class="skill-grid">
+      <div class="skill-card" data-path=".agents/skills/sdw-batch/SKILL.md">
+        <div class="name">sdw-batch</div>
+        <div class="desc">Queue multiple specifications and delegate each one to sdw-run as an independent single-specification run.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-batch/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-code-review/SKILL.md">
+        <div class="name">sdw-code-review</div>
+        <div class="desc">Deep working-tree code review, actionable fix planning, and orchestrator delegation.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-code-review/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-fixer/SKILL.md">
+        <div class="name">sdw-fixer</div>
+        <div class="desc">Shared findings intake and surgical remediation for SDW review, verification, and ship loops.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-fixer/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-run/SKILL.md">
+        <div class="name">sdw-run</div>
+        <div class="desc">End-to-end workflow orchestrator that coordinates spec execution, subagent dispatch, review loops, and delivery.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-run/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-ship-pr/SKILL.md">
+        <div class="name">sdw-ship-pr</div>
+        <div class="desc">Standalone PR shipping, pre-PR requirement checks, SCM PR creation/reuse, and review convergence.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-ship-pr/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-spec/SKILL.md">
+        <div class="name">sdw-spec</div>
+        <div class="desc">Specification lifecycle, authoring, synchronization, and formatting manager integrated with sdw-run.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-spec/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- Category: Governance &amp; Quality -->
+  <div class="layer">
+    <h3>Governance &amp; Quality <span class="count">(8)</span></h3>
+    <p class="layer-desc" style="color:var(--text-muted);font-size:0.875rem;margin-bottom:16px;">Engineering rules, routing, configuration, installation health, security checks, constitution, and retrospectives.</p>
+    <div class="skill-grid">
+      <div class="skill-card" data-path=".agents/skills/sdw-changelog/SKILL.md">
+        <div class="name">sdw-changelog</div>
+        <div class="desc">Record completed task delivery history by appending prompt, work, and result entries to the project changelog.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-changelog/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-config/SKILL.md">
+        <div class="name">sdw-config</div>
+        <div class="desc">Manage .sdw project configuration and directory structure. Trigger when initializing .sdw in a project, verifying .sdw structure, or parsing .sdw/config.json.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-config/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-doctor/SKILL.md">
+        <div class="name">sdw-doctor</div>
+        <div class="desc">Installation and workspace health checker for SDW skills across upstream, local, global, and hybrid modes.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-doctor/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-project/SKILL.md">
+        <div class="name">sdw-project</div>
+        <div class="desc">Maintain the optional auto-generated Product Constitution, a current-state rollup derived only from implemented specifications.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-project/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-retro/SKILL.md">
+        <div class="name">sdw-retro</div>
+        <div class="desc">Retrospective over a completed sdw-run run, automatic when retro.enabled is true, reporting evidence-bound friction signals, transcript command slips, and improvement candidates.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-retro/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-router/SKILL.md">
+        <div class="name">sdw-router</div>
+        <div class="desc">Always-autoloaded router that dispatches user prompts and intents across all SDW skills.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-router/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-rules/SKILL.md">
+        <div class="name">sdw-rules</div>
+        <div class="desc">Non-negotiable product rules — plan before change, explicit authorization, simplicity, surgical scope, empirical verification, and product guarantees.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-rules/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-security-checks/SKILL.md">
+        <div class="name">sdw-security-checks</div>
+        <div class="desc">Configurable pre-commit secrets, credentials, and PII leak gate scanner</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-security-checks/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- Category: Memory -->
+  <div class="layer">
+    <h3>Memory <span class="count">(2)</span></h3>
+    <p class="layer-desc" style="color:var(--text-muted);font-size:0.875rem;margin-bottom:16px;">Traps, decisions, and knowledge continuity across sessions.</p>
+    <div class="skill-grid">
+      <div class="skill-card" data-path=".agents/skills/sdw-memory/SKILL.md">
+        <div class="name">sdw-memory</div>
+        <div class="desc">Central product knowledge wrapper — query, record, consolidate, and classify traps, gaps, patterns, and errors across pluggable store backends.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-memory/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/ws-memo/SKILL.md">
+        <div class="name">ws-memo</div>
+        <div class="desc">Route agent working memory through spec-memo MCP (11 tools) and matching CLI extras.   Trigger on memo vault, bootstrap brief, upsert trap/decision/spec/plan, search vault,   prompt history, session tracking, promote ADR, check version, install skills,   memo doctor, rank traps, canvas, serve --sse, status monitor, import/export vault,   sync-vault, uninstall/teardown, or host MCP wiring / deployment mode (local, hybrid, remote)   via memo setup. Not for first-time workflow-skills consumer enable or config.json   (that is ws-spec-memo).</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/ws-memo/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v0.38.1</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <p>MIT License &mdash; <a href="https://github.com/jpolvora/agentic-code-reviewers">jpolvora/agentic-code-reviewers</a> &mdash; Documentation: <a href="index.md">docs/index.md</a></p>
+</footer>
+
+<!-- Modal -->
+<div id="skill-modal" class="modal-overlay">
+  <div class="modal-content">
+    <div class="modal-header">
+      <span class="modal-title"></span>
+      <div class="modal-actions">
+        <button class="close-btn" title="Close">&times;</button>
+      </div>
+    </div>
+    <div class="modal-tabs">
+      <button class="modal-tab active" data-tab="preview">Preview</button>
+      <button class="modal-tab" data-tab="raw">Raw</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-panel" id="modal-panel-preview">
+        <div class="modal-markdown"></div>
+      </div>
+      <div class="modal-panel hidden" id="modal-panel-raw">
+        <div class="raw-toolbar">
+          <span class="raw-label">.agents/skills/&hellip;/SKILL.md</span>
+          <button class="copy-btn" title="Copy raw markdown">Copy</button>
+        </div>
+        <pre class="modal-raw"></pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const RAW_BASE = 'https://raw.githubusercontent.com/jpolvora/agentic-code-reviewers/main/';
+  const modal = document.getElementById('skill-modal');
+  const modalTitle = modal.querySelector('.modal-title');
+  const modalMarkdown = modal.querySelector('.modal-markdown');
+  const modalRaw = modal.querySelector('.modal-raw');
+  const closeBtn = modal.querySelector('.close-btn');
+  const copyBtn = modal.querySelector('.copy-btn');
+  const tabs = modal.querySelectorAll('.modal-tab');
+  const panelPreview = document.getElementById('modal-panel-preview');
+  const panelRaw = document.getElementById('modal-panel-raw');
+
+  var rawFullText = '';
+  var rawBodyText = '';
+
+  function closeModal() {
+    modal.classList.remove('open');
+    document.body.style.overflow = '';
+  }
+
+  function switchTab(tab) {
+    tabs.forEach(function(t) {
+      t.classList.toggle('active', t.dataset.tab === tab);
+    });
+    panelPreview.classList.toggle('hidden', tab !== 'preview');
+    panelRaw.classList.toggle('hidden', tab !== 'raw');
+  }
+
+  tabs.forEach(function(tab) {
+    tab.addEventListener('click', function() {
+      switchTab(this.dataset.tab);
+    });
+  });
+
+  closeBtn.addEventListener('click', closeModal);
+  modal.addEventListener('click', function(e) {
+    if (e.target === modal) closeModal();
+  });
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') closeModal();
+  });
+
+  function stripFrontmatter(text) {
+    return text.replace(/^---[\s\S]*?---\n*/, '');
+  }
+
+  copyBtn.addEventListener('click', function() {
+    if (!rawFullText) return;
+    navigator.clipboard.writeText(rawFullText).then(function() {
+      copyBtn.textContent = 'Copied!';
+      setTimeout(function() { copyBtn.textContent = 'Copy'; }, 2000);
+    }).catch(function() {
+      copyBtn.textContent = 'Failed';
+      setTimeout(function() { copyBtn.textContent = 'Copy'; }, 2000);
+    });
+  });
+
+  document.querySelectorAll('.view-skill').forEach(function(link) {
+    link.addEventListener('click', function(e) {
+      e.preventDefault();
+      const path = this.getAttribute('data-path');
+      const card = this.closest('.skill-card');
+      const name = card.querySelector('.name').textContent;
+      const url = RAW_BASE + path;
+
+      // Reset state
+      rawFullText = '';
+      rawBodyText = '';
+      modalTitle.textContent = name;
+      modalMarkdown.innerHTML = '<p style="color:var(--text-muted)">Loading...</p>';
+      modalRaw.textContent = '';
+      copyBtn.textContent = 'Copy';
+      switchTab('preview');
+      modal.classList.add('open');
+      document.body.style.overflow = 'hidden';
+
+      fetch(url)
+        .then(function(res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.text();
+        })
+        .then(function(text) {
+          rawFullText = text;
+          rawBodyText = stripFrontmatter(text);
+          var html = marked.parse(rawBodyText, { breaks: true, gfm: true });
+          modalMarkdown.innerHTML = html;
+          modalRaw.textContent = text;
+        })
+        .catch(function(err) {
+          var errMsg = 'Failed to load skill: ' + err.message;
+          modalMarkdown.innerHTML = '<p style="color:var(--text-muted)">' + errMsg + '</p><pre style="color:var(--accent-orange);margin-top:8px">' + url + '</pre>';
+          modalRaw.textContent = errMsg + '\n' + url;
+        });
+    });
+  });
+})();
+</script>
+
+</body>
+</html>

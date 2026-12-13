@@ -25,6 +25,22 @@ function findProjectRoot(startDir) {
 }
 
 /**
+ * Reads the product version from the repository package.json.
+ * Skills never store their own version; the LLM renders this value as v<version>.
+ */
+function readProductVersion(root) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    if (pkg && pkg.name === 'spec-driven-workflow' && typeof pkg.version === 'string') {
+      return pkg.version;
+    }
+  } catch (e) {
+    // No readable package.json at this root; the version stays empty.
+  }
+  return '';
+}
+
+/**
  * Parses simple YAML frontmatter from a markdown file without external dependencies.
  */
 function parseFrontmatter(content) {
@@ -66,6 +82,7 @@ function parseFrontmatter(content) {
 function scanSkills(options) {
   const root = path.resolve((options && options.root) || findProjectRoot());
   const discovered = new Map();
+  const productVersion = readProductVersion(root);
 
   const home = (options && 'homeDir' in options) ? options.homeDir : os.homedir();
   const searchLocations = [
@@ -118,7 +135,7 @@ function scanSkills(options) {
                 skillMdPath,
                 hasSkillMd,
                 locationType: loc.type,
-                version: metadata.version || '0.1.0',
+                version: metadata.version || (loc.type === 'canonical' ? productVersion : ''),
                 description: metadata.description || '',
                 invocationNames: metadata.invocation_names || [skillName],
                 exists: true,
@@ -194,6 +211,11 @@ const INTENT_RULES = {
     primaryKeywords: ['code-review', 'code review', 'review code', 'sdw-code-review', 'deep review'],
     secondaryKeywords: ['review findings', 'fix review', 'review fix plan', 'run review', 'review working tree', 'blocking findings', 'code review report'],
     recommendedOption: 'Run deep working-tree code review and fix planning using sdw-code-review'
+  },
+  'sdw-project': {
+    primaryKeywords: ['constitution', 'product constitution', 'current-state', 'current state', 'project rollup'],
+    secondaryKeywords: ['update constitution', 'bootstrap constitution', 'constitution check', 'constitution update', 'sdw-project'],
+    recommendedOption: 'Update, bootstrap, or check the product constitution using sdw-project'
   }
 };
 

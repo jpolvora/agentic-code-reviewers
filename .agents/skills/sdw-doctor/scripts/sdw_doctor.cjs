@@ -17,6 +17,7 @@ const EXPECTED_SKILLS = [
   'sdw-doctor',
   'sdw-fixer',
   'sdw-memory',
+  'sdw-project',
   'sdw-run',
   'sdw-retro',
   'sdw-router',
@@ -30,7 +31,7 @@ const CORE_SKILLS = ['sdw-config', 'sdw-run', 'sdw-router', 'sdw-rules', 'sdw-sp
 
 const SKILL_LINE_LIMIT = 120;
 const RULES_LINE_LIMIT = 80;
-const REQUIRED_FRONTMATTER = ['name', 'description', 'version', 'invocation_names'];
+const REQUIRED_FRONTMATTER = ['name', 'description', 'invocation_names'];
 
 const INSTALL_REMEDIATION = [
   'npx skills add jpolvora/spec-driven-workflow -y',
@@ -222,7 +223,7 @@ function quickCheckGlobal(globalRoot, findings) {
       continue;
     }
     const fm = parseFrontmatter(content);
-    if (!fm || !fm.name || !fm.version) {
+    if (!fm || !fm.name) {
       findings.push(finding('warning', 'global-skill-frontmatter', skillName, `Global skill "${skillName}" has incomplete frontmatter`));
     }
   }
@@ -254,7 +255,7 @@ function checkWorkspace(root, findings) {
         validator = null;
       }
       if (validator && typeof validator.validateConfigSchema === 'function') {
-        const result = validator.validateConfigSchema(config);
+        const result = validator.validateConfigSchema(config, root);
         for (const error of result.errors || []) {
           findings.push(finding('error', 'workspace-config-schema', '.sdw/config.json', error));
         }
@@ -527,7 +528,7 @@ function runSmokeTest(options = {}) {
       specsDir: '{projectRoot}/.sdw/specs',
       stateDir: '{projectRoot}/.sdw/state',
       sandboxDir: '{projectRoot}/.sdw/sandbox',
-      scoreMin: 8,
+      scoreMin: 9,
       scoring: { judgeCommand: 'node .sdw/smoke/judge.cjs' },
       codeReview: { mode: 'cli' },
       implementation: {

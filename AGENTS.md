@@ -178,6 +178,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `.github/rulesets/agentic-main.json` | Branch ruleset on **`main`**: PR required, all review threads resolved before merge. Apply via `scripts/apply-rulesets.sh`. |
 | `.github/workflows/review-remote.yml` | Reusable workflow for consumer repositories. |
 | `.github/workflows/auto-fix.yml` | CI self-healing loop — triggers after successful code review (`workflow_run`) |
+| `.github/workflows/deploy-site.yml` | GitHub Pages docs site — on push to `main`, regenerates the skill catalog in `docs/index.html` via `scripts/build-site.js` (Node stdlib only) and commits `docs/` back with `[skip ci]` |
 | `examples/consumer-github-workflow.yml` | Copy-paste template for GitHub consumers. |
 | `src/orchestrator/autofix-runner.ts` | Auto-fix flow: threads abertas com arquivo+linha (`fileReviewThreads`), subagents per file, cooperative resolve |
 | `src/git/autofix-commit.ts` | Consolidated commit and push after auto-fix |

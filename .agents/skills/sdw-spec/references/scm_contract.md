@@ -28,7 +28,7 @@ interface ScmProvider {
    * Blocks until the pull-request checks settle, when supported.
    * Rejects with a descriptive error when the capability is unavailable.
    */
-  watchPrChecks(prNumber: string | number, options?: { intervalSeconds?: number }): Promise<string>;
+  watchPrChecks(prNumber: string | number, options?: { intervalSeconds?: number; timeoutMs?: number }): Promise<string>;
 
   /**
    * Reports whether the pull request actually reached the MERGED/completed
@@ -52,11 +52,36 @@ All provider implementations must return items normalized to this canonical stru
     "When Y occurs, the system shall do Z"
   ],
   "source": "github",
+  "repo": "org/repo",
+  "org": null,
+  "project": null,
   "url": "https://github.com/org/repo/issues/1234",
   "state": "open",
-  "tags": ["feature", "backend"]
+  "tags": ["feature", "backend"],
+  "invariantsTouched": ["optional retro hint, lifted verbatim on import"],
+  "knownConsumers": ["optional retro hint, lifted verbatim on import"]
 }
 ```
+
+`repo` is set by the GitHub provider from the item URL; `org` and `project` are set by the Azure DevOps provider, which refuses a work item when neither coordinate is derivable. `sdw-spec import` persists only the truthy ones (see §2.1).
+
+`invariantsTouched` and `knownConsumers` are optional retro hints (spec 00105 AC5). Providers ordinarily omit them; when present on the fetched item, in the retro candidate JSON handed to `sdw-spec import --candidate <path>`, or passed as repeatable `--invariants-touched` / `--known-consumers` flags, import lifts them verbatim into the `## Invariants & Edge Cases` section.
+
+### 2.1 Persisted Specification Coordinates (spec 00080)
+
+When `sdw-spec import` writes a specification from a tracker item, it persists the provider coordinates in the spec frontmatter so the closing reference is a pure function of persisted values:
+
+| Frontmatter key | Shape | Meaning |
+|---|---|---|
+| `sourceIssue` | positive integer | Tracker issue or work-item number. |
+| `sourceRepo` | `owner/repo` | Repository that owns the GitHub issue, for cross-repository delivery. |
+| `sourceOrg` | non-empty segment | Azure DevOps organization; provenance only. |
+| `sourceProject` | non-empty segment | Azure DevOps project; provenance only. |
+| `sourceUrl` | absolute URL | Canonical item URL returned by the provider. |
+
+The validator checks `sourceIssue` and `sourceRepo` only when present: a non-integer `sourceIssue` or a `sourceRepo` outside `owner/repo` is rejected with an error naming the offending key. Specs that omit these keys stay valid.
+
+`sdw-ship-pr` renders the closing reference from these keys: `github` with `sourceRepo` → `Closes <sourceRepo>#<sourceIssue>`; `github` without `sourceRepo` → `Closes #<sourceIssue|id>`; `azure-devops` → `Fixes AB#<sourceIssue|id>`. A tracker specification that resolves no closing reference fails the `closing-reference` pre-PR gate (see `sdw-ship-pr/references/ship_protocol.md` §1.4).
 
 ## 3. Provider Implementations
 
@@ -69,3 +94,7 @@ All provider implementations must return items normalized to this canonical stru
 - Uses Azure DevOps CLI (`az boards work-item show --id <id> --output json`) or REST API.
 - Normalizes `System.Title`, `System.Description`, `Microsoft.VSTS.Common.AcceptanceCriteria`, `System.State`, `System.Tags`.
 - Converts HTML description/acceptance criteria to clean Markdown.
+- Native check watch: `supportsNativeWatch()` is `false` (inherited from the base contract); convergence always uses the caller's bounded poll-interval fallback, never a provider-side blocking watch.
+
+### Gitea: not a supported provider
+- There is no Gitea provider implementation. The factory (`createScmProvider`) accepts only `github` and `azure-devops` (plus `none` for disabled SCM); any other `scmProvider` value, including `gitea`, is refused. Adding Gitea requires its own provider implementation, factory registration, config-schema enumeration, contract tests, and documentation, as a separate specification.

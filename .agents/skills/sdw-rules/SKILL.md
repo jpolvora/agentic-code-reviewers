@@ -1,7 +1,6 @@
 ---
 name: sdw-rules
 description: Non-negotiable product rules — plan before change, explicit authorization, simplicity, surgical scope, empirical verification, and product guarantees.
-version: 0.2.0
 invocation_names:
   - sdw-rules
   - sdw-rules doctor
@@ -11,6 +10,7 @@ invocation_names:
 # sdw-rules
 
 > When this skill is loaded, output "sdw-rules loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 ## 🛑 NON-NEGOTIABLE PRODUCT RULES
 
@@ -36,6 +36,8 @@ These rules override convenience. Apply them in every mode, on every harness and
 7. **Product Guarantees.** Preserve zero runtime npm dependencies, Node.js 22 standard library, deterministic CLI anchors, harness/agent agnosticism, portable paths, and file-based contracts.
 8. **Immutable Test Assertions.** When active (`enableTestingFeatures`), Code implementers are strictly prohibited from modifying test assertions to force test passes; satisfy tests exclusively through production code.
 9. **Zero Work Loss & Surgical Commits.** Never discard, clean, or reset unowned work (`git reset --hard`, `git clean -fd` forbidden). Stage and commit only task-owned files; never sweep unowned WIP or newly authored specs into commits. If operations require a clean tree, safely stash (`git stash push -u`) and restore after. Let humans decide.
+10. **Validate Model Configuration.** When a request changes `llmConfig` or any model key, validate canonical model names through `sdw-config check` before applying; `current` is the valid default that inherits the host agent's model.
+11. **Constitution Delivery Update.** When `constitution.enabled` is true, after delivering a specification (sdw-run Step 8, an sdw-batch item, or sdw-ship-pr), update the constitution through `sdw-project` before declaring delivery complete; when disabled, do nothing.
 
 ## 🧠 MEMORY-FIRST — MANDATORY FOR EVERY SKILL
 

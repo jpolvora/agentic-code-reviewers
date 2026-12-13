@@ -1,7 +1,6 @@
 ---
 name: sdw-fixer
 description: Shared findings intake and surgical remediation for SDW review, verification, and ship loops.
-version: 0.1.0
 invocation_names:
   - sdw-fixer
   - sdw-fixer run
@@ -11,6 +10,7 @@ invocation_names:
 # sdw-fixer
 
 > When this skill is loaded, output "sdw-fixer loaded."
+> Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
 Single remediation authority for Spec-Driven Workflow. Scores one finding batch once, sweeps defect-class siblings, injects memory hints, applies surgical edits, then emits a structured report.
 
@@ -43,6 +43,10 @@ Single remediation authority for Spec-Driven Workflow. Scores one finding batch 
 5. **Report Results & Register Learning via sdw-memory**
    Write `{ batchId, fixed, skipped, covered, comments, amendments, wouldFix, learned, verification, reportPath }` JSON to `--report`, plus a Markdown round report when `--markdown` is given. `comments` carries one resolution comment per fixed thread (the caller posts it and leaves unfixed threads open); `amendments` records each deviation from the scored plan with its reason and evidence. Record one knowledge entry per fixed defect class through `sdw-memory` (deduplicated by slug, skipped under `--dry-run`, `--no-learn`, or failed verification); run the `--verify` command when given, otherwise record verification `skipped`. Caller commits fixer-touched files plus `.sdw/memory/traps.md` when `learned` reports a new row.
    - Done when: Report exists at `--report` and exit is `0` (`1` only on invalid intake or verify failure with the partial report preserved).
+
+## LLM Model Selection
+
+Honor the resolved model passed in the dispatch envelope, or default to `current`; this instruction is harness-agnostic and applies to every harness adapter without hardcoding model names.
 
 ## References
 
