@@ -48,6 +48,28 @@ function isTestFile(filePath, patterns) {
   return pats.some(pat => globToRegex(pat).test(norm));
 }
 
+function resolveThroughSymlinks(absPath) {
+  const resolved = path.resolve(absPath);
+  let current = resolved;
+  const remainder = [];
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    remainder.unshift(path.basename(current));
+    current = parent;
+  }
+  let realCurrent = current;
+  try {
+    realCurrent = fs.realpathSync(current);
+  } catch (e) {}
+  return remainder.length > 0 ? path.join(realCurrent, ...remainder) : realCurrent;
+}
+
+function isInsideRoot(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
 function isGitTracked(root, rel) {
   try {
     const r = spawnSync('git', ['ls-files', '--error-unmatch', rel], { cwd: root, encoding: 'utf8', stdio: 'ignore' });
@@ -64,6 +86,7 @@ function isGitTracked(root, rel) {
  * @param {object} options - Validation context:
  *   - expectedTaskId {string}: Expected DAG task ID
  *   - specAcs {string[]|object[]}: Known AC IDs from specification
+ *   - assignedAcIds {string[]}: AC IDs the evidence may claim (the dispatched task's assigned ACs, plus any the caller allows); evidence outside this set is rejected (spec 00097 AC22)
  *   - projectRoot {string}: Root directory of project
  * @returns {{ valid: boolean, errors: string[] }}
  */
@@ -74,8 +97,10 @@ function validateEvidence(evidence, options = {}) {
     return { valid: false, errors: ['Evidence must be a JSON object.'] };
   }
 
-  const { expectedTaskId, specAcs, projectRoot, allowEmptyFilesChanged, taskRole, testPatterns } = options;
+  const { expectedTaskId, specAcs, assignedAcIds, projectRoot, allowEmptyFilesChanged, taskRole, testPatterns, sandboxRoot, fenceRoot } = options;
   const root = projectRoot ? path.resolve(projectRoot) : process.cwd();
+  const fenceResolved = (fenceRoot || sandboxRoot) ? path.resolve(String(fenceRoot || sandboxRoot)) : null;
+  const fenceReal = fenceResolved ? resolveThroughSymlinks(fenceResolved) : null;
 
   // 1. taskId
   if (!evidence.taskId || typeof evidence.taskId !== 'string') {
@@ -96,6 +121,11 @@ function validateEvidence(evidence, options = {}) {
     }
   }
 
+  // Empty array is an explicit empty fence; only undefined legacy callers skip it.
+  const assignedSet = Array.isArray(assignedAcIds)
+    ? new Set(assignedAcIds.map((a) => String(a).trim()))
+    : null;
+
   if (!Array.isArray(evidence.acIds) || evidence.acIds.length === 0) {
     errors.push('"acIds" must be a non-empty array of acceptance criterion identifiers.');
   } else {
@@ -104,13 +134,43 @@ function validateEvidence(evidence, options = {}) {
         errors.push(`Invalid AC ID in "acIds": must be a non-empty string.`);
       } else if (validAcIds.size > 0 && !validAcIds.has(acId.trim())) {
         errors.push(`Unknown acceptance criterion "${acId}": not found in specification.`);
+      } else if (assignedSet && !assignedSet.has(acId.trim())) {
+        errors.push(`Acceptance criterion "${acId}" is outside the dispatched task's assigned criteria.`);
       }
     }
   }
 
-  // 3. filesChanged (a second-pass refinement may honestly change nothing)
-  if (!Array.isArray(evidence.filesChanged) || (evidence.filesChanged.length === 0 && !allowEmptyFilesChanged)) {
-    errors.push(allowEmptyFilesChanged
+  // 3. filesChanged (a second-pass refinement may honestly change nothing;
+  // spec 00123: a non-refine task may also finish with filesChanged: [] when
+  // it explicitly claims noChange with a non-empty noChangeReason and a
+  // passing named verifying test; fail closed on a missing or null status:
+  // only an explicit "success" status may claim no change. A failed test beside
+  // the passing one is a contradiction, so the claim fails closed too)
+  const isNoChangeClaim = evidence.noChange === true;
+  const noChangeReasonValid = typeof evidence.noChangeReason === 'string' && evidence.noChangeReason.trim().length > 0;
+  const namedTests = Array.isArray(evidence.tests) ? evidence.tests : [];
+  const hasFailedNamedTest = namedTests.some((t) => t && typeof t === 'object' && t.status === 'failed');
+  const hasPassingNamedTest = !hasFailedNamedTest && namedTests.some((t) => (
+    t && typeof t === 'object' && typeof t.name === 'string' && t.name.trim().length > 0 && t.status === 'passed'
+  ));
+  const noChangeStatusOk = String(evidence.status || '').trim().toLowerCase() === 'success';
+  if (isNoChangeClaim) {
+    if (!noChangeReasonValid) {
+      errors.push('"noChangeReason" must be a non-empty string when "noChange" is true: state why the criteria were already satisfied.');
+    }
+    if (hasFailedNamedTest) {
+      errors.push('"tests" must not record a failed test for a "noChange" completion: a failed verification contradicts the claim.');
+    } else if (!hasPassingNamedTest) {
+      errors.push('"tests" must name at least one passing verifying test for a "noChange" completion.');
+    }
+    if (!noChangeStatusOk) {
+      errors.push('"status" must be "success" for a "noChange" completion.');
+    }
+  }
+  const noChangeEligible = isNoChangeClaim && noChangeReasonValid && hasPassingNamedTest && noChangeStatusOk;
+  const effectiveAllowEmptyFilesChanged = Boolean(allowEmptyFilesChanged) || noChangeEligible;
+  if (!Array.isArray(evidence.filesChanged) || (evidence.filesChanged.length === 0 && !effectiveAllowEmptyFilesChanged)) {
+    errors.push(effectiveAllowEmptyFilesChanged
       ? '"filesChanged" must be an array of project-relative file paths.'
       : '"filesChanged" must be a non-empty array of project-relative file paths.');
   } else {
@@ -148,6 +208,20 @@ function validateEvidence(evidence, options = {}) {
       if (relativeToRoot.startsWith('..') || path.isAbsolute(relativeToRoot)) {
         errors.push(`File path "${relPath}" resolves outside of project root.`);
         continue;
+      }
+
+      if (fenceResolved) {
+        const realAbs = resolveThroughSymlinks(absPath);
+        let junctionEscape = false;
+        if (segments[0] === 'node_modules') {
+          try {
+            junctionEscape = fs.lstatSync(path.join(fenceResolved, 'node_modules')).isSymbolicLink();
+          } catch (e) {}
+        }
+        if (junctionEscape || !isInsideRoot(fenceReal, realAbs)) {
+          errors.push(`Sandbox fence escape: file path "${relPath}" resolves outside the clone fence "${normalizePath(fenceResolved)}" (resolved: "${normalizePath(realAbs)}").`);
+          continue;
+        }
       }
 
       if (!fs.existsSync(absPath) && !isGitTracked(root, normalized)) {

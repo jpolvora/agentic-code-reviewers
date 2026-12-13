@@ -115,6 +115,26 @@ function latestGroupFile(specsDir, key) {
   return group.files[group.files.length - 1];
 }
 
+function parseTableRow(line) {
+  const trimmed = String(line || '').trim();
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
+      i++;
+    } else if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells.slice(1, -1);
+}
+
 function readIndex(options = {}) {
   const { indexPath, specsDir } = resolvePaths(options.root);
   if (!fs.existsSync(indexPath)) {
@@ -150,7 +170,7 @@ function readIndex(options = {}) {
       if (/^\|[\s:-]+\|$/.test(trimmed) || trimmed.includes('---')) {
         continue;
       }
-      const cells = line.split('|').slice(1, -1).map(c => c.trim());
+      const cells = parseTableRow(line);
       if (cells.length >= 6) {
         const pick = (name) => {
           const at = columns ? columns.indexOf(name) : -1;
@@ -272,7 +292,10 @@ function scanSpecsDir(options = {}) {
     return [];
   }
 
-  const files = fs.readdirSync(specsDir).filter(f => f.endsWith('.md') && f !== 'index.specs.md');
+  // Only specification filenames (`NNNNN-<slug>.md`, incl. `-vNN` revisions)
+  // are specifications: `index.specs.md`, the Product Constitution router
+  // (`constitution.md`), and any other root markdown are never scanned as specs.
+  const files = fs.readdirSync(specsDir).filter(f => parseSpecFilename(f));
   // Group original + versioned revisions by prefix+slug; the index tracks
   // only the latest file per group while history stays on disk.
   const groups = new Map();

@@ -6,8 +6,69 @@ const path = require('path');
 const os = require('os');
 const { execSync } = require('child_process');
 
+let llmConfigHelper = null;
+try {
+  llmConfigHelper = require('./llm_config.cjs');
+} catch (_) {
+  llmConfigHelper = null;
+}
+
+const configDefaults = require('./config_defaults.cjs');
+
+const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
+const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
+
+function resolveLlmConfig(a, b) {
+  if (llmConfigHelper && typeof llmConfigHelper.resolveLlmConfig === 'function') {
+    return llmConfigHelper.resolveLlmConfig(a, b);
+  }
+  // Minimal fallback when the dedicated helper is unavailable.
+  let config;
+  let role;
+  if (typeof a === 'string' && b && typeof b === 'object') { role = a; config = b; }
+  else if (a && typeof a === 'object' && typeof b === 'string') { config = a; role = b; }
+  else { throw new Error('resolveLlmConfig requires (config, role) or (role, config).'); }
+  const section = (config && config.llmConfig) || {};
+  const explicit = section[role];
+  if (typeof explicit === 'string' && explicit.trim()) return { model: explicit.trim(), effort: null, source: 'llmConfig' };
+  if (explicit && typeof explicit === 'object' && typeof explicit.model === 'string' && explicit.model.trim()) {
+    return { model: explicit.model.trim(), effort: explicit.effort || null, source: 'llmConfig' };
+  }
+  return { model: 'current', effort: null, source: 'current' };
+}
+
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
+}
+
+function hasConfigPath(object, dotted) {
+  return dotted.split('.').every((key) => {
+    if (!object || typeof object !== 'object' || !Object.prototype.hasOwnProperty.call(object, key)) {
+      return false;
+    }
+    object = object[key];
+    return true;
+  });
+}
+
+// Returns a deep copy with every schema-defaulted property removed so
+// fillDefaults materializes the schema value instead of a drifted table value.
+function withoutSchemaDefaults(config, schema) {
+  const clone = JSON.parse(JSON.stringify(config));
+  for (const [keyPath] of configDefaults.collectDefaults(schema)) {
+    const keys = keyPath.split('.');
+    const leaf = keys.pop();
+    let node = clone;
+    for (const key of keys) {
+      if (!node || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, key)) {
+        node = null;
+        break;
+      }
+      node = node[key];
+    }
+    if (node && typeof node === 'object') delete node[leaf];
+  }
+  return clone;
 }
 
 function isPathInside(childPath, parentPath) {
@@ -180,6 +241,7 @@ function parseArgs(args) {
     subcommand: null,
     root: null,
     skillsRoot: null,
+    models: null,
     force: false,
     json: false,
     key: null,
@@ -197,6 +259,8 @@ function parseArgs(args) {
       result.root = args[++i];
     } else if (arg === '--skills-root') {
       result.skillsRoot = args[++i];
+    } else if (arg === '--models') {
+      result.models = args[++i];
     } else if (arg === '--key') {
       result.key = args[++i];
     } else if (arg === '--executor') {
@@ -205,6 +269,8 @@ function parseArgs(args) {
       result.root = arg.slice(7);
     } else if (arg.startsWith('--skills-root=')) {
       result.skillsRoot = arg.slice(14);
+    } else if (arg.startsWith('--models=')) {
+      result.models = arg.slice(9);
     } else if (arg.startsWith('--key=')) {
       result.key = arg.slice(6);
     } else if (arg.startsWith('--executor=')) {
@@ -272,8 +338,10 @@ const BRANCHING_DEFAULTS = {
 function resolveBranching(config) {
   // `loadConfig` exposes the unmerged file contents as `raw`; prefer it so the
   // scaffolded default block is not mistaken for an explicit configuration.
-  const configured = config && typeof config === 'object' && config.raw && typeof config.raw === 'object'
-    ? config.raw.branching
+  const hasRaw = config && typeof config === 'object' && config.raw && typeof config.raw === 'object';
+  const rawBranching = hasRaw ? config.raw.branching : undefined;
+  const configured = hasRaw
+    ? rawBranching
     : (config && typeof config === 'object' && !Array.isArray(config) ? config.branching : undefined);
   const branching = configured && typeof configured === 'object' && !Array.isArray(configured) ? configured : {};
   const has = (key) => Object.prototype.hasOwnProperty.call(branching, key);
@@ -286,9 +354,17 @@ function resolveBranching(config) {
   const workBranch = has('workBranch')
     ? branching.workBranch
     : (preset.mirrorWorkToIntegration ? integrationBranch : preset.workBranch);
+  const isScaffoldedDefault = hasRaw
+    && rawBranching
+    && rawBranching.strategy === 'trunk'
+    && (rawBranching.workBranch === null || rawBranching.workBranch === undefined)
+    && (rawBranching.integrationBranch === null || rawBranching.integrationBranch === undefined)
+    && !rawBranching.updateWorkBranch
+    && !rawBranching.syncWorkBranchAfterMerge
+    && !rawBranching.pushSyncedWorkBranch;
   return {
     strategy,
-    source: has('strategy') ? 'config' : 'default',
+    source: isScaffoldedDefault ? 'default' : (has('strategy') ? 'config' : 'default'),
     mirrorWorkToIntegration: Boolean(preset.mirrorWorkToIntegration),
     workBranch,
     integrationBranch,
@@ -303,7 +379,7 @@ const DEFAULT_CONFIG = {
   $schema: './config.schema.json',
   specsDir: '{projectRoot}/.sdw/specs',
   enableTestingFeatures: false,
-  scoreMin: 8,
+  scoreMin: 9,
   scoring: {
     judgeMode: 'subagent',
     judgeTimeoutMs: 600000,
@@ -323,18 +399,35 @@ const DEFAULT_CONFIG = {
   },
   scmCodeReviewEnabled: false,
   pushDelivery: false,
+  autoCleanUpFeatureBranchesAfterMergedPR: false,
   automation: {
     autoShip: false,
     autoMerge: false
   },
   changelogEnabled: true,
   changelogFile: '{projectRoot}/CHANGELOG.md',
+  constitution: {
+    enabled: false,
+    file: '{specsDir}/constitution.md',
+    areasDir: '{fileDir}/constitution',
+    splitLines: 300
+  },
   stateDir: '{projectRoot}/.sdw/state',
   sandboxDir: '{projectRoot}/.sdw/sandbox',
+  skillsRoot: '{projectRoot}/skills',
   autoResolveGaps: true,
   securityChecksEnabled: false,
   useWorktrees: false,
   useFeatureBranches: false,
+  branching: {
+    strategy: 'trunk',
+    featurePrefix: 'feature/',
+    workBranch: null,
+    integrationBranch: null,
+    updateWorkBranch: false,
+    syncWorkBranchAfterMerge: false,
+    pushSyncedWorkBranch: false
+  },
   scmProvider: 'none',
   implementation: {
     mode: 'subagent',
@@ -353,8 +446,17 @@ const DEFAULT_CONFIG = {
   runAllTests: false,
   prePrCommand: '',
   prePrInstructions: '',
+  prePrDiscovery: 'block',
   reviewFixCommand: '',
   maxPreemptions: 3,
+  retro: {
+    enabled: false,
+    followUp: 'none',
+    candidateMode: 'none',
+    candidateModel: null,
+    candidateEffort: null,
+    transcripts: []
+  },
   memory: {
     backends: { wsMemo: true, traps: true, files: true }
   },
@@ -411,7 +513,7 @@ const DEFAULT_SCHEMA = {
       "description": "Minimum conformance score (0-10) required before creating delivery commits.",
       "minimum": 0,
       "maximum": 10,
-      "default": 8
+      "default": 9
     },
     "scoring": {
       "type": "object",
@@ -505,6 +607,11 @@ const DEFAULT_SCHEMA = {
       "description": "Automatically push the delivery commit and branch to remote origin upon workflow completion.",
       "default": false
     },
+    "autoCleanUpFeatureBranchesAfterMergedPR": {
+      "type": "boolean",
+      "description": "When true, delete the PR head feature branch (remote and local) after the PR is observed MERGED and the post-merge branch sync succeeded. Protected branches are never deleted.",
+      "default": false
+    },
     "changelogEnabled": {
       "type": "boolean",
       "description": "Enable appending delivery records to the project changelog. When false, sdw-changelog exits 0 with 'skipped: disabled' and writes nothing.",
@@ -514,6 +621,33 @@ const DEFAULT_SCHEMA = {
       "type": "string",
       "description": "Path to the project changelog. Supports the {projectRoot} token; the resolved path must stay inside the project root.",
       "default": "{projectRoot}/CHANGELOG.md"
+    },
+    "constitution": {
+      "type": "object",
+      "description": "Optional auto-maintained Product Constitution (spec 00089), owned by the sdw-project skill. Off by default; while disabled every entry point is a no-op exit 0.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Master toggle for the Product Constitution. When false or absent, sdw-project update/bootstrap/check and the delivery hook write nothing and exit 0.",
+          "default": false
+        },
+        "file": {
+          "type": "string",
+          "description": "Path to the constitution router file. Supports {projectRoot}, {specsDir} and {fileDir} tokens; the resolved path must stay inside the project root.",
+          "default": "{specsDir}/constitution.md"
+        },
+        "areasDir": {
+          "type": "string",
+          "description": "Directory of area-<slug>.md subfiles. Supports {projectRoot}, {specsDir} and {fileDir} tokens ({fileDir} is the router file directory); the resolved path must stay inside the project root. When absent it derives from the router file directory.",
+          "default": "{fileDir}/constitution"
+        },
+        "splitLines": {
+          "type": "integer",
+          "description": "Router line count above which full area content moves to area subfiles and only summaries and links stay in the router.",
+          "default": 300
+        }
+      },
+      "additionalProperties": false
     },
     "stateDir": {
       "type": "string",
@@ -644,13 +778,13 @@ const DEFAULT_SCHEMA = {
       "properties": {
         "buildCommand": {
           "type": ["string", "null"],
-          "default": "npm run build",
-          "description": "Command executed for build verification gate."
+          "default": null,
+          "description": "Command executed for build verification gate. null keeps the gate disabled until requiredBuild or an explicit command is configured."
         },
         "testCommand": {
           "type": ["string", "null"],
-          "default": "npm test",
-          "description": "Command executed for test verification gate."
+          "default": null,
+          "description": "Command executed for test verification gate. null keeps the gate disabled until runAllTests or an explicit command is configured."
         },
         "timeoutMs": {
           "type": "integer",
@@ -680,6 +814,12 @@ const DEFAULT_SCHEMA = {
       "description": "Optional project-specific instructions or checklist for agents to verify prior to PR submission.",
       "default": ""
     },
+    "prePrDiscovery": {
+      "type": "string",
+      "enum": ["block", "warn", "off"],
+      "default": "block",
+      "description": "Pre-PR discovered prepare obligations enforcement mode: block (default), warn, or off."
+    },
     "reviewFixCommand": {
       "type": "string",
       "description": "Optional command that applies review-thread fixes. When unset, sdw-ship-pr never resolves active threads automatically.",
@@ -690,6 +830,43 @@ const DEFAULT_SCHEMA = {
       "minimum": 0,
       "description": "Maximum concurrent-push adaptation budget for post-PR review convergence before draining rounds.",
       "default": 3
+    },
+    "retro": {
+      "type": "object",
+      "description": "Configuration for post-delivery retrospective analysis and learning loop.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, sdw-run runs sdw-retro for the completed run and records the outcome in state.retro. When false or absent, it prints the advisory retro command only."
+        },
+        "followUp": {
+          "type": "string",
+          "enum": ["queue", "record", "none"],
+          "default": "queue",
+          "description": "sdw-batch policy for the retrospective candidates of a completed item: queue (create draft specs for critical/high candidates and append them to the batch queue), record (write followups markdown and create nothing), or none."
+        },
+        "candidateMode": {
+          "type": "string",
+          "enum": ["subagent", "command", "none"],
+          "default": "none"
+        },
+        "candidateModel": {
+          "type": ["string", "null"],
+          "default": null
+        },
+        "candidateEffort": {
+          "type": ["string", "null"],
+          "enum": ["low", "medium", "high", null],
+          "default": null
+        },
+        "transcripts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        }
+      },
+      "additionalProperties": false
     },
     "memory": {
       "type": "object",
@@ -732,7 +909,8 @@ const DEFAULT_SCHEMA = {
             "claude-code",
             "opencode",
             "cursor",
-            "generic"
+            "generic",
+            "dsh"
           ],
           "default": "auto",
           "description": "Active agent harness adapter. Defaults to auto-detection."
@@ -751,13 +929,113 @@ const DEFAULT_SCHEMA = {
               "enum": [
                 "low",
                 "medium",
-                "high"
+                "high",
+                "xhigh",
+                "max",
+                "default"
               ],
               "default": "low",
               "description": "Default reasoning effort for subagent dispatch."
             }
           },
           "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "availableModels": {
+      "type": "array",
+      "description": "Canonical model IDs used as the catalog for sdw-config check when --models is absent. Entries are matched exactly against llmConfig roles and the ID-valued legacy keys.",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "default": []
+    },
+    "llmConfig": {
+      "type": "object",
+      "description": "Per-role LLM model configuration. Each role inherits the harness model with \"current\" (or null/absent). Legacy knobs (scoring.judgeModel, codeReview.model, harness.subagent.defaultModel) remain supported overrides below an explicit llmConfig value.",
+      "properties": {
+        "orch": {
+          "description": "Host orchestrator agent model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "implement": {
+          "description": "Step-4 task implementation subagent model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "test": {
+          "description": "Test-authoring subagent model (shares implement defaults when unset).",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "judge": {
+          "description": "Step-5 conformance judge model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "reviewer": {
+          "description": "Step-7 code reviewer model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "fixer": {
+          "description": "Step-7 remediation fixer model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "ship": {
+          "description": "Step-8 PR preparation and convergence model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "retro": {
+          "description": "Retrospective analysis model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
+        },
+        "refine": {
+          "description": "Refinement and decomposition model.",
+          "default": "current",
+          "anyOf": [
+            { "type": "string", "minLength": 1 },
+            { "type": "null" },
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+          ]
         }
       },
       "additionalProperties": false
@@ -797,7 +1075,62 @@ SDW supports three installation topologies with automatic \`{skillsRoot}\` token
 In **Hybrid Mode**, skills are installed once globally under \`$HOME/.agents/skills/\` and shared across all projects on the workstation, while each consumer project strictly maintains its own isolated \`.sdw/\` directory. All configuration (\`.sdw/config.json\`), specs (\`.sdw/specs/\`), and run states (\`.sdw/state/\`) remain local to the consumer repository and never leak into global storage.
 `;
 
-function validateConfigSchema(config) {
+// Resolves a constitution.file / constitution.areasDir value against the
+// project root, expanding {projectRoot}, {specsDir}, {fileDir} and
+// {skillsRoot} tokens. Relative values resolve against the root.
+function resolveConstitutionPath(value, rootDir, specsDirAbs, fileDirAbs) {
+  const root = path.resolve(rootDir);
+  let expanded = normalizePath(String(value).trim());
+  if (fileDirAbs) expanded = expanded.replace(/\{fileDir\}/g, normalizePath(path.resolve(fileDirAbs)));
+  if (specsDirAbs) expanded = expanded.replace(/\{specsDir\}/g, normalizePath(path.resolve(specsDirAbs)));
+  expanded = expanded.replace(/\{projectRoot\}/g, normalizePath(root));
+  expanded = expanded.replace(/\{skillsRoot\}/g, normalizePath(path.join(root, 'skills')));
+  if (/^[A-Za-z]:(\/|$)/.test(expanded)) return path.posix.normalize(expanded);
+  return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(root, expanded);
+}
+
+function isPathInsideRoot(childPath, rootDir) {
+  const root = path.resolve(rootDir);
+  const childNormalized = normalizePath(String(childPath));
+  const rootNormalized = normalizePath(root);
+  const drive = childNormalized.match(/^[A-Za-z]:/);
+  if (drive && !rootNormalized.toLowerCase().startsWith(drive[0].toLowerCase())) return false;
+  const relative = path.relative(root, path.resolve(childPath));
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+// Rootless fallback for callers that validate without a project root: a path
+// escapes when it is absolute (POSIX, UNC, or drive-letter form, with either
+// separator, since a bare absolute cannot be proven to sit inside the root)
+// or when a ".." segment (again with either separator) climbs above the
+// anchor. {projectRoot} anchors at depth zero; {specsDir}, {fileDir} and
+// {skillsRoot} each anchor at least one segment below the root, so a single
+// ".." after one of those tokens still resolves inside the root.
+function constitutionPathEscapes(value) {
+  const normalized = normalizePath(String(value).trim());
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return true;
+  let depth = 0;
+  for (const segment of normalized.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '{projectRoot}') {
+      depth = 0;
+      continue;
+    }
+    if (segment === '{specsDir}' || segment === '{fileDir}' || segment === '{skillsRoot}') {
+      depth += 1;
+      continue;
+    }
+    if (segment === '..') {
+      if (depth <= 0) return true;
+      depth -= 1;
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
+function validateConfigSchema(config, projectRoot) {
   const errors = [];
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     return { valid: false, errors: ['Configuration must be a JSON object.'] };
@@ -891,7 +1224,7 @@ function validateConfigSchema(config) {
       errors.push('Property "harness" must be an object.');
     } else {
       if ('adapter' in config.harness) {
-        const allowedAdapters = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic'];
+        const allowedAdapters = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic', 'dsh'];
         if (typeof config.harness.adapter !== 'string' || !allowedAdapters.includes(config.harness.adapter)) {
           errors.push(`Property "harness.adapter" must be one of: ${allowedAdapters.join(', ')}.`);
         }
@@ -904,9 +1237,9 @@ function validateConfigSchema(config) {
             errors.push('Property "harness.subagent.defaultModel" must be a string.');
           }
           if ('defaultEffort' in config.harness.subagent) {
-            const allowedEfforts = ['low', 'medium', 'high'];
+            const allowedEfforts = VALID_LLM_EFFORTS;
             if (typeof config.harness.subagent.defaultEffort !== 'string' || !allowedEfforts.includes(config.harness.subagent.defaultEffort)) {
-              errors.push(`Property "harness.subagent.defaultEffort" must be one of: ${allowedEfforts.join(', ')}.`);
+              errors.push(`Property "harness.subagent.defaultEffort" with value "${config.harness.subagent.defaultEffort}" must be one of: ${allowedEfforts.join(', ')}.`);
             }
           }
         }
@@ -1077,6 +1410,13 @@ function validateConfigSchema(config) {
     }
   }
 
+  // autoCleanUpFeatureBranchesAfterMergedPR
+  if ('autoCleanUpFeatureBranchesAfterMergedPR' in config) {
+    if (typeof config.autoCleanUpFeatureBranchesAfterMergedPR !== 'boolean') {
+      errors.push('Property "autoCleanUpFeatureBranchesAfterMergedPR" must be a boolean.');
+    }
+  }
+
   // changelogEnabled / changelogFile (AC12)
   if ('changelogEnabled' in config) {
     if (typeof config.changelogEnabled !== 'boolean') {
@@ -1086,6 +1426,52 @@ function validateConfigSchema(config) {
   if ('changelogFile' in config) {
     if (typeof config.changelogFile !== 'string' || config.changelogFile.trim().length === 0) {
       errors.push('Property "changelogFile" must be a non-empty string.');
+    }
+  }
+
+  // constitution (spec 00089 AC1/AC3)
+  if ('constitution' in config) {
+    const constitution = config.constitution;
+    if (!constitution || typeof constitution !== 'object' || Array.isArray(constitution)) {
+      errors.push('Property "constitution" must be an object.');
+    } else {
+      if ('enabled' in constitution && typeof constitution.enabled !== 'boolean') {
+        errors.push('Property "constitution.enabled" must be a boolean.');
+      }
+      if ('file' in constitution && (typeof constitution.file !== 'string' || constitution.file.trim().length === 0)) {
+        errors.push('Property "constitution.file" must be a non-empty string.');
+      }
+      if ('areasDir' in constitution && (typeof constitution.areasDir !== 'string' || constitution.areasDir.trim().length === 0)) {
+        errors.push('Property "constitution.areasDir" must be a non-empty string.');
+      }
+      if ('splitLines' in constitution && (!Number.isInteger(constitution.splitLines) || constitution.splitLines < 0)) {
+        errors.push('Property "constitution.splitLines" must be a non-negative integer.');
+      }
+      const specsRaw = typeof config.specsDir === 'string' && config.specsDir.trim() ? config.specsDir : '{projectRoot}/.sdw/specs';
+      const fileValue = typeof constitution.file === 'string' && constitution.file.trim() ? constitution.file : null;
+      const areasValue = typeof constitution.areasDir === 'string' && constitution.areasDir.trim() ? constitution.areasDir : null;
+      if (projectRoot) {
+        const rootDir = path.resolve(projectRoot);
+        const specsAbs = resolveConstitutionPath(specsRaw, rootDir, null, null);
+        const fileAbs = fileValue ? resolveConstitutionPath(fileValue, rootDir, specsAbs, null) : null;
+        if (fileAbs && !isPathInsideRoot(fileAbs, rootDir)) {
+          errors.push(`Property "constitution.file" resolves outside the project root: ${normalizePath(fileAbs)}`);
+        }
+        if (areasValue) {
+          const fileDirAbs = fileAbs ? path.dirname(fileAbs) : specsAbs;
+          const areasAbs = resolveConstitutionPath(areasValue, rootDir, specsAbs, fileDirAbs);
+          if (!isPathInsideRoot(areasAbs, rootDir)) {
+            errors.push(`Property "constitution.areasDir" resolves outside the project root: ${normalizePath(areasAbs)}`);
+          }
+        }
+      } else {
+        if (fileValue && constitutionPathEscapes(fileValue)) {
+          errors.push('Property "constitution.file" resolves outside the project root.');
+        }
+        if (areasValue && constitutionPathEscapes(areasValue)) {
+          errors.push('Property "constitution.areasDir" resolves outside the project root.');
+        }
+      }
     }
   }
 
@@ -1168,6 +1554,53 @@ function validateConfigSchema(config) {
     }
   }
 
+  // llmConfig (spec 00080 AC1): per-role model configuration.
+  // Legacy knobs (scoring.judgeModel, codeReview.model, harness.subagent.defaultModel)
+  // remain supported overrides below an explicit llmConfig value.
+  if ('llmConfig' in config) {
+    if (!config.llmConfig || typeof config.llmConfig !== 'object' || Array.isArray(config.llmConfig)) {
+      errors.push('Property "llmConfig" must be an object.');
+    } else {
+      const allowedRoles = ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
+      for (const key of Object.keys(config.llmConfig)) {
+        if (!allowedRoles.includes(key)) {
+          errors.push(`Property "llmConfig.${key}" is not a recognized role. Expected one of: ${allowedRoles.join(', ')}.`);
+          continue;
+        }
+        const value = config.llmConfig[key];
+        if (value === null || value === undefined) {
+          continue;
+        }
+        if (typeof value === 'string') {
+          if (value.trim().length === 0) {
+            errors.push(`Property "llmConfig.${key}" must be a non-empty string model ID, "current", or { model, effort }.`);
+          }
+          continue;
+        }
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const objKeys = Object.keys(value);
+          if (!('model' in value)) {
+            errors.push(`Property "llmConfig.${key}.model" must be a non-empty string.`);
+          } else if (typeof value.model !== 'string' || value.model.trim().length === 0) {
+            errors.push(`Property "llmConfig.${key}.model" must be a non-empty string.`);
+          }
+          if ('effort' in value && value.effort !== null && value.effort !== undefined) {
+            if (typeof value.effort !== 'string' || !VALID_LLM_EFFORTS.includes(value.effort)) {
+              errors.push(`Property "llmConfig.${key}.effort" with value "${value.effort}" must be one of: ${VALID_LLM_EFFORTS.join(', ')}.`);
+            }
+          }
+          for (const sub of objKeys) {
+            if (sub !== 'model' && sub !== 'effort') {
+              errors.push(`Property "llmConfig.${key}.${sub}" is not a recognized key. Expected one of: model, effort.`);
+            }
+          }
+          continue;
+        }
+        errors.push(`Property "llmConfig.${key}" must be a non-empty string model ID, "current", null, or { model, effort }.`);
+      }
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors
@@ -1225,6 +1658,10 @@ function loadConfig(targetRoot, options = {}) {
         ...DEFAULT_CONFIG.harness.subagent,
         ...((rawConfig && rawConfig.harness && rawConfig.harness.subagent) || {})
       }
+    },
+    constitution: {
+      ...DEFAULT_CONFIG.constitution,
+      ...((rawConfig && rawConfig.constitution && typeof rawConfig.constitution === 'object' && !Array.isArray(rawConfig.constitution)) ? rawConfig.constitution : {})
     }
   };
   const resolved = {};
@@ -1285,7 +1722,14 @@ function cmdInit(options) {
   }
 
   if (!fs.existsSync(configFile) || options.force) {
-    fs.writeFileSync(configFile, JSON.stringify(DEFAULT_CONFIG, null, 2) + '\n', 'utf8');
+    // Spec 00088 AC9/AC12: defaults come from DEFAULT_SCHEMA. DEFAULT_CONFIG still
+    // supplies non-schema keys (such as skillsRoot) and runtime fallbacks, but every
+    // property that declares a schema default takes the schema value.
+    const scaffold = configDefaults.fillDefaults(
+      withoutSchemaDefaults(DEFAULT_CONFIG, DEFAULT_SCHEMA),
+      DEFAULT_SCHEMA
+    );
+    fs.writeFileSync(configFile, JSON.stringify(scaffold, null, 2) + '\n', 'utf8');
     created.push('.sdw/config.json');
   } else {
     skipped.push('.sdw/config.json (already exists)');
@@ -1328,6 +1772,151 @@ function cmdInit(options) {
   return 0;
 }
 
+// Spec 00088 AC10: add every absent schema-defaulted property and preserve every
+// existing value; only write when something was added so repeat runs are no-ops.
+function cmdSync(options) {
+  const targetRoot = options.root ? path.resolve(options.root) : findProjectRoot(process.cwd());
+  const sdwDir = path.join(targetRoot, '.sdw');
+  const configFile = path.join(sdwDir, 'config.json');
+  const schemaFile = path.join(sdwDir, 'config.schema.json');
+
+  const required = [
+    [configFile, '.sdw/config.json'],
+    [schemaFile, '.sdw/config.schema.json']
+  ];
+  for (const [file, label] of required) {
+    if (!fs.existsSync(file)) {
+      console.error(`[sdw-config sync] Missing ${label}. Run "sdw-config init" first.`);
+      return 1;
+    }
+  }
+
+  let config;
+  let schema;
+  try {
+    config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  } catch (err) {
+    console.error(`[sdw-config sync] Invalid JSON in ${normalizePath(configFile)}: ${err.message}`);
+    return 1;
+  }
+  try {
+    schema = JSON.parse(fs.readFileSync(schemaFile, 'utf8'));
+  } catch (err) {
+    console.error(`[sdw-config sync] Invalid JSON in ${normalizePath(schemaFile)}: ${err.message}`);
+    return 1;
+  }
+
+  // AC10 zero-work-loss guard: a non-object config.json (array, string, number,
+  // null) has no values to preserve, so materializing defaults would replace it.
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) {
+    const shape = config === null ? 'null' : Array.isArray(config) ? 'array' : typeof config;
+    console.error(`[sdw-config sync] ${normalizePath(configFile)} must contain a JSON object (found ${shape}). Refusing to overwrite it with defaults.`);
+    return 1;
+  }
+
+  const filled = configDefaults.fillDefaults(config, schema);
+  const added = configDefaults.collectDefaults(schema)
+    .map(([keyPath]) => keyPath)
+    .filter((keyPath) => !hasConfigPath(config, keyPath) && hasConfigPath(filled, keyPath));
+
+  if (added.length > 0) {
+    fs.writeFileSync(configFile, JSON.stringify(filled, null, 2) + '\n', 'utf8');
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify({
+      success: true,
+      root: normalizePath(targetRoot),
+      added
+    }, null, 2));
+  } else {
+    console.log(`[sdw-config sync] Target root: ${normalizePath(targetRoot)}`);
+    if (added.length > 0) {
+      console.log(`Added ${added.length} absent defaulted key(s):`);
+      added.forEach((keyPath) => console.log(`  + ${keyPath}`));
+    } else {
+      console.log('No absent defaulted keys; configuration unchanged.');
+    }
+  }
+
+  return 0;
+}
+
+// Spec 00088 AC4-AC6: catalog resolution order is --models file, then
+// config.availableModels, then the host `opencode models` command, then none.
+function parseModelCatalog(text) {
+  return String(text)
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !line.startsWith('#'));
+}
+
+function readExplicitCatalog(options) {
+  if (!(options && typeof options.models === 'string' && options.models.trim())) return undefined;
+  const catalogFile = path.resolve(options.models.trim());
+  try {
+    return { source: normalizePath(catalogFile), models: parseModelCatalog(fs.readFileSync(catalogFile, 'utf8')) };
+  } catch (err) {
+    // An explicit --models file is operator intent: surface the failure instead
+    // of downgrading it to the "no catalog" skip path.
+    return { source: normalizePath(catalogFile), models: null, error: err.message };
+  }
+}
+
+function resolveModelCatalog(options, config) {
+  const explicit = readExplicitCatalog(options);
+  if (explicit) return explicit;
+  if (config && Array.isArray(config.availableModels)) {
+    const models = config.availableModels
+      .filter(model => typeof model === 'string' && model.trim())
+      .map(model => model.trim());
+    if (models.length > 0) return { source: 'availableModels', models };
+  }
+  try {
+    const stdout = execSync('opencode models', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 15000,
+      windowsHide: true
+    });
+    const models = parseModelCatalog(stdout).filter(line => /^[^\s/]+\/[^\s]+$/.test(line));
+    if (models.length > 0) return { source: 'opencode models', models };
+  } catch (_) {
+    // No host catalog: the caller downgrades this to a warning (AC6).
+  }
+  return null;
+}
+
+// Spec 00088 AC1/AC3: every configured non-current model key is validated
+// against the catalog, including the legacy model knobs.
+function collectConfiguredModels(config) {
+  const entries = [];
+  const llmSection = (config && config.llmConfig && typeof config.llmConfig === 'object' && !Array.isArray(config.llmConfig))
+    ? config.llmConfig
+    : {};
+  for (const role of LLM_ROLES) {
+    if (!Object.prototype.hasOwnProperty.call(llmSection, role)) continue;
+    const value = llmSection[role];
+    let model = null;
+    if (typeof value === 'string') {
+      model = value.trim();
+    } else if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.model === 'string') {
+      model = value.model.trim();
+    }
+    if (model && model !== 'current') entries.push({ key: `llmConfig.${role}`, model });
+  }
+  const legacy = [
+    ['scoring.judgeModel', config && config.scoring && config.scoring.judgeModel],
+    ['codeReview.model', config && config.codeReview && config.codeReview.model]
+  ];
+  for (const [key, value] of legacy) {
+    if (typeof value === 'string' && value.trim() && value.trim() !== 'current') {
+      entries.push({ key, model: value.trim() });
+    }
+  }
+  return entries;
+}
+
 function cmdCheck(options) {
   const targetRoot = options.root ? path.resolve(options.root) : findProjectRoot(process.cwd());
   const sdwDir = path.join(targetRoot, '.sdw');
@@ -1336,6 +1925,7 @@ function cmdCheck(options) {
 
   const checks = [];
   const errors = [];
+  const warnings = [];
   let valid = true;
 
   // 1. Check .sdw directory
@@ -1400,7 +1990,7 @@ function cmdCheck(options) {
 
   // 3.6 Validate parsed config.json against schema
   if (parsedConfig) {
-    const schemaValidation = validateConfigSchema(parsedConfig);
+    const schemaValidation = validateConfigSchema(parsedConfig, targetRoot);
     checks.push({
       name: 'config_schema_validation',
       target: '.sdw/config.json',
@@ -1410,6 +2000,93 @@ function cmdCheck(options) {
     if (!schemaValidation.valid) {
       valid = false;
       errors.push(...schemaValidation.errors);
+    }
+  }
+
+  // 3.65 Warn about absent schema-defaulted properties without writing the file (Spec 00088 AC11).
+  if (parsedConfig && schemaExists) {
+    try {
+      const schema = JSON.parse(fs.readFileSync(schemaFile, 'utf8'));
+      const absent = configDefaults.collectDefaults(schema)
+        .map(([keyPath]) => keyPath)
+        .filter((keyPath) => !hasConfigPath(parsedConfig, keyPath));
+      if (absent.length > 0) {
+        const warning = `config_defaults: ${absent.length} absent key(s) with defaults (run "sdw-config sync" to add: ${absent.join(', ')})`;
+        warnings.push(warning);
+        if (!options.json) console.log(`[sdw-config] ${warning}`);
+      }
+    } catch (_) {
+      // An unreadable schema is already reported by the schema file and validation checks.
+    }
+  }
+
+  // 3.7 Validate configured model IDs against the resolved catalog (Spec 00088).
+  if (parsedConfig) {
+    const configuredModels = collectConfiguredModels(parsedConfig);
+    // AC2/CR-003: `current` needs no catalog, so never resolve an automatic
+    // catalog (and never shell out) when every configured value inherits the
+    // host model. An explicit --models file is still validated for readability.
+    const catalog = configuredModels.length === 0
+      ? readExplicitCatalog(options)
+      : resolveModelCatalog(options, parsedConfig);
+    if (catalog && catalog.error) {
+      const message = `--models catalog ${catalog.source} is unreadable: ${catalog.error}`;
+      valid = false;
+      errors.push(message);
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: catalog.source,
+        passed: false,
+        status: 'fail',
+        source: catalog.source,
+        roles: LLM_ROLES.length,
+        errors: [message]
+      });
+    } else if (configuredModels.length === 0) {
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: 'no non-current models',
+        passed: true,
+        status: 'pass',
+        source: catalog ? catalog.source : null,
+        roles: LLM_ROLES.length,
+        errors: []
+      });
+    } else if (!catalog) {
+      const warning = '[sdw-config] catalog check skipped: no model catalog (pass --models or set availableModels)';
+      warnings.push(warning);
+      if (!options.json) console.log(warning);
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: 'no catalog',
+        passed: true,
+        status: 'skipped',
+        source: null,
+        roles: LLM_ROLES.length,
+        errors: []
+      });
+    } else {
+      const knownModels = new Set(catalog.models);
+      const modelErrors = configuredModels
+        .filter(entry => !knownModels.has(entry.model))
+        .map(entry => `${entry.key}: model "${entry.model}" is not in the catalog (source: ${catalog.source}).`);
+      checks.push({
+        id: 'llm_models_canonical',
+        name: 'llm_models_canonical',
+        target: `${LLM_ROLES.length} role(s), catalog ${catalog.source}`,
+        passed: modelErrors.length === 0,
+        status: modelErrors.length === 0 ? 'pass' : 'fail',
+        source: catalog.source,
+        roles: LLM_ROLES.length,
+        errors: modelErrors
+      });
+      if (modelErrors.length > 0) {
+        valid = false;
+        errors.push(...modelErrors);
+      }
     }
   }
 
@@ -1585,8 +2262,35 @@ function cmdCheck(options) {
     skillsRoot: skillsInfo ? skillsInfo.skillsRoot : null,
     skillsMode: skillsInfo ? skillsInfo.mode : null,
     checks,
+    warnings,
     errors
   };
+
+  // Spec 00080 AC5: report the effective model, effort, and source per llmConfig role.
+  // Legacy knobs (scoring.judgeModel, codeReview.model, harness.subagent.defaultModel)
+  // remain supported overrides below an explicit llmConfig value.
+  // Resolve the same merged config sdw-run uses (DEFAULT_CONFIG + file) so
+  // legacy defaults are reported; fall back to the raw file if that throws.
+  let llmReportLines = [];
+  try {
+    let effectiveConfig = parsedConfig || {};
+    try {
+      effectiveConfig = loadConfig(targetRoot, options);
+    } catch (_) {
+      effectiveConfig = parsedConfig || {};
+    }
+    for (const role of LLM_ROLES) {
+      const resolved = resolveLlmConfig(effectiveConfig, role);
+      const effortDisplay = resolved.effort || 'low';
+      llmReportLines.push(`  - ${role}: model=${resolved.model} effort=${effortDisplay} source=${resolved.source}`);
+    }
+    result.llmConfig = {};
+    for (const role of LLM_ROLES) {
+      result.llmConfig[role] = resolveLlmConfig(effectiveConfig, role);
+    }
+  } catch (_) {
+    llmReportLines = [];
+  }
 
   if (options.json) {
     console.log(JSON.stringify(result, null, 2));
@@ -1602,6 +2306,10 @@ function cmdCheck(options) {
       console.log(`  ${mark} ${c.name} (${c.target})`);
       if (c.detail) console.log(`         Detail: ${c.detail}`);
     });
+    if (llmReportLines.length > 0) {
+      console.log('\nEffective LLM configuration (llmConfig > legacy > current):');
+      llmReportLines.forEach(line => console.log(line));
+    }
     if (errors.length > 0) {
       console.log('\nErrors:');
       errors.forEach(e => console.log(`  ! ${e}`));
@@ -1714,6 +2422,7 @@ function showHelp() {
 
 Subcommands:
   init     Scaffold .sdw directory and default files in project root
+  sync     Add absent schema-defaulted configuration keys without overwriting values
   check    Verify .sdw directory structure, config syntax, and paths
   parse    Parse and resolve .sdw/config.json with {projectRoot} and {skillsRoot} tokens
 
@@ -1721,6 +2430,7 @@ Options:
   --root <path>        Explicit project root directory (default: auto-detected)
   --skills-root <path> Explicit skills root directory (default: auto-detected)
   --force              Overwrite existing files on init
+  --models <path>      (check only) Canonical model catalog file, one model ID per line
   --json               Output results in JSON format
   --key <name>         (parse only) Extract a single resolved config key
   -h, --help           Show this help message
@@ -1741,6 +2451,9 @@ function main() {
     case 'init':
       exitCode = cmdInit(options);
       break;
+    case 'sync':
+      exitCode = cmdSync(options);
+      break;
     case 'check':
       exitCode = cmdCheck(options);
       break;
@@ -1748,7 +2461,7 @@ function main() {
       exitCode = cmdParse(options);
       break;
     default:
-      console.error(`Unknown subcommand: "${options.subcommand}". Available: init, check, parse`);
+      console.error(`Unknown subcommand: "${options.subcommand}". Available: init, sync, check, parse`);
       showHelp();
       exitCode = 1;
       break;
@@ -1763,12 +2476,16 @@ if (require.main === module) {
 
 module.exports = {
   cmdInit,
+  cmdSync,
   cmdCheck,
   cmdParse,
   loadConfig,
   validateConfigSchema,
   resolveBranching,
   resolveSkillsRoot,
+  resolveLlmConfig,
+  LLM_ROLES,
+  VALID_LLM_EFFORTS,
   hasSdwSkills,
   findEnclosingSkillsDir,
   detectSkillsMode,

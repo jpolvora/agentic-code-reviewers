@@ -4,9 +4,15 @@
 // sdw-run as one independent single-specification run. This module owns the
 // manifest and the loop; it never duplicates orchestrator step logic.
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+
+// Spec 00113 (issue 153): the harness surface whose change between items must
+// be signalled to the next delegation. Fixed paths only (spec out of scope:
+// no consumer-side surfaces beyond these three).
+const HARNESS_PATHS = ['skills', '.agents/skills', 'AGENTS.md'];
 
 // Batch delegation is unattended and never passes --abort-on-gaps, so the only
 // pause codes sdw-run can return here are dispatch (4) and judgment (5).
@@ -56,7 +62,10 @@ function loadConfig(targetRoot) {
     root,
     specsDir: expand(raw.specsDir, path.join(root, '.sdw', 'specs')),
     stateDir: expand(raw.stateDir, path.join(root, '.sdw', 'state')),
-    retro: raw.retro && typeof raw.retro === 'object' && !Array.isArray(raw.retro) ? raw.retro : {}
+    retro: raw.retro && typeof raw.retro === 'object' && !Array.isArray(raw.retro) ? raw.retro : {},
+    automation: raw.automation && typeof raw.automation === 'object' && !Array.isArray(raw.automation) ? raw.automation : {},
+    branching: raw.branching && typeof raw.branching === 'object' && !Array.isArray(raw.branching) ? raw.branching : {},
+    scmProvider: typeof raw.scmProvider === 'string' && raw.scmProvider.trim() ? raw.scmProvider.trim() : 'none'
   };
 }
 
@@ -148,7 +157,10 @@ function createManifest({ specs, options, config }) {
     status: 'in_progress',
     policy: {
       continueOnError: Boolean(options.continueOnError),
-      syncIndex: options.noSync ? false : true
+      syncIndex: options.noSync ? false : true,
+      autoMerge: typeof options.autoMerge === 'boolean'
+        ? options.autoMerge
+        : Boolean(config.automation && config.automation.autoMerge === true)
     },
     total: queue.length,
     currentIndex: 0,
@@ -255,6 +267,7 @@ function createSpecWithCli({ config, candidate }) {
     'new',
     candidateSpecText(candidate),
     '--title', title,
+    '--type', 'bugfix',
     '--root', config.root,
     '--json'
   ], { cwd: config.root, encoding: 'utf8' });
@@ -398,6 +411,11 @@ function applyRetroFollowUp({ config, manifest, item, options, deps } = {}) {
     if (Array.isArray(previous.processed)) followUp.processed = [...previous.processed];
 
     if (policy === 'record') {
+      // A sync-failure pause after this stage re-enters it on resume; do not
+      // append the same report section twice.
+      if (previous.status === 'recorded' && previous.reportPath === followUp.reportPath) {
+        return record(previous);
+      }
       writeFollowUpReport(config, manifest, item, followUp, candidates);
       return record(followUp);
     }
@@ -410,10 +428,11 @@ function applyRetroFollowUp({ config, manifest, item, options, deps } = {}) {
     const processed = new Set(Array.isArray(followUp.processed) ? followUp.processed : []);
     for (const candidate of candidates) {
       if (!QUEUED_SEVERITIES.includes(candidate.severity)) continue;
+      if (candidate.targetScope === 'upstream') continue;
       const candidateId = candidate.id || null;
       if (candidateId && processed.has(candidateId)) continue;
       try {
-        const created = createSpec({ config, manifest, item, candidate });
+        const created = createSpec({ config, manifest, item, candidate, type: 'bugfix' });
         const entry = appendFollowUpQueueEntry(manifest, item, candidate, created, config);
         followUp.queued.push({ candidateId, spec: entry.spec, slug: entry.slug });
       } catch (err) {
@@ -483,14 +502,511 @@ function orchestratorScript() {
   return path.resolve(__dirname, '..', '..', 'sdw-run', 'scripts', 'sdw_run.cjs');
 }
 
-function invokeOrchestrator({ config, runId, specPath, resume }) {
+function invokeOrchestrator({ config, runId, specPath, resume, harnessReload }) {
   const script = orchestratorScript();
   const args = resume
     ? [script, 'resume', '--run-id', runId, '--root', config.root]
     : [script, 'run', path.resolve(config.root, specPath), '--run-id', runId, '--unattended', '--root', config.root];
+  if (harnessReload) args.push('--harness-reload', JSON.stringify(harnessReload));
   const result = spawnSync(process.execPath, args, { cwd: config.root, stdio: 'inherit' });
   if (result.error) throw result.error;
   return typeof result.status === 'number' ? result.status : 1;
+}
+
+const RECOGNIZED_PR_STATES = new Set(['OPEN', 'MERGED', 'CLOSED']);
+
+function normalizePrState(value) {
+  return value === null || value === undefined || value === '' ? null : String(value).trim().toUpperCase();
+}
+
+function resolveAutoMerge(config, options, manifest) {
+  if (options && typeof options.autoMerge === 'boolean') return options.autoMerge;
+  if (manifest && manifest.policy && typeof manifest.policy.autoMerge === 'boolean') return manifest.policy.autoMerge;
+  return Boolean(config && config.automation && config.automation.autoMerge === true);
+}
+
+function pullRequestOf(source) {
+  if (!source || typeof source !== 'object') return null;
+  if (source.pullRequest && typeof source.pullRequest === 'object') return source.pullRequest;
+  if (source.number !== undefined || source.state !== undefined || source.merged !== undefined || source.url !== undefined) return source;
+  return null;
+}
+
+function prNumberOf(source) {
+  const pr = pullRequestOf(source);
+  const value = (pr && (pr.number ?? pr.prNumber ?? pr.pullRequestNumber))
+    ?? (source && (source.prNumber ?? source.pullRequestNumber));
+  return value === null || value === undefined ? null : value;
+}
+
+function isMergedPr(source) {
+  const pr = pullRequestOf(source);
+  if (!pr) return false;
+  const state = normalizePrState(pr.state ?? pr.prState ?? pr.pullRequestState);
+  if (state && !RECOGNIZED_PR_STATES.has(state)) return false;
+  return state === 'MERGED' || pr.merged === true || pr.prMerged === true;
+}
+
+// Record the pull-request facts carried by a run state (or an observed PR
+// object) on the queue item, so resume reconciles recorded facts.
+function recordPullRequest(item, source) {
+  if (!item || !source) return null;
+  const pr = pullRequestOf(source);
+  if (!pr) return null;
+  item.pullRequest = item.pullRequest && typeof item.pullRequest === 'object'
+    ? { ...item.pullRequest, ...pr }
+    : pr;
+  const number = prNumberOf(pr);
+  if (number !== null && number !== undefined) {
+    item.prNumber = number;
+    item.pullRequestNumber = number;
+  }
+  const state = normalizePrState(pr.state);
+  if (state) {
+    item.prState = state;
+    item.pullRequestState = state;
+    item.observedPrState = state;
+  }
+  if (pr.merged !== undefined || pr.prMerged !== undefined || state) {
+    const merged = isMergedPr(pr);
+    item.merged = merged;
+    item.prMerged = merged;
+  }
+  return pr;
+}
+
+function normalizeObserved(result, item) {
+  if (result === null || result === undefined) return null;
+  // The real SCM providers are async; a Promise here is not an observation.
+  if (typeof result === 'object' && typeof result.then === 'function') return null;
+  if (typeof result === 'boolean') {
+    return { merged: result, state: result ? 'MERGED' : 'OPEN', number: prNumberOf(item) };
+  }
+  if (typeof result === 'string') {
+    return { merged: normalizePrState(result) === 'MERGED', state: result, number: prNumberOf(item) };
+  }
+  if (typeof result === 'object' && !Array.isArray(result)) return result;
+  return null;
+}
+
+// The single observed pull-request state seam: a synchronous
+// options.observePullRequest(context) returning a state string, a boolean
+// merged flag, or a pull-request-shaped object. Production callers omit it
+// and reconcileAwaitingMerge queries the configured SCM provider instead;
+// the recorded run state stays the fallback when that query is unavailable.
+function observePullRequest(options, item, state) {
+  if (!options || typeof options !== 'object' || typeof options.observePullRequest !== 'function') return null;
+  const context = {
+    item,
+    state: state || null,
+    pullRequest: pullRequestOf(state) || pullRequestOf(item),
+    prNumber: prNumberOf(item) ?? prNumberOf(state),
+    runId: item && item.runId ? item.runId : (state && state.runId) || null
+  };
+  try {
+    return normalizeObserved(options.observePullRequest(context), item);
+  } catch (e) {
+    return null;
+  }
+}
+
+// Production observation: one synchronous query to the configured SCM CLI
+// (gh for github, az for ado). Returns null when the provider is none, the
+// CLI is missing/fails, or the payload carries no state, so callers fall
+// back to the recorded run-state pull request (offline/non-git workspaces).
+function readScmPullRequestState(config, prNumber) {
+  if (!config || prNumber === null || prNumber === undefined) return null;
+  const num = String(prNumber).trim();
+  if (!/^\d+$/.test(num)) return null;
+  const provider = String(config.scmProvider || 'none').trim().toLowerCase();
+  try {
+    if (provider === 'github' || provider === 'gh') {
+      const result = spawnSync('gh', ['pr', 'view', num, '--json', 'number,state,mergedAt,url'], { cwd: config.root, encoding: 'utf8' });
+      if (result.error || result.status !== 0 || !String(result.stdout || '').trim()) return null;
+      const parsed = JSON.parse(String(result.stdout).trim());
+      if (!parsed || typeof parsed !== 'object') return null;
+      const state = normalizePrState(parsed.state);
+      const merged = state === 'MERGED' || parsed.merged === true || Boolean(parsed.mergedAt);
+      if (!state && !merged) return null;
+      const observed = { number: parsed.number ?? Number(num), state: state || 'MERGED', merged, mergedAt: parsed.mergedAt || null };
+      if (parsed.url) observed.url = parsed.url;
+      return observed;
+    }
+    if (provider === 'ado' || provider === 'azure-devops' || provider === 'azure_devops' || provider === 'az') {
+      const result = spawnSync('az', ['repos', 'pr', 'show', '--id', num, '--output', 'json'], { cwd: config.root, encoding: 'utf8' });
+      if (result.error || result.status !== 0 || !String(result.stdout || '').trim()) return null;
+      const parsed = JSON.parse(String(result.stdout).trim());
+      if (!parsed || typeof parsed !== 'object') return null;
+      const status = String(parsed.status || '').trim().toLowerCase();
+      if (!status) return null;
+      const state = status === 'completed' ? 'MERGED'
+        : status === 'active' || status === 'draft' ? 'OPEN'
+        : status === 'abandoned' ? 'CLOSED'
+        : normalizePrState(status);
+      if (!state) return null;
+      const observed = { number: parsed.pullRequestId ?? parsed.id ?? Number(num), state, merged: state === 'MERGED' };
+      const url = parsed.url || parsed.webUrl;
+      if (url) observed.url = url;
+      return observed;
+    }
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+// Spec 00109 (RETRO-003): on awaiting-merge reconciliation, discharge the
+// same source-issue closure sdw-ship-pr records: MERGED closes the spec's
+// tracker item once with a delivery reference, anything else records the
+// exact skipped fallback on the item. Batch reconciliation is synchronous,
+// so this shells out to the same SCM CLIs readScmPullRequestState queries
+// (gh / az) instead of the async provider contract.
+function closureProviderLabel(name) {
+  const norm = String(name || '').trim().toLowerCase();
+  if (norm === 'github' || norm === 'gh') return 'github';
+  if (norm === 'ado' || norm === 'azure-devops' || norm === 'azure_devops' || norm === 'az') return 'ado';
+  return null;
+}
+
+const BATCH_CLOSURE_MISSING_RE = /could not resolve|not found|does not exist/i;
+
+function batchFrontmatterValue(content, key) {
+  const match = String(content || '').match(new RegExp(`^${key}:\\s*(.*)$`, 'm'));
+  if (!match) return null;
+  const raw = match[1].trim().replace(/^["']|["']$/g, '');
+  return raw && raw !== 'null' && raw !== '~' ? raw : null;
+}
+
+function resolveBatchIssueLink(config, item, state) {
+  const candidates = [
+    state && state.issueLink,
+    item && item.issueLink
+  ].filter(candidate => candidate && typeof candidate === 'object');
+  for (const candidate of candidates) {
+    if (candidate.sourceIssue || candidate.id || candidate.provider || candidate.source) {
+      return {
+        id: candidate.id || null,
+        provider: candidate.provider || candidate.source || null,
+        sourceIssue: candidate.sourceIssue || null,
+        sourceRepo: candidate.sourceRepo || null
+      };
+    }
+  }
+  try {
+    if (item && item.spec) {
+      const specPath = resolveSpec(item.spec, config);
+      if (specPath && fs.existsSync(specPath)) {
+        const content = fs.readFileSync(specPath, 'utf8').split(/\r?\n/).slice(0, 25).join('\n');
+        return {
+          id: batchFrontmatterValue(content, 'id'),
+          provider: batchFrontmatterValue(content, 'source'),
+          sourceIssue: batchFrontmatterValue(content, 'sourceIssue'),
+          sourceRepo: batchFrontmatterValue(content, 'sourceRepo')
+        };
+      }
+    }
+  } catch (e) {}
+  return {};
+}
+
+function runScmCli(config, args) {
+  const result = spawnSync(args[0], args.slice(1), { cwd: config.root, encoding: 'utf8' });
+  const text = String(result.stderr || '').trim()
+    || String(result.stdout || '').trim()
+    || (result.error ? result.error.message : '');
+  return { ok: !result.error && result.status === 0, stdout: String(result.stdout || ''), text };
+}
+
+function reconcileBatchIssueClosure({ config, item, state, merged, prNumber, prUrl }) {
+  const rawPrNumber = prNumber !== null && prNumber !== undefined
+    ? prNumber
+    : (prNumberOf(item) ?? prNumberOf(state));
+  const prNum = rawPrNumber !== null && rawPrNumber !== undefined && /^\d+$/.test(String(rawPrNumber).trim())
+    ? Number(String(rawPrNumber).trim())
+    : (rawPrNumber ?? null);
+  const record = (status, issueId, provider, reason) => ({ status, issueId, provider, prNumber: prNum, reason });
+  try {
+    const link = resolveBatchIssueLink(config, item, state);
+    const rawIssueId = link.sourceIssue || link.id;
+    const issueId = rawIssueId && /^\d+$/.test(String(rawIssueId).trim()) ? String(rawIssueId).trim() : null;
+    const linkProviderRaw = link.provider || link.source || null;
+    const trackerProvider = linkProviderRaw
+      ? closureProviderLabel(linkProviderRaw)
+      : closureProviderLabel(config && config.scmProvider);
+    if (!issueId || !trackerProvider) {
+      return record('skipped', null, null, 'specification has no tracker-backed source issue');
+    }
+    const providerLabel = trackerProvider;
+    if (!merged) {
+      return record('skipped', issueId, providerLabel, 'pull request not observed as MERGED');
+    }
+    const deliveryComment = prUrl ? `Delivered by ${prUrl}` : `Delivered by pull request #${prNum}`;
+    const repo = providerLabel === 'github' ? (link.sourceRepo || null) : null;
+    // Fetch first so an already-closed or missing item is recorded without
+    // issuing a duplicate close mutation.
+    if (providerLabel === 'github') {
+      const view = runScmCli(config, ['gh', 'issue', 'view', issueId, ...(repo ? ['--repo', repo] : []), '--json', 'number,title,body,url,state,labels']);
+      if (!view.ok) {
+        if (BATCH_CLOSURE_MISSING_RE.test(view.text)) return record('missing', issueId, providerLabel, view.text);
+      } else {
+        try {
+          const parsed = JSON.parse(view.stdout);
+          if (String(parsed.state || '').trim().toUpperCase() === 'CLOSED') {
+            return record('already_closed', issueId, providerLabel, null);
+          }
+        } catch (e) {}
+      }
+      const close = runScmCli(config, ['gh', 'issue', 'close', issueId, ...(repo ? ['--repo', repo] : []), '--comment', deliveryComment]);
+      if (!close.ok) {
+        return record(BATCH_CLOSURE_MISSING_RE.test(close.text) ? 'missing' : 'failed', issueId, providerLabel, close.text || 'GitHub closeIssue failed');
+      }
+      return record('closed', issueId, providerLabel, null);
+    }
+    if (providerLabel === 'ado') {
+      const view = runScmCli(config, ['az', 'boards', 'work-item', 'show', '--id', issueId, '--output', 'json']);
+      if (!view.ok) {
+        if (BATCH_CLOSURE_MISSING_RE.test(view.text)) return record('missing', issueId, providerLabel, view.text);
+      } else {
+        try {
+          const parsed = JSON.parse(view.stdout);
+          const fields = (parsed && parsed.fields) || {};
+          if (String(fields['System.State'] || '').trim().toLowerCase() === 'closed') {
+            return record('already_closed', issueId, providerLabel, null);
+          }
+        } catch (e) {}
+      }
+      const close = runScmCli(config, ['az', 'boards', 'work-item', 'update', '--id', issueId, '--state', 'Closed', '--discussion', deliveryComment]);
+      if (!close.ok) {
+        return record(BATCH_CLOSURE_MISSING_RE.test(close.text) ? 'missing' : 'failed', issueId, providerLabel, close.text || 'Azure DevOps closeIssue failed');
+      }
+      return record('closed', issueId, providerLabel, null);
+    }
+    return record('failed', issueId, providerLabel, `closeIssue is not available for provider "${providerLabel}"`);
+  } catch (err) {
+    return record('failed', null, null, err && err.message ? err.message : String(err));
+  }
+}
+
+function blockingReasons({ observed, state } = {}) {
+  const reasons = [];
+  const push = value => {
+    if (typeof value !== 'string' || !value.trim()) return;
+    const reason = value.trim();
+    if (!reasons.includes(reason)) reasons.push(reason);
+  };
+  const collect = source => {
+    if (!source || typeof source !== 'object') return;
+    push(source.blockingReason);
+    const failing = source.failingChecks ?? source.failingRequiredChecks ?? source.failedChecks;
+    if (Array.isArray(failing) && failing.length > 0) push(`failing required checks: ${failing.join(', ')}`);
+    else if (typeof failing === 'string' && failing.trim()) push(`failing required checks: ${failing.trim()}`);
+    const threads = source.activeThreads ?? source.unresolvedThreads ?? source.blockingThreads ?? source.openThreads;
+    if (typeof threads === 'number' && threads > 0) push(`unresolved blocking review threads: ${threads}`);
+    else if (typeof threads === 'string' && threads.trim() && threads !== '0') push(`unresolved blocking review threads: ${threads.trim()}`);
+    if (source.passing === false && !failing) push('failing required checks');
+  };
+  const collectMerge = merge => {
+    if (!merge || typeof merge !== 'object') return;
+    if (merge.ok === false) push(merge.reason || merge.error || 'merge refused');
+    else if (merge.requested === true && merge.ok !== true) push(merge.reason || merge.error);
+  };
+  collect(observed);
+  collect(state && state.reviewConvergence);
+  collect(observed && observed.reviewConvergence);
+  collectMerge(observed && observed.merge);
+  collectMerge(state && state.merge);
+  // An observed object may itself be the merge record.
+  if (observed && (observed.requested !== undefined || observed.ok !== undefined)) collectMerge(observed);
+  push(observed && observed.reason);
+  const stateValue = normalizePrState((observed && observed.state) || (state && state.pullRequest && state.pullRequest.state));
+  const number = prNumberOf(observed) ?? prNumberOf(state);
+  if (stateValue && !RECOGNIZED_PR_STATES.has(stateValue)) {
+    push(`unrecognized pull request state: ${stateValue}`);
+  } else if (stateValue === 'CLOSED') {
+    push(`pull request${number !== null && number !== undefined ? ` #${number}` : ''} is CLOSED without merging`);
+  }
+  return reasons;
+}
+
+function runGit(config, args) {
+  const result = spawnSync('git', args, { cwd: config.root, encoding: 'utf8' });
+  return {
+    ok: result.status === 0,
+    status: result.status,
+    stdout: String(result.stdout || '').trim(),
+    stderr: String(result.stderr || '').trim(),
+    error: result.error || null
+  };
+}
+
+function verifyCommit(config, ref) {
+  const result = runGit(config, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+  return result.ok ? result.stdout : null;
+}
+
+// Harness fingerprint at delegation time (spec 00113 AC1): a digest of the
+// tree/blob ids of the harness surface at HEAD. No HEAD (non-git workspace)
+// yields the exact fallback digest null, never a fabricated digest.
+function harnessSnapshot(config) {
+  const head = verifyCommit(config, 'HEAD');
+  if (!head) return { head: null, digest: null };
+  const parts = HARNESS_PATHS.map(surface => {
+    const result = runGit(config, ['rev-parse', '--verify', '--quiet', `HEAD:${surface}`]);
+    return `${surface}:${result.ok ? result.stdout : 'missing'}`;
+  });
+  const digest = crypto.createHash('sha256').update(parts.join('\n')).digest('hex');
+  return { head, digest };
+}
+
+function harnessChangedFiles(config, fromHead, toHead) {
+  if (!fromHead || !toHead || fromHead === toHead) return [];
+  const result = runGit(config, ['diff', '--name-only', fromHead, toHead, '--', ...HARNESS_PATHS]);
+  if (!result.ok || !result.stdout) return [];
+  return result.stdout.split('\n').map(line => line.trim()).filter(Boolean);
+}
+
+// Record this item's delegation fingerprint before it is delegated, and
+// detect a harness change against the most recent prior delegation (spec
+// 00113 AC2/AC3). Detection fires only when that prior item completed: a
+// failed predecessor becomes the new baseline silently, and a legacy item
+// with no recorded digest never fabricates one (no notice without a prior
+// digest). Items already delegated (paused/resumed) keep their digest and
+// reload record verbatim, so the notice fires exactly once per crossing.
+function recordHarnessAtDelegation({ config, manifest, item, index, options }) {
+  if (!item || item.harnessDigest !== undefined) return false;
+  const snapshot = harnessSnapshot(config);
+  item.harnessDigest = snapshot.digest;
+  item.harnessHead = snapshot.head;
+  let previous = null;
+  for (let j = index - 1; j >= 0; j -= 1) {
+    const candidate = manifest.queue[j];
+    if (candidate && candidate.harnessDigest !== undefined) { previous = candidate; break; }
+  }
+  if (previous
+    && previous.status === 'completed'
+    && typeof previous.harnessDigest === 'string'
+    && typeof snapshot.digest === 'string'
+    && previous.harnessDigest !== snapshot.digest
+    && previous.harnessHead
+    && snapshot.head) {
+    const changedFiles = harnessChangedFiles(config, previous.harnessHead, snapshot.head);
+    if (changedFiles.length > 0) {
+      item.harnessReload = { previousSlug: previous.slug, changedFiles, atHead: snapshot.head };
+      say(options, `[sdw-batch] Harness changed by ${previous.slug}: reload before next delegation: ${changedFiles.join(', ')}`);
+    }
+  }
+  return true;
+}
+
+// Fast-forward the work branch to the integration branch tip so the next
+// feature branch starts from a base containing every merged queue item.
+// A non-git workspace (or a missing branch) is skipped, never a halt; a
+// divergent work branch in a real repository refuses the fast-forward.
+function syncWorkBranchAfterMerge(config, { item, state, options } = {}) {
+  const branching = (config && config.branching) || {};
+  const syncState = (state && state.branchingSync) || (item && item.branchingSync) || {};
+  const pr = pullRequestOf(state) || pullRequestOf(item) || {};
+  const workBranch = syncState.workBranch || branching.workBranch || 'develop';
+  const integrationBranch = syncState.integrationBranch || branching.integrationBranch || pr.base || workBranch;
+  if (branching.syncWorkBranchAfterMerge === false || (options && options.syncWorkBranchAfterMerge === false)) {
+    return { status: 'skipped', reason: 'syncWorkBranchAfterMerge is disabled', workBranch, integrationBranch };
+  }
+  if (!config || !config.root) return { status: 'skipped', reason: 'no project root', workBranch, integrationBranch };
+  if (!runGit(config, ['rev-parse', '--git-dir']).ok) {
+    return { status: 'skipped', reason: 'not a git repository', workBranch, integrationBranch };
+  }
+  if (runGit(config, ['remote', 'get-url', 'origin']).ok) {
+    // Fetch with an explicit destination refspec: a bare branch-name fetch
+    // only updates FETCH_HEAD, leaving origin/<integrationBranch> stale, and
+    // preferring that stale ref below would declare the work branch synced
+    // to a tip that does not contain the merged queue item (AC3).
+    const fetched = runGit(config, ['fetch', '-q', 'origin', `+refs/heads/${integrationBranch}:refs/remotes/origin/${integrationBranch}`]);
+    if (!fetched.ok) {
+      return {
+        status: 'failed',
+        workBranch,
+        integrationBranch,
+        reason: `cannot fetch integration branch "${integrationBranch}" from origin: ${fetched.stderr || fetched.stdout || 'git fetch failed'}`
+      };
+    }
+  }
+  let targetRef = null;
+  let targetSha = null;
+  for (const candidate of [`origin/${integrationBranch}`, integrationBranch]) {
+    const sha = verifyCommit(config, candidate);
+    if (sha) { targetRef = candidate; targetSha = sha; break; }
+  }
+  if (!targetSha) {
+    return { status: 'skipped', reason: `integration branch "${integrationBranch}" not found`, workBranch, integrationBranch };
+  }
+  const workRef = `refs/heads/${workBranch}`;
+  const workSha = verifyCommit(config, workRef);
+  if (!workSha) {
+    return { status: 'skipped', reason: `work branch "${workBranch}" not found locally`, workBranch, integrationBranch };
+  }
+  if (workSha === targetSha) {
+    return { status: 'synced', workBranch, integrationBranch, sha: workSha, target: targetSha };
+  }
+  const ancestor = runGit(config, ['merge-base', '--is-ancestor', workRef, targetRef]);
+  if (!ancestor.ok) {
+    return {
+      status: 'failed',
+      workBranch,
+      integrationBranch,
+      target: targetSha,
+      reason: `cannot fast-forward work branch "${workBranch}" to synchronized "${integrationBranch}" tip ${targetSha}: the work branch has diverged (divergent branch "${workBranch}")`
+    };
+  }
+  // Never switch branches to sync: with a dirty tree a checkout could
+  // carry unowned modifications onto the work branch (and would strand
+  // the operator there). A dirty tree blocks the sync outright; a clean
+  // tree fast-forwards by ref only, unless the work branch is already
+  // checked out, where a fast-forward merge updates the tree in place.
+  const dirty = runGit(config, ['status', '--porcelain']).stdout;
+  const currentBranch = runGit(config, ['branch', '--show-current']).stdout;
+  let syncResult;
+  if (dirty) {
+    syncResult = { ok: false, stdout: '', stderr: 'working tree is dirty; refusing to switch branches' };
+  } else if (currentBranch === workBranch) {
+    syncResult = runGit(config, ['merge', '--ff-only', targetRef]);
+  } else {
+    syncResult = runGit(config, ['update-ref', workRef, targetSha]);
+  }
+  if (!syncResult.ok) {
+    return {
+      status: 'failed',
+      workBranch,
+      integrationBranch,
+      target: targetSha,
+      reason: `cannot fast-forward work branch "${workBranch}" to synchronized "${integrationBranch}" tip ${targetSha}: ${syncResult.stderr || syncResult.stdout || 'git merge --ff-only failed'}`
+    };
+  }
+  return {
+    status: 'synced',
+    workBranch,
+    integrationBranch,
+    sha: verifyCommit(config, workRef) || targetSha,
+    target: targetSha
+  };
+}
+
+// Reconcile one awaiting_merge item against the observed pull-request state.
+// The injected observer seam wins when it reports a state, otherwise the
+// configured SCM provider is queried live; the recorded run state is the
+// fallback when neither reports. Failing checks, blocking threads, a refused
+// merge, a closed or unrecognized state keep the item awaiting with a reason.
+function reconcileAwaitingMerge({ config, options, item, state }) {
+  const prNumber = prNumberOf(item) ?? prNumberOf(state);
+  const observed = observePullRequest(options, item, state) || readScmPullRequestState(config, prNumber);
+  if (state) recordPullRequest(item, state);
+  if (observed) recordPullRequest(item, observed);
+  const mergeObject = state && state.merge ? state.merge : null;
+  if (mergeObject) item.merge = mergeObject;
+  const authoritative = [observed, state && state.pullRequest, item.pullRequest]
+    .find(candidate => candidate && (candidate.state !== undefined || candidate.merged !== undefined || candidate.prMerged !== undefined));
+  const merged = authoritative ? isMergedPr(authoritative) : false;
+  const reasons = blockingReasons({ observed, state });
+  return { merged, observed: observed || null, reasons, prNumber: prNumberOf(observed) ?? prNumberOf(state) ?? prNumberOf(item) };
 }
 
 function applyRunState(item, state) {
@@ -498,6 +1014,10 @@ function applyRunState(item, state) {
   item.runId = state.runId || item.runId;
   item.branch = state.branch || item.branch || null;
   item.deliveryCommit = state.deliveryCommit || item.deliveryCommit || null;
+  recordPullRequest(item, state);
+  if (state.merge) item.merge = state.merge;
+  if (state.reviewConvergence) item.reviewConvergence = state.reviewConvergence;
+  if (state.branchingSync) item.branchingSync = state.branchingSync;
 }
 
 function printSummary(manifest, options = {}) {
@@ -520,7 +1040,11 @@ function printSummary(manifest, options = {}) {
     const status = String(item.status || 'unknown').padEnd(11);
     const duration = item.durationMs ? `${(item.durationMs / 1000).toFixed(1)}s`.padEnd(8) : '-       ';
     const commit = item.deliveryCommit ? String(item.deliveryCommit).slice(0, 12) : '-';
-    console.log(`${index}| ${slug} | ${status} | ${duration} | ${commit}`);
+    const prNumber = prNumberOf(item);
+    const prLabel = prNumber !== null && prNumber !== undefined
+      ? ` PR #${prNumber}${item.prState ? ` ${item.prState}` : ''}`
+      : '';
+    console.log(`${index}| ${slug} | ${status} | ${duration} | ${commit}${prLabel}`);
   });
   // Follow-up outcomes stay visible: queued specs and creation failures are
   // the operator's only signal that the retrospective changed the queue.
@@ -581,16 +1105,129 @@ function executeQueue(manifest, config, options) {
       say(options, `[sdw-batch] Skipping completed specification [${item.index + 1}/${manifest.total}]: ${item.slug}`);
       continue;
     }
+    // An awaiting_merge item is reconciled against the observed pull-request
+    // state before anything else: a MERGED observation clears it without
+    // re-executing its run, anything else keeps the queue paused and named.
+    if (item.status === 'awaiting_merge') {
+      manifest.currentIndex = i;
+      const awaitingState = readRunState(config, item.runId);
+      if (awaitingState) applyRunState(item, awaitingState);
+      const recon = reconcileAwaitingMerge({ config, options, item, state: awaitingState });
+      const prLabel = recon.prNumber !== null && recon.prNumber !== undefined ? `#${recon.prNumber}` : 'unknown';
+      if (!resolveAutoMerge(config, options, manifest)) {
+        item.status = 'completed';
+        item.error = null;
+        item.blockingReason = null;
+        applyRetroFollowUp({ config, manifest, item, options, deps: options._retroDeps });
+        // autoMerge off advances without waiting, but an already-observed
+        // MERGED pull request still discharges the source-issue closure;
+        // anything else records the exact skipped fallback.
+        item.issueClosure = reconcileBatchIssueClosure({
+          config,
+          item,
+          state: awaitingState,
+          merged: recon.merged,
+          prNumber: recon.prNumber,
+          prUrl: (item.pullRequest && item.pullRequest.url) || null
+        });
+        say(options, `[sdw-batch] "${item.slug}" advanced on run completion for pull request ${prLabel} (autoMerge disabled).`);
+        saveManifest(config, manifest);
+        if (syncIndex) triggerSpecSync(config);
+        continue;
+      }
+      if (!recon.merged) {
+        const reasonText = recon.reasons.length > 0
+          ? recon.reasons.join('; ')
+          : `pull request ${prLabel} is not merged`;
+        item.status = 'awaiting_merge';
+        item.blockingReason = reasonText;
+        item.error = reasonText;
+        item.issueClosure = reconcileBatchIssueClosure({
+          config,
+          item,
+          state: awaitingState,
+          merged: false,
+          prNumber: recon.prNumber,
+          prUrl: (item.pullRequest && item.pullRequest.url) || null
+        });
+        manifest.status = 'paused';
+        saveManifest(config, manifest);
+        say(options, `[sdw-batch] "${item.slug}" remains awaiting_merge for pull request ${prLabel}: ${reasonText}.`);
+        say(options, `[sdw-batch] The queue is paused; the next specification is not delegated. Merge pull request ${prLabel} and resume with: sdw-batch resume ${manifest.batchId}`);
+        printSummary(manifest, options);
+        return 1;
+      }
+      const sync = syncWorkBranchAfterMerge(config, { item, state: awaitingState, options });
+      item.workBranchSync = sync;
+      // Follow-ups queued in this pass count as next items, so run retro
+      // before the has-next check; sync stays first because creating
+      // follow-up specs would dirty the tree and spuriously fail it.
+      // Candidate-id checkpointing keeps a resume after the pause below
+      // from re-creating them.
+      applyRetroFollowUp({ config, manifest, item, options, deps: options._retroDeps });
+      const hasNextItem = manifest.queue.slice(i + 1).some(next => next.status !== 'completed' && next.status !== 'already_implemented');
+      if (sync.status === 'failed' && hasNextItem) {
+        item.status = 'awaiting_merge';
+        item.blockingReason = sync.reason;
+        item.error = sync.reason;
+        // The merge is already observed, so the closure is not held hostage
+        // to the work-branch sync that paused the queue.
+        item.issueClosure = reconcileBatchIssueClosure({
+          config,
+          item,
+          state: awaitingState,
+          merged: true,
+          prNumber: recon.prNumber,
+          prUrl: (item.pullRequest && item.pullRequest.url) || null
+        });
+        manifest.status = 'paused';
+        saveManifest(config, manifest);
+        say(options, `[sdw-batch] "${item.slug}" remains awaiting_merge for pull request ${prLabel}: ${sync.reason}.`);
+        say(options, `[sdw-batch] The queue is paused; the next specification is not delegated. Resume with: sdw-batch resume ${manifest.batchId}`);
+        printSummary(manifest, options);
+        return 1;
+      }
+      item.issueClosure = reconcileBatchIssueClosure({
+        config,
+        item,
+        state: awaitingState,
+        merged: true,
+        prNumber: recon.prNumber,
+        prUrl: (item.pullRequest && item.pullRequest.url) || null
+      });
+      if (sync.sha) item.syncedWorkBranchTip = sync.sha;
+      item.status = 'completed';
+      item.error = null;
+      item.blockingReason = null;
+      say(options, `[sdw-batch] Pull request ${prLabel} for "${item.slug}" is MERGED; cleared awaiting_merge without re-executing its run${sync.status === 'synced' ? ` and synchronized work branch "${sync.workBranch}" to ${sync.sha}` : ''}.`);
+      saveManifest(config, manifest);
+      if (syncIndex) triggerSpecSync(config);
+      continue;
+    }
     // Re-check the registry per item so a spec completed since the manifest was
-    // created is never implemented twice, including on resume.
-    if (item.status !== 'already_implemented' && implemented.has(item.slug)) {
+    // created is never implemented twice, including on resume. A recorded run
+    // reconciles first (RETRO-001): Step 6 writes the registry `completed`
+    // before Step 8, so a paused/in-progress run must delegate `sdw-run resume`,
+    // a completed run must reconcile, and a failed run must be delegated again
+    // with its recorded runId rather than masked as `already_implemented`.
+    // The registry skip applies only to items with no open run.
+    const priorRunState = readRunState(config, item.runId);
+    const openRunStatuses = ['paused', 'in_progress', 'completed', 'failed'];
+    const hasOpenRun = Boolean(item.runId) && (
+      (priorRunState && openRunStatuses.includes(priorRunState.status))
+      || ['in_progress', 'awaiting_implementation', 'awaiting_judgment', 'failed'].includes(item.status)
+    );
+    if (!hasOpenRun && item.status !== 'already_implemented' && implemented.has(item.slug)) {
       item.status = 'already_implemented';
       item.skipReason = `already implemented (index.specs.md status: ${implemented.get(item.slug)})`;
       saveManifest(config, manifest);
     }
     if (item.status === 'already_implemented') {
-      say(options, `[sdw-batch] Skipping already-implemented specification [${item.index + 1}/${manifest.total}]: ${item.slug} (${item.skipReason})`);
-      continue;
+      if (!hasOpenRun) {
+        say(options, `[sdw-batch] Skipping already-implemented specification [${item.index + 1}/${manifest.total}]: ${item.slug} (${item.skipReason})`);
+        continue;
+      }
+      item.skipReason = null;
     }
 
     manifest.currentIndex = i;
@@ -610,10 +1247,16 @@ function executeQueue(manifest, config, options) {
     } else {
       const runId = item.runId || generateRunId(item.slug);
       item.runId = runId;
+      // The digest and any reload record must be persisted before the
+      // delegation happens (spec 00113 AC1-AC3); a resumed item keeps the
+      // record it was first delegated with.
+      if (recordHarnessAtDelegation({ config, manifest, item, index: i, options })) {
+        saveManifest(config, manifest);
+      }
       try {
         exitCode = options._invoke
-          ? options._invoke({ config, runId, specPath: item.spec, resume: Boolean(resumable), runState: prior })
-          : invokeOrchestrator({ config, runId, specPath: item.spec, resume: Boolean(resumable) });
+          ? options._invoke({ config, runId, specPath: item.spec, resume: Boolean(resumable), runState: prior, harnessReload: item.harnessReload })
+          : invokeOrchestrator({ config, runId, specPath: item.spec, resume: Boolean(resumable), harnessReload: item.harnessReload });
       } catch (err) {
         exitCode = 1;
         failureMessage = err.message;
@@ -632,9 +1275,114 @@ function executeQueue(manifest, config, options) {
         continue;
       }
       applyRunState(item, finalState);
+      // Record the pull request state on every completing item (AC5), with
+      // or without autoMerge: sdw-ship-pr records the pull request without
+      // a state, so a PR whose recorded facts carry no state/merged is
+      // observed live (the injected seam first, then the configured SCM
+      // provider) and recorded on the item for summary/status; with no
+      // observation available the recorded merge outcome decides MERGED
+      // vs OPEN. A recorded state/merged is kept as-is (fast path).
+      let effectivePr = finalState.pullRequest || null;
+      let liveObserved = null;
+      if (effectivePr) {
+        const hasRecordedState = effectivePr.state !== undefined
+          || effectivePr.merged !== undefined || effectivePr.prMerged !== undefined;
+        liveObserved = observePullRequest(options, item, finalState);
+        if (!liveObserved && !hasRecordedState) {
+          liveObserved = readScmPullRequestState(config, prNumberOf(effectivePr));
+        }
+        if (liveObserved) {
+          effectivePr = { ...effectivePr, ...liveObserved };
+          recordPullRequest(item, liveObserved);
+        } else if (!hasRecordedState) {
+          const fallbackState = finalState.merge && finalState.merge.ok === true ? 'MERGED' : 'OPEN';
+          effectivePr = { ...effectivePr, state: fallbackState };
+          recordPullRequest(item, effectivePr);
+        }
+      }
+      // With autoMerge enabled an open pull request is not completion: the
+      // item pauses as awaiting_merge until resume observes MERGED. A PR
+      // already merged at completion advances, after the work-branch sync.
+      let retroApplied = false;
+      if (resolveAutoMerge(config, options, manifest)) {
+        const openPr = effectivePr && !isMergedPr(effectivePr) ? effectivePr : null;
+        if (openPr) {
+          const reasons = blockingReasons({ observed: liveObserved, state: finalState });
+          const reasonText = reasons.length > 0
+            ? reasons.join('; ')
+            : `pull request #${openPr.number ?? ''} is not merged`;
+          item.status = 'awaiting_merge';
+          item.blockingReason = reasonText;
+          item.error = reasonText;
+          item.issueClosure = reconcileBatchIssueClosure({
+            config,
+            item,
+            state: finalState,
+            merged: false,
+            prNumber: prNumberOf(openPr),
+            prUrl: openPr.url || (item.pullRequest && item.pullRequest.url) || null
+          });
+          manifest.status = 'paused';
+          saveManifest(config, manifest);
+          say(options, `[sdw-batch] "${item.slug}" completed with open pull request #${openPr.number ?? ''} (${normalizePrState(openPr.state) || 'OPEN'}): ${reasonText}.`);
+          say(options, `[sdw-batch] Recording awaiting_merge and pausing the queue; the next specification is not delegated. Merge pull request #${openPr.number ?? ''} and resume with: sdw-batch resume ${manifest.batchId}`);
+          printSummary(manifest, options);
+          return 1;
+        }
+        if (effectivePr && isMergedPr(effectivePr)) {
+          const sync = syncWorkBranchAfterMerge(config, { item, state: finalState, options });
+          // Follow-ups queued in this pass count as next items, so run
+          // retro before the has-next check; sync stays first because
+          // creating follow-up specs would dirty the tree and spuriously
+          // fail it. Candidate-id checkpointing keeps a resume after the
+          // pause below from re-creating them.
+          applyRetroFollowUp({ config, manifest, item, options, deps: options._retroDeps });
+          retroApplied = true;
+          const hasNextItem = manifest.queue.slice(i + 1).some(next => next.status !== 'completed' && next.status !== 'already_implemented');
+          if (sync.status === 'failed' && hasNextItem) {
+            item.status = 'awaiting_merge';
+            item.blockingReason = sync.reason;
+            item.error = sync.reason;
+            item.workBranchSync = sync;
+            // Observed MERGED: discharge the closure before the sync pause,
+            // not only when a later resume finally syncs and completes.
+            item.issueClosure = reconcileBatchIssueClosure({
+              config,
+              item,
+              state: finalState,
+              merged: true,
+              prNumber: prNumberOf(effectivePr),
+              prUrl: effectivePr.url || (item.pullRequest && item.pullRequest.url) || null
+            });
+            manifest.status = 'paused';
+            saveManifest(config, manifest);
+            say(options, `[sdw-batch] "${item.slug}" remains awaiting_merge for pull request #${prNumberOf(effectivePr) ?? ''}: ${sync.reason}.`);
+            say(options, `[sdw-batch] The queue is paused; the next specification is not delegated. Resume with: sdw-batch resume ${manifest.batchId}`);
+            printSummary(manifest, options);
+            return 1;
+          }
+          item.workBranchSync = sync;
+          if (sync.sha) item.syncedWorkBranchTip = sync.sha;
+        }
+      }
+      // A freshly completed item discharges the same closure: an observed
+      // MERGED pull request closes its source issue here (idempotent when
+      // sdw-ship-pr already closed it during the run), an open or unmerged
+      // one records the exact skipped fallback. No pull request, no record.
+      if (effectivePr && prNumberOf(effectivePr) !== null && prNumberOf(effectivePr) !== undefined) {
+        item.issueClosure = reconcileBatchIssueClosure({
+          config,
+          item,
+          state: finalState,
+          merged: isMergedPr(effectivePr),
+          prNumber: prNumberOf(effectivePr),
+          prUrl: effectivePr.url || (item.pullRequest && item.pullRequest.url) || null
+        });
+      }
       item.status = 'completed';
       item.error = null;
-      applyRetroFollowUp({ config, manifest, item, options, deps: options._retroDeps });
+      item.blockingReason = null;
+      if (!retroApplied) applyRetroFollowUp({ config, manifest, item, options, deps: options._retroDeps });
       const followUp = item.retroFollowUp || {};
       const queued = Array.isArray(followUp.queued) ? followUp.queued.length : 0;
       const failures = Array.isArray(followUp.failures) ? followUp.failures.length : 0;
@@ -746,29 +1494,41 @@ function formatStatus(manifest) {
     'Queue:'
   ];
   manifest.queue.forEach(item => {
-    lines.push(`  [${item.index + 1}] ${item.slug}: ${item.status}${item.runId ? ` (${item.runId})` : ''}`);
+    const prNumber = prNumberOf(item);
+    const prLabel = prNumber !== null && prNumber !== undefined
+      ? ` PR #${prNumber}${item.prState ? ` ${item.prState}` : ''}`
+      : '';
+    lines.push(`  [${item.index + 1}] ${item.slug}: ${item.status}${prLabel}${item.runId ? ` (${item.runId})` : ''}`);
   });
   return lines.join('\n');
 }
 
 module.exports = {
   applyRetroFollowUp,
+  blockingReasons,
   createManifest,
   executeQueue,
   formatStatus,
   generateRunId,
   inferSlug,
   invokeOrchestrator,
+  isMergedPr,
   loadConfig,
   loadManifest,
   manifestFilePath,
+  observePullRequest,
   printSummary,
+  readScmPullRequestState,
   readRunState,
+  reconcileAwaitingMerge,
+  reconcileBatchIssueClosure,
   recoverFollowUps,
+  resolveAutoMerge,
   resolveSpec,
   resumeBatch,
   runBatch,
   saveManifest,
+  syncWorkBranchAfterMerge,
   triggerSpecSync,
   validateSpecs
 };

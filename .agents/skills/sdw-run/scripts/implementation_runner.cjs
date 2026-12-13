@@ -5,6 +5,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync, execSync } = require('child_process');
 const stateManager = require('./state_manager.cjs');
+const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
+const { renderTemplate } = require('./prompt_templates.cjs');
 
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
@@ -67,10 +69,13 @@ function renderTaskPrompt(options) {
   const dependencies = Array.isArray(task.dependencies) ? task.dependencies : [];
   const acceptedById = (taskStates && typeof taskStates === 'object') ? taskStates : {};
 
-  let prompt = `# Implementation Task Prompt: ${task.id} (${specSlug})\n\n`;
+  const specNumberMatch = String(specSlug || '').match(/^(\d+)(?:-|$)/);
+  const displayTaskId = specNumberMatch ? `${specNumberMatch[1]}-${task.id}` : task.id;
+
+  let prompt = `# Implementation Task Prompt: ${displayTaskId} (${specSlug})\n\n`;
 
   prompt += `## Task Context\n`;
-  prompt += `- **Task ID:** ${task.id}\n`;
+  prompt += `- **Task ID:** ${displayTaskId}\n`;
   prompt += `- **Task Title:** ${task.title || task.id}\n`;
   prompt += `- **Specification:** ${specPath ? normalizePath(specPath) : '(not recorded)'}\n`;
   prompt += `- **Specification Slug:** ${specSlug}\n`;
@@ -78,15 +83,18 @@ function renderTaskPrompt(options) {
   prompt += `- **Working Directory:** \`${workingDirDisplay}\`\n`;
   prompt += `- **Evidence File Destination:** \`${evidenceDisplay}\`\n\n`;
 
+  if (absolutePaths) {
+    try {
+      const sandboxMod = require('./sandbox.cjs');
+      const fence = sandboxMod.renderSandboxFence({ fenceRoot: root });
+      if (fence) prompt += `${fence}\n`;
+    } catch (e) {}
+  }
+
+  prompt += `${WORKER_ENVIRONMENT_BLOCK}\n\n`;
+
   if (refineMode) {
-    prompt += `## Second Pass (Refinement) Mode\n`;
-    prompt += `This specification is already delivered. Your first job is to close the distance between the specification and the code; simplification comes second.\n`;
-    prompt += `1. Audit every acceptance criterion against the current implementation, including call sites, tests, configuration, and documentation.\n`;
-    prompt += `2. Fill what is missing or drifted: when the specification states behavior that is absent, partial, or implemented differently, implement it now. Drift also covers stale documentation, configuration, schema entries, and tests that no longer match the delivered behavior. This gap closure is inside the specification's scope and is expected.\n`;
-    prompt += `3. Then look for concrete simplification and quality opportunities in the files you are already touching: duplicated or dead logic, needless abstraction, missing validation, redundant tests.\n`;
-    prompt += `4. Do not add features the specification does not require, do not rename for taste, and do not refactor unrelated code. No behavior changes beyond the gaps and drift the specification requires.\n`;
-    prompt += `5. Report each criterion as already satisfied, gap filled, or drift repaired. \`filesChanged: []\` is honest only when every criterion already holds and no drift remains.\n`;
-    prompt += `6. Your \`summary\` must list each gap, drift, and opportunity you considered and whether you applied or skipped it, with the reason.\n\n`;
+    prompt += `${renderTemplate('refine-mode')}\n\n`;
   }
 
   prompt += `## Description\n`;
@@ -183,44 +191,34 @@ function renderTaskPrompt(options) {
   }
 
   if (role === 'test_author') {
-    prompt += `## Test Authoring Instructions\n`;
-    prompt += `Write failing tests strictly asserting assigned acceptance criteria without modifying production code.\n\n`;
+    prompt += `${renderTemplate('test-author-instructions')}\n\n`;
   } else if (role === 'implementation') {
-    prompt += `## Implementation Instructions\n`;
-    if (enableTestingFeatures) {
-      prompt += `Satisfy the existing test suite. Modifying test files is strictly prohibited.\n\n`;
-    } else {
-      prompt += `Satisfy assigned acceptance criteria directly in accordance with sdw-rules.\n\n`;
-    }
+    prompt += renderTemplate('implementation-instructions', {
+      IMPL_INSTRUCTIONS: enableTestingFeatures
+        ? 'Satisfy the existing test suite. Modifying test files is strictly prohibited.'
+        : 'Satisfy assigned acceptance criteria directly in accordance with sdw-rules.'
+    }) + '\n\n';
   }
 
-  prompt += `## Implementation Rules (sdw-rules)\n`;
-  prompt += `Load and follow the shared \`sdw-rules\` skill before acting (installed under \`.agents/skills/sdw-rules/\` or \`skills/sdw-rules/\`). It is the canonical source for the rules below.\n`;
-  prompt += `- **Simplicity first:** write the minimum code that satisfies the assigned criteria; no speculative abstraction, layering, or configurability.\n`;
-  prompt += `- **Surgical changes:** touch only the scope fence; no drive-by refactors, renames, or formatting churn.\n`;
-  prompt += `- **No unrequested features:** implement exactly what the assigned criteria require.\n\n`;
+  if (role === 'implementation') {
+    prompt += `${renderTemplate('invariant-sweep')}\n\n`;
+  }
+
+  prompt += `${renderTemplate('implementation-rules')}\n\n`;
 
   if (enableTestingFeatures) {
-    prompt += `## Test Discipline\n`;
-    prompt += `- **While iterating:** run only the focused check for the files you touched, such as the single test file that covers them, one case, or \`node --check\` for syntax; do not re-run the full suite after every edit.\n`;
-    prompt += `- **Full suite only when required:** the change touches a shared helper, an area shared by several tasks, or a gate failure outside this task's scope; record the run and the reason in \`tests\`.\n`;
-    prompt += `- **Before reporting:** run the full suite once and record that run in \`tests\`.\n\n`;
+    prompt += `${renderTemplate('test-discipline')}\n\n`;
   }
 
-  prompt += `## Prohibited Actions\n`;
-  prompt += `- Do not run \`git commit\`, \`git push\`, \`git branch\`, \`git checkout\`, \`git worktree\`, or \`git tag\`. The orchestrator owns version control.\n`;
-  prompt += `- Do not spawn subagents or delegate this task to another agent.\n`;
-  prompt += `- Do not modify files outside the scope fence.\n`;
-  if (role === 'test_author') {
-    prompt += `- Modifying production code files is strictly prohibited. You may only create or modify test files.\n`;
-  } else if (role === 'implementation' && enableTestingFeatures) {
-    prompt += `- Modifying test files is strictly prohibited. Test suite assertions must not be weakened or altered.\n`;
-  }
-  prompt += `- Do not write run state, prompt files, or the specification.\n`;
-  if (enableTestingFeatures) {
-    prompt += `- Do not record a test you did not execute.\n`;
-  }
-  prompt += `- Do not report \`status: "success"\` while any assigned criterion is unmet.\n\n`;
+  const roleProhibition = role === 'test_author'
+    ? '- Modifying production code files is strictly prohibited. You may only create or modify test files.\n'
+    : (role === 'implementation' && enableTestingFeatures
+      ? '- Modifying test files is strictly prohibited. Test suite assertions must not be weakened or altered.\n'
+      : '');
+  prompt += renderTemplate('prohibited-actions', {
+    ROLE_PROHIBITION: roleProhibition,
+    TEST_RECORD_LINE: enableTestingFeatures ? '- Do not record a test you did not execute.\n' : ''
+  }) + '\n\n';
 
   prompt += `## Evidence Schema (\`${evidenceDisplay}\`)\n`;
   prompt += `Write this file when the work is done. Fill every field honestly; no field is pre-filled:\n`;
@@ -230,24 +228,23 @@ function renderTaskPrompt(options) {
     status: '',
     acIds: [],
     filesChanged: [],
-    tests: [],
+    tests: [{
+      name: '<short test name>',
+      status: '',
+      command: '<command you ran>',
+      result: '<exit code and summary>'
+    }],
     summary: ''
   }, null, 2) + `\n`;
   prompt += `\`\`\`\n`;
-  prompt += `- \`status\`: \`success\` when every assigned criterion is met; otherwise \`partial\`, \`failed\`, or \`blocked\`.\n`;
-  prompt += `- \`acIds\`: the assigned criteria this task satisfies.\n`;
-  prompt += `- \`filesChanged\`: project-relative paths you actually modified or created${refineMode ? '; \`[]\` is required when the refinement changed nothing' : ''}.\n`;
-  prompt += `- \`tests\`: only commands you actually ran, with their real result; \`[]\` when nothing is testable.\n`;
-  prompt += `- \`summary\`: one or two sentences describing what changed.\n\n`;
+  prompt += renderTemplate('evidence-notes', {
+    FILES_CHANGED_SUFFIX: refineMode ? '; `[]` is required when the refinement changed nothing' : '',
+    SUMMARY_BULLET: role === 'implementation'
+      ? '- `summary`: one or two sentences describing what changed; the summary must also list invariants considered and sibling writers checked (and the differential diff count when applicable).'
+      : '- `summary`: one or two sentences describing what changed.'
+  }) + '\n\n';
 
-  prompt += `## Report Contract\n`;
-  prompt += `Reply to the parent agent with a compact report, not code and not logs:\n`;
-  prompt += `1. \`taskId\` and \`status\` (\`success\`, \`partial\`, \`failed\`, or \`blocked\`).\n`;
-  prompt += `2. The project-relative \`filesChanged\` list.\n`;
-  prompt += `3. The acceptance criteria ids satisfied.\n`;
-  prompt += `4. Each test command executed with its result.\n`;
-  prompt += `5. Blockers, when any criterion could not be met.\n`;
-  prompt += `When \`status\` is not \`success\`, do not write a success evidence file; the parent will abandon and re-dispatch.\n\n`;
+  prompt += `${renderTemplate('report-contract')}\n\n`;
 
   prompt += `## Finish Command\n`;
   prompt += `Run this once the evidence file exists:\n`;
@@ -358,12 +355,22 @@ function captureDispatchBaseline(root) {
       const absPath = path.resolve(cwd, relPath);
       if (fs.existsSync(absPath) && fs.statSync(absPath).isFile()) {
         hashes[relPath] = crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+      } else {
+        // Deleted (or non-file) at dispatch: record null so an unchanged
+        // inherited deletion is distinguishable from a path whose content
+        // was never captured.
+        hashes[relPath] = null;
       }
     } catch (e) {
-      // Unreadable at dispatch: treat as changed, never as inherited dirt.
+      // Unreadable at dispatch: no hash entry, so never inherited dirt.
     }
   }
-  return { dirty, hashes };
+  let head = null;
+  try {
+    const proc = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    if (proc.status === 0 && proc.stdout && proc.stdout.trim()) head = proc.stdout.trim();
+  } catch (e) {}
+  return { dirty, hashes, head };
 }
 
 function hashFile(root, relPath) {
@@ -374,6 +381,79 @@ function hashFile(root, relPath) {
   } catch (e) {
     return null;
   }
+}
+
+/**
+ * Whether tracked paths changed since a dispatch baseline (spec 00123 review).
+ *
+ * Compares `git diff --name-only` against the baseline HEAD (falling back to
+ * HEAD for legacy baselines) so staged and unstaged edits, staged new files,
+ * deletions, and edits committed after dispatch all count. Untracked paths
+ * never appear in that diff and are ignored, mirroring Step 6 tracked-only
+ * capture. A baseline-dirty path whose current hash still matches the
+ * dispatch hash (including null for a path already deleted at dispatch) is
+ * inherited dirt, not a new change. A path captured without a hash is never
+ * inherited. Non-git workspaces have no tracked paths and report false; a
+ * git diff that cannot run fails closed with true.
+ */
+function hasNewTrackedChanges(root, baseline) {
+  const cwd = root ? path.resolve(root) : process.cwd();
+  if (!fs.existsSync(path.join(cwd, '.git'))) return false;
+  const baselineDirty = new Set(Array.isArray(baseline && baseline.dirty) ? baseline.dirty.map(normalizePath) : []);
+  const baselineHashes = new Map();
+  if (baseline && baseline.hashes && typeof baseline.hashes === 'object') {
+    for (const [relPath, hash] of Object.entries(baseline.hashes)) {
+      baselineHashes.set(normalizePath(relPath), hash);
+    }
+  }
+  const target = baseline && typeof baseline.head === 'string' && baseline.head.trim() ? baseline.head.trim() : 'HEAD';
+  const diffProc = spawnSync('git', ['diff', '--name-only', '-z', target, '--'], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  if (diffProc.status !== 0) return true;
+  const changedPaths = String(diffProc.stdout || '').split('\0')
+    .map(p => p.trim())
+    .filter(Boolean)
+    .map(p => normalizePath(p.replace(/^"(.*)"$/, '$1')).replace(/^\.\//, ''));
+  for (const relPath of changedPaths) {
+    if (baselineDirty.has(relPath) && baselineHashes.has(relPath)
+      && baselineHashes.get(relPath) === hashFile(cwd, relPath)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a task worktree carries changes a no-change claim must not skip
+ * (spec 00123 review): any `git status --porcelain` entry (tracked edits,
+ * staged files, untracked files) or a worktree HEAD that has diverged from
+ * the primary HEAD through commits made inside the worktree. A status or
+ * rev-parse that cannot run fails closed with true.
+ */
+function hasWorktreeChanges(worktreeAbs, primaryRoot) {
+  if (!worktreeAbs || !fs.existsSync(worktreeAbs)) return false;
+  const statusProc = spawnSync('git', ['status', '--porcelain'], {
+    cwd: worktreeAbs,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  if (statusProc.status !== 0) return true;
+  if (String(statusProc.stdout || '').trim()) return true;
+  if (primaryRoot) {
+    const revParse = (cwd) => {
+      const proc = spawnSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      return proc.status === 0 && proc.stdout ? proc.stdout.trim() : null;
+    };
+    const worktreeHead = revParse(worktreeAbs);
+    const primaryHead = revParse(primaryRoot);
+    if (!worktreeHead || !primaryHead) return true;
+    if (worktreeHead !== primaryHead) return true;
+  }
+  return false;
 }
 
 /**
@@ -626,6 +706,8 @@ module.exports = {
   collectModifiedPaths,
   captureDispatchBaseline,
   hashFile,
+  hasNewTrackedChanges,
+  hasWorktreeChanges,
   checkTaskDependencies,
   createTaskWorktree,
   checkTaskChanges,
