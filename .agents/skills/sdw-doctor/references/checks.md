@@ -18,7 +18,7 @@ Deterministic reference for the audit run by `sdw_doctor.cjs`. Every check is re
 
 | Code | Level | Check |
 |---|---|---|
-| `skill-missing` | error | Every expected skill folder exists (`sdw-batch`, `sdw-changelog`, `sdw-code-review`, `sdw-config`, `sdw-doctor`, `sdw-fixer`, `sdw-memory`, `sdw-run`, `sdw-retro`, `sdw-router`, `sdw-rules`, `sdw-security-checks`, `sdw-ship-pr`, `sdw-spec`). |
+| `skill-missing` | error | Every expected skill folder exists (`sdw-batch`, `sdw-changelog`, `sdw-code-review`, `sdw-config`, `sdw-doctor`, `sdw-fixer`, `sdw-memory`, `sdw-monitor`, `sdw-project`, `sdw-run`, `sdw-retro`, `sdw-router`, `sdw-rules`, `sdw-security-checks`, `sdw-ship-pr`, `sdw-spec`, `sdw-verify`, `sdw-watch-verify`, `sdw-yolo`). |
 | `skill-entry-missing` | error | `SKILL.md` exists in the skill folder. |
 | `skill-frontmatter` | error | YAML frontmatter parses. |
 | `skill-frontmatter-key` | error | `name`, `description`, and `invocation_names` are present. The product version is read from `package.json`, never stored in the skill. |
@@ -47,10 +47,17 @@ Deterministic reference for the audit run by `sdw_doctor.cjs`. Every check is re
 | `workspace-file-missing` | error | `.sdw/config.schema.json`, `.sdw/directory-structure.md`, and `.sdw/specs/index.specs.md` exist. |
 | `workspace-specs-missing` | error | `.sdw/specs/` exists. |
 | `spec-file-missing` | error | Every registry row has a specification file. |
-| `spec-unregistered` | warning | Every specification file has a registry row. |
-| `spec-invalid` | error | `validate_spec.cjs --mode=authoring` passes for every spec. |
+| `spec-unregistered` | warning | Every specification file belongs to a registered spec group/prefix in `index.specs.md`. Registration is matched by spec group/prefix, so versioned revision files (`-vNN`) of a registered group never warn; `-report` companions are ignored through the filename parser. |
+| `spec-invalid` | error | `validate_spec.cjs --mode=authoring` passes for every spec, except exact slugs allowlisted in `.sdw/specs/legacy-exemptions.json`. |
+| `spec-legacy-exempt` | warning | One aggregate warning naming the count, allowlist path, and approval date when allowlisted legacy specs were exempted from `spec-invalid`. |
+| `spec-legacy-exemption-invalid` | error | `.sdw/specs/legacy-exemptions.json` is malformed, an entry misses a field, a slug is duplicated, or an entry names no existing spec file. Fails closed: no exemption is applied. |
+| `spec-group-parser-missing` | warning | `sdw-spec` filename parser was unavailable, so exact-slug registration matching was used. |
 | `spec-unreadable` | error | The specification file can be read. |
 | `spec-validator-missing` | warning | `sdw-spec` was unavailable, so spec validation was skipped. |
+
+### Legacy specification exemptions
+
+`.sdw/specs/legacy-exemptions.json`, when present, is a JSON array of `{slug, reason, approvedAt}` entries. Every field is a non-empty string; `approvedAt` is an ISO date (`YYYY-MM-DD`). Slugs are exact spec slugs (no `.md` suffix, slashes, globs, or prefixes) and each must name an existing spec file; duplicates are rejected. Any malformed entry fails the check with `spec-legacy-exemption-invalid`. A spec file whose exact slug is allowlisted is exempt from `spec-invalid` errors and counted in the single `spec-legacy-exempt` warning; every non-allowlisted spec is still validated strictly. Historical legacy spec files are never rewritten by this mechanism.
 
 ## Remediation map
 
@@ -95,8 +102,8 @@ Failure capture:
   "ok": true,
   "mode": "hybrid",
   "root": "/project",
-  "skillsRoot": "/home/user/.agents/skills",
-  "globalRoot": "/home/user/.agents/skills",
+  "skillsRoot": "{home}/.agents/skills",
+  "globalRoot": "{home}/.agents/skills",
   "presentSkills": ["sdw-config", "..."],
   "expectedSkills": ["sdw-code-review", "..."],
   "findings": [{ "level": "error", "code": "skill-missing", "subject": "sdw-run", "message": "..." }],

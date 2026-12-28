@@ -7,7 +7,7 @@
 For each queue item, `sdw-batch` runs one of:
 
 ```bash
-node skills/sdw-run/scripts/sdw_run.cjs run <specPath> --run-id <runId> --unattended --root <projectRoot>
+node skills/sdw-run/scripts/sdw_run.cjs run <specPath> --run-id <runId> --unattended --batch-delegated --root <projectRoot>
 node skills/sdw-run/scripts/sdw_run.cjs resume --run-id <runId> --root <projectRoot>
 ```
 
@@ -18,6 +18,7 @@ The child process inherits stdio and is awaited. Its exit code is the queue deci
 | `0` | Single-spec pipeline completed | Mark item completed, record delivery commit, sync index, next item |
 | `4` | Dispatch pause (`awaiting_implementation`) | Record item + `runId`, manifest `paused`, exit `4` |
 | `5` | Judge pause (`awaiting_judgment`) | Record item + `runId`, manifest `paused`, exit `5` |
+| `6` | Run-level already-implemented outcome (registry `completed` or prior delivery for the same slug or frontmatter `id`+`source` while the registry still says pending) | Mark item `already_implemented` with a `skipReason` naming the delivering specification/run, persist, and continue with the next item in the same invocation (no pause, halt, or `--continue-on-error` needed) |
 | other | Failure | Halt (default) or record and advance (`--continue-on-error`) |
 
 Exit `3` (`--abort-on-gaps` grilling cancellation) is not a batch pause: the queue delegates unattended and never requests that flag, so a `3` is handled as a failure.
@@ -41,9 +42,11 @@ Path: `.sdw/state/batch-{batchId}.json` (gitignored run state).
 {
   "batchId": "batch-1792580000000",
   "createdAt": "2026-10-21T12:00:00.000Z",
+  "startedAt": "2026-10-21T12:00:00.000Z",
+  "endedAt": null,
   "updatedAt": "2026-10-21T12:10:00.000Z",
   "status": "paused",
-  "policy": { "continueOnError": false, "syncIndex": true },
+  "policy": { "continueOnError": false, "syncIndex": true, "loop": false },
   "total": 3,
   "currentIndex": 0,
   "queue": [
@@ -56,6 +59,8 @@ Path: `.sdw/state/batch-{batchId}.json` (gitignored run state).
       "runId": "run-1792580000000-00036-example",
       "deliveryCommit": "0dc5ce6...",
       "branch": "develop",
+      "startedAt": "2026-10-21T12:00:01.000Z",
+      "endedAt": "2026-10-21T12:02:00.400Z",
       "durationMs": 119400,
       "error": null,
       "retroFollowUp": {
@@ -85,9 +90,13 @@ Statuses: `pending`, `already_implemented`, `in_progress`, `awaiting_implementat
 Manifest statuses: `in_progress`, `paused`, `halted`, `completed`, `completed_with_errors`.
 Item fields: `retroFollowUp` records the follow-up outcome of a completed item; `followUpDepth: 1` and `origin` mark a queued follow-up item. An `awaiting_merge` item also carries `pullRequest`, `prNumber`/`pullRequestNumber`, `prState`/`pullRequestState`/`observedPrState` and `prMerged`, plus `blockingReason` (mirrored in `error`) while it waits and `workBranchSync`/`syncedWorkBranchTip` after the post-merge sync.
 
+Timing fields: manifest `startedAt` equals `createdAt` at creation and manifest `endedAt` is stamped once when the manifest becomes `completed` or `completed_with_errors`; `paused` and `halted` are non-terminal and keep counting elapsed. Each item carries `startedAt` and `endedAt`: `startedAt` is stamped once at first delegation and preserved across pause/resume (a legacy item gets it on its first delegation after upgrade), `endedAt` is cleared when an item is re-delegated and stamped at terminal item transitions (`completed`, `failed`, `already_implemented`, and an `awaiting_merge` item reconciled to `completed`) only when `startedAt` exists, so an item never has an end without a start. `durationMs` remains the active-segment accumulator and is used as the elapsed display fallback for legacy items without timestamps; rendering is pure and never writes the manifest.
+
 ### Already-implemented skip
 
 Before an item is delegated, `sdw-batch` reads the specification registry (`{specsDir}/index.specs.md`) and skips every spec recorded as `completed` or `archived` that has no open recorded run, recording the queue item as `already_implemented` with a `skipReason`. An item whose recorded `runId` state is `paused`, `in_progress`, `completed`, or `failed` is not skipped: a `completed` run reconciles, and a `paused`, `in_progress`, or `failed` run is delegated again with that runId (see section 4), because Step 6 writes the registry row to `completed` before Step 8 delivers, so skipping would lose delivery or mask a failure as implemented. The check runs when the manifest is created and again per item before delegation, so a spec completed since the batch started (or during a resume) is never implemented twice. A registry that cannot be read warns and never blocks the queue.
+
+Run-level backstop: the delegated `sdw-run` itself checks the registry and prior completed run deliveries at startup. When it detects a registry `completed` row or a prior delivery for the same slug or frontmatter `id`+`source` while the registry still says `pending`, a batch-delegated run exits `6` with a structured already-implemented outcome naming the delivering specification and run instead of starting implementation. `sdw-batch` maps exit `6` to `already_implemented` (skip reason `already implemented by <deliveringSlug> (run <runId>)`), persists the manifest, and continues with the next queue item in the same invocation; it never pauses, halts, or requires `--continue-on-error`, and a re-resume skips the recorded item without re-delegating it. A normal non-batch `sdw-run` instead refuses with exit `1` naming `--second-pass` and `--force` as the remedies; `--force` proceeds and records the forced reason in run state, `--second-pass` keeps its refinement eligibility, and archived specifications keep their existing refusal/override behavior.
 
 A batch never refines a delivered specification. Refinement is an explicit single-spec call: `sdw-run run <specPath> --second-pass` (alias `--refine`).
 
@@ -123,21 +132,21 @@ A failed specification creation is recorded as `{ candidateId, error }` in `fail
 - Resume starts at the first item that is not `completed`.
 - If the item records a `runId` whose state is `paused` or `in_progress`, delegate `sdw-run resume` with that exact id (never a new run).
 - If the recorded state is already `completed`, reconcile the item (copy delivery commit and branch) and advance without re-executing.
-- If the recorded state is `failed`, delegate again with that recorded runId instead of applying the registry skip, so a failure after Step 6 is not masked as `already_implemented`.
+- If the recorded state is `failed`, delegate again with that recorded runId instead of applying the registry skip, so a failure after Step 6 is not masked as `already_implemented`. A failed turbo run (`mode: turbo`) delegates via `sdw-run resume --run-id <recordedId>` with its recorded turbo flags, so it re-drives the failed step under the turbo lock; a failed full-mode run keeps the existing fresh `run` re-delegation with the recorded runId.
 - If the state file is missing, delegate a fresh `run` with a new run id.
-- The manifest policy (`continueOnError`, `syncIndex`) is preserved unless the resuming invocation overrides it.
+- The manifest policy (`continueOnError`, `syncIndex`) is preserved unless the resuming invocation overrides it. `policy.loop` is likewise preserved on resume; `--loop` on the resuming invocation sets it `true`, and a legacy manifest without `policy.loop` reads `false`.
 
 ## 5. Failure Policy
 
 - Default: the item is marked `failed`, the manifest becomes `halted`, remaining items stay `pending`, and the command exits `1`.
 - `--continue-on-error`: the failure is recorded and the queue advances; the final manifest becomes `completed_with_errors` and the command exits `1`.
-- Batch exit codes are `0` (completed), `1` (failure, finished with errors, or paused on `awaiting_merge`), `4`/`5` (propagated pauses). A delegated failure code is recorded in `error`, never re-emitted, so no caller can mistake a failure for a pause.
+- Batch exit codes are `0` (completed), `1` (failure, finished with errors, or paused on `awaiting_merge`), `4`/`5` (propagated pauses), `6` (reserved delegated run outcome: item marked `already_implemented` and the queue continues; never a pause or failure). A delegated failure code is recorded in `error`, never re-emitted, so no caller can mistake a failure for a pause.
 - Resuming a batch whose manifest is `completed_with_errors` returns `1` and leaves the manifest unchanged; it never re-labels the batch as `completed`.
 - Review-loop exhaustion: when a delegated run halts at `review_failed` (a capped submit at the iteration ceiling), exhaustion recovery is `sdw-run resume --run-id <id> --review-max-iterations <higher>`, which re-dispatches a fresh reviewer at the same round under the raised ceiling (see `orchestrator_protocol.md` Step 7 for the full sequence and raise-vs-waiver guidance). The queue item stays halted until that single-run resume completes; then resume the batch with `sdw-batch resume`.
 
 ## 6. Summary
 
-After completion, halt, or pause, `sdw-batch` prints one table: index, slug, status, duration, delivery commit. A follow-up section below the table lists the queued specifications and every creation failure with its candidate id. `--json` prints the manifest instead. Per-spec artifacts and state remain in the single run's directory.
+`sdw-batch status` (the default human path) prints the shared `formatStatus` queue table, header `# | Spec | Status | Step | Mode | PR | Elapsed`, preceded by the queue timing line after `Status:`: terminal queues render `Started: <stamp>   Ended: <stamp>   Elapsed: <duration>`, and non-terminal queues render `Started: <stamp>   Elapsed: <duration>   (queue running|paused|halted)` (start falls back to `createdAt` for legacy manifests). Timestamps render as `YYYY-MM-DD HH:MMZ` (UTC, minute precision) and durations as `Ns` under a minute, `NmNNs` under an hour, and `NhNNm` from an hour up; an item without `startedAt` falls back to `durationMs` for Elapsed (a pending item shows `-`), while an unresolved item with a start shows live elapsed computed from the injected `now` (`options.now ?? Date.now()`) and a terminal item shows its fixed start-to-end total; rendering is pure and never mutates the manifest. For a non-terminal item with a recorded run, the Step column shows `N/8 <step-abbreviation>` (implementation→`impl`, code_review→`review`, pr_preparation→`pr_prep`, derivation→`derive`, refinement→`refine`, dag_generation→`dag`, delivery_commit→`delivery`, scoring unchanged) naming the step being executed (the first step not completed/skipped in its run state; `-` when no run state is readable). It is followed by a plain header sentence naming the current state and next action. The same table appears automatically when a batch starts and whenever an item changes state during `run` and `resume`, and it is the closing summary after completion, halt, or pause; a follow-up section below the table lists the queued specifications and every creation failure with its candidate id. With no batch manifest and no `batchId`, `status` prints `No batch running` plus `Start one with: sdw-batch run <specPath...>` and exits with exit 0. `--json` is the machine path: it prints the raw manifest unchanged as JSON (including the persisted `startedAt`/`endedAt` fields) instead of the table. Per-spec artifacts and state remain in the single run's directory.
 
 ## 7. Boundaries
 
@@ -146,3 +155,19 @@ After completion, halt, or pause, `sdw-batch` prints one table: index, slug, sta
 - No worker dispatch: the host agent spawns subagents for dispatched tasks.
 - No duplicated review, scoring, or commit logic.
 - No direct specification authoring: follow-up drafts go through `sdw-spec`, and no follow-up is created from a follow-up item.
+
+## 8. Turbo Batch Selection (Spec 00142)
+
+- **Config:** top-level `turboBatch` in `.sdw/config.json` (`auto` | `on` | `off`, validated by `sdw-config check` naming the key on invalid values; a missing key reads as `off`). The turbo guardrail limits are the top-level config keys `turboGuardrailMaxAcs` (default 15) and `turboGuardrailMaxTargetFiles` (default 6), resolved through the shared `sdw-config` resolver; invalid values fail closed at batch start naming the key. The batch `--turbo` switch overrides the config for that batch. Precedence: CLI switch over config snapshot over absent-key default.
+- **Snapshot:** the config value, its presence, the CLI switch, and the resolved guardrail limits are snapshotted into the manifest `policy` (`turboBatch`, `turboBatchPresent`, `turboCli`, `acLimit`, `targetFileLimit`) at creation. Resume uses the snapshot: config edits mid-batch (including limit edits) apply to the next batch only, legacy manifests without the limit fields resume on the 15 / 6 defaults without rewriting the policy, and legacy manifests without the turbo fields resume as full.
+- **Per-item decision:** at delegation each item records `modeDecision` (`mode`, `basis`, `forced`, `acCount`, `targetFileCount`, `acLimit`, `targetFileLimit`) computed from spec-text counts (AC lines; declared target files from the shared `dagPlanner.resolveDeclaredTargetFiles` resolver: acceptance-criterion targets, Exact-file declarations, ordered-step deliverables, and declared new files, which count before they exist, while validation-command arguments, regeneration scripts, and the spec file count only when declared) and the snapshotted limits. Bases: `cli-forced`, `config-on`, `config-auto`, `auto-fallback`, `config-off`, `config-absent`. `auto` delegates turbo only when both counts fit the snapshotted limits (defaults: at most 15 ACs, at most 6 files) and forwards `--turbo-auto`; a Step 3 exceedance after Step 2 finalizes the decision to `auto-fallback` full inside the same run, retaining the applied limits (never a refusal that halts the queue). `on` and the CLI switch forward `--turbo-forced` for every item with guardrail counts recorded as bypassed warnings. Single-run explicit `--turbo` refusal semantics are unchanged.
+- **Visibility:** the delegation line, queue summary, and `status` output show per-item mode with basis and counts. Eval fixtures for auto-mixed, auto-fallback, on-forced, cli-forces-all, cli-beats-auto, config-absent, config-off, invalid-value, and resume-snapshot live in `skills/sdw-batch/evals/evals.json`.
+
+## 9. Loop Queue Replenishment (Spec 00432)
+
+- **Switch and snapshot:** `--loop` on `run` records `policy.loop: true` in the manifest; omitting it defaults `policy.loop` to `false` and the queue terminates after the initial (and retro follow-up) items without ever querying the SCM provider. `--loop` on `resume` sets `policy.loop: true`; omitting it preserves the stored value across pauses and resumes, and legacy manifests without the field read `false`.
+- **Discovery boundary:** while `policy.loop` is `true`, at each iteration boundary after an item completes (`completed` or `already_implemented`, including an `awaiting_merge` item cleared by an observed `MERGED` and its work-branch sync) and once more when the queue drains, `sdw-batch` queries open issues from the configured `scmProvider`: `gh issue list --state open --json number,title,url --limit 100` for `github`, and `az boards query --wiql "SELECT [System.Id], [System.Title], [System.State] FROM WorkItems WHERE [System.State] <> 'Closed' ORDER BY [System.Id] ASC" --output json` for `azure-devops`. The test seam is `options._loopDeps` (`listOpenIssues`, `importIssue`, `validateSpec`, `syncIndex`, `commitImportedSpecs`), mirroring `_invoke` and `_retroDeps`.
+- **Duplicate prevention (INV1):** an issue is skipped when its numeric id is already backed by a spec in `{specsDir}` (frontmatter `source` plus `sourceIssue` or `id`, provider-normalized), already present in `manifest.queue` (spec frontmatter or the item `origin`/`sourceIssue`), or enqueued earlier in the same discovery. A skipped issue is never re-imported or duplicated in the queue, so resuming a paused `--loop` batch never re-imports an in-flight issue.
+- **Import pipeline (INV2):** each remaining issue, in stable ascending numeric-id order after existing queued and retro follow-up items, is imported through `sdw-spec import --provider <provider> --id <id> --root <root> --json`, validated with `validate_spec.cjs --mode=authoring <specFile>`, synced into `index.specs.md`, and committed (only the imported spec files and the index) to the integration branch (`branching.integrationBranch`, else `branching.workBranch`, else `develop`) between runs; the commit refuses a non-integration branch instead of landing on a dirty feature branch. Only then is a `pending` queue entry appended (`origin: { sourceIssue, provider, url }`) and the manifest checkpointed. A non-git workspace skips the commit step.
+- **Priority reordering (Spec 00458):** after every import in a discovery has succeeded, `reorderPendingQueueByPriority` stably reorders only the pending queue items after the active or terminal prefix by specification frontmatter `priority` rank `urgent` > `high` > `mid` > `low`, treating an absent priority as `mid` (the shared `normalizePriority` from `sdw-spec` validation) and preserving prior relative order for ties. Completed, in-progress, failed, and other non-pending items keep their array positions; pending items are redistributed over the pending slots in rank order, every item `index` is reset to its array position, `manifest.currentIndex` points at the next pending item, and the manifest is checkpointed before the next delegation. The orchestrator may judge a new issue's priority relative to the pending items through the optional loop dependency seam (`_loopDeps.judgePriority` or `_loopDeps.priorityForItem`, each receiving the item context), which overrides the frontmatter priority for that item; an absent override leaves the frontmatter value unchanged. An urgent or high issue filed by the companion `sdw-watch-verify --auto` feed therefore moves ahead of pending `mid` and `low` items at the same boundary, while a `low` issue stays behind `mid` items. Reordering is idempotent: repeating a boundary with unchanged priorities yields the same order. Any discovery, import, validation, sync, or commit failure throws before reordering, so the queue order and indexes are left unchanged.
+- **Termination and fail-closed errors:** when a discovery finds zero new unimported issues and no pending items remain, the batch marks `completed` and exits `0`. When `scmProvider` is `none`, unsupported, or the provider CLI is missing/unauthenticated, or an imported spec fails authoring validation, the loop halts `paused` with `loopError` naming the cause and exits `1` with the queue order unchanged (no priority reordering runs on a failed boundary): `--loop` is never silently dropped, and an invalid spec is never delegated to `sdw-run`. Running alongside a parallel `sdw-watch-verify` session (manual per-finding approval by default, or `sdw-watch-verify --auto`) is the motivating case: issues the verifier files between items are imported and queued at the next boundary, so the watch-verify companion feeds `sdw-batch --loop` continuously instead of only after the initial queue ends.

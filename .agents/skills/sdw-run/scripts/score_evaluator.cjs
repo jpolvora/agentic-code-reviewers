@@ -4,9 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const { execSync, spawnSync } = require('child_process');
 const { parseAcceptanceCriteria } = require('./dag_planner.cjs');
-const { followUpRootFlag } = require('./harness_adapters.cjs');
+const { followUpRootFlag, resolveEffectiveEffort } = require('./harness_adapters.cjs');
 const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
-const { renderTemplate, loadJsonTemplate } = require('./prompt_templates.cjs');
+const { renderTemplate, loadJsonTemplate, resolveDispatchIdentity, prependRoleBrief } = require('./prompt_templates.cjs');
 
 const CRITICITY_LEVELS = ['permissive', 'strict', 'perfectionist'];
 const DEFAULT_CRITICITY = 'strict';
@@ -21,27 +21,173 @@ function normalizePath(p) {
   return p.replace(/\\/g, '/');
 }
 
+// Git C-quotes paths with non-ASCII or control bytes (core.quotePath):
+// "src/caf\303\251-tool.cjs". '-z' output never quotes, but diff headers
+// still do, and legacy callers may hand over a quoted token. Decode a
+// fully-quoted token back to its raw UTF-8 path; anything else is verbatim.
+function unquoteGitPath(value) {
+  const raw = String(value === undefined || value === null ? '' : value);
+  if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return raw;
+  const inner = raw.slice(1, -1);
+  if (!inner.includes('\\')) return inner;
+  const escapes = { n: 10, t: 9, r: 13, b: 8, f: 12, v: 11, a: 7, '"': 34, '\\': 92 };
+  const bytes = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] !== '\\' || i + 1 >= inner.length) {
+      const ch = String.fromCodePoint(inner.codePointAt(i));
+      for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+      i += ch.length - 1;
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next >= '0' && next <= '7') {
+      let oct = next;
+      let j = i + 2;
+      while (j < inner.length && oct.length < 3 && inner[j] >= '0' && inner[j] <= '7') { oct += inner[j]; j += 1; }
+      bytes.push(parseInt(oct, 8) & 0xff);
+      i = j - 1;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(escapes, next)) bytes.push(escapes[next]);
+    else for (const b of Buffer.from(next, 'utf8')) bytes.push(b);
+    i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function resolveSkillsRootForState(root, cfg) {
+  const explicit = cfg && typeof cfg.skillsRoot === 'string' && cfg.skillsRoot.trim()
+    ? cfg.skillsRoot.trim().replace(/\{projectRoot\}/g, root)
+    : null;
+  if (explicit) return path.isAbsolute(explicit) ? path.normalize(explicit) : path.resolve(root, explicit);
+  try {
+    const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+    if (sdwConfig && typeof sdwConfig.loadConfig === 'function') {
+      const loaded = sdwConfig.loadConfig(root);
+      if (loaded && typeof loaded.skillsRoot === 'string' && loaded.skillsRoot.trim()) {
+        return path.isAbsolute(loaded.skillsRoot) ? path.normalize(loaded.skillsRoot) : path.resolve(root, loaded.skillsRoot);
+      }
+    }
+  } catch (e) {}
+  return path.join(root, 'skills');
+}
+
+function resolveStateRel(cwd) {
+  const root = path.resolve(cwd || process.cwd());
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(path.join(root, '.sdw', 'config.json'), 'utf8'));
+  } catch (e) {}
+  const raw = cfg && typeof cfg.stateDir === 'string' && cfg.stateDir.trim() ? cfg.stateDir.trim() : null;
+  if (!raw) return '.sdw/state';
+  const skillsRoot = resolveSkillsRootForState(root, cfg);
+  const expanded = raw.replace(/\{projectRoot\}/g, root).replace(/\{skillsRoot\}/g, skillsRoot);
+  const abs = path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(root, expanded);
+  const rel = normalizePath(path.relative(root, abs));
+  return rel && rel !== '..' && !rel.startsWith('../') ? rel : null;
+}
+
+function isUnderStateRel(file, rel) {
+  return !!rel && (file === rel || file.startsWith(rel + '/'));
+}
+
+// Parses a `diff --git` header into decoded a/b paths. Plain headers keep
+// the historical greedy match (paths with spaces); C-quoted headers (any
+// non-ASCII/control path, quoted on either or both sides) are tokenized on
+// their quotes so both sides decode to the raw paths '-z' listings use.
+function diffGitHeaderPaths(line) {
+  const text = String(line || '').trimEnd();
+  if (!text.startsWith('diff --git ')) return null;
+  const rest = text.slice('diff --git '.length);
+  if (!rest.includes('"')) {
+    const m = text.match(/^diff --git a\/(.*) b\/(.*)$/);
+    return m ? { aFile: normalizeDiffPath(m[1]), bFile: normalizeDiffPath(m[2]) } : null;
+  }
+  let aRaw;
+  let bRaw;
+  if (rest[0] === '"') {
+    let i = 1;
+    while (i < rest.length) {
+      if (rest[i] === '\\') { i += 2; continue; }
+      if (rest[i] === '"') { i += 1; break; }
+      i += 1;
+    }
+    if (rest[i] !== ' ') return null;
+    aRaw = rest.slice(0, i);
+    bRaw = rest.slice(i + 1);
+  } else {
+    const sep = rest.indexOf(' "');
+    if (sep < 0) return null;
+    aRaw = rest.slice(0, sep);
+    bRaw = rest.slice(sep + 1);
+  }
+  if (!aRaw || !bRaw) return null;
+  return { aFile: normalizeDiffPath(aRaw), bFile: normalizeDiffPath(bRaw) };
+}
+
+function stripStateDiffSections(text, excludedFiles) {
+  if (!text || !excludedFiles || excludedFiles.size === 0) return text;
+  const out = [];
+  let dropping = false;
+  for (const line of String(text).split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const parsed = diffGitHeaderPaths(line);
+      dropping = !!parsed && (excludedFiles.has(parsed.aFile) || excludedFiles.has(parsed.bFile));
+      if (dropping) continue;
+    }
+    if (!dropping) out.push(line);
+  }
+  return out.join('\n');
+}
+
 function getTouchedFiles(baseCommit, projectRoot) {
   const cwd = projectRoot || process.cwd();
   const fileSet = new Set();
-  try {
-    if (baseCommit) {
-      const diffUncommitted = execSync(`git diff --name-only ${baseCommit}`, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      diffUncommitted.split('\n').map(l => l.trim()).filter(Boolean).forEach(f => fileSet.add(normalizePath(f)));
-
-      const diffCommitted = execSync(`git diff --name-only ${baseCommit} HEAD`, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-      diffCommitted.split('\n').map(l => l.trim()).filter(Boolean).forEach(f => fileSet.add(normalizePath(f)));
+  // CR-001: each git probe runs isolated with an argv array (no shell
+  // interpolation of baseCommit). A failing diff (invalid/missing base)
+  // must not abort the remaining probes: working-tree status still
+  // reports uncommitted files instead of silently returning [].
+  const runGit = (args) => {
+    try {
+      const proc = spawnSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      return proc.status === 0 ? String(proc.stdout || '') : null;
+    } catch (err) {
+      return null;
     }
-
-    const statusOut = execSync('git status --porcelain', { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    statusOut.split('\n')
-      .map(l => l.trim().replace(/^[A-Z?]{1,2}\s+/, '').trim())
-      .filter(Boolean)
-      .forEach(f => fileSet.add(normalizePath(f)));
-  } catch (err) {
-    // Git errors are ignored: a non-git workspace simply reports no touched files.
+  };
+  // '-z' listings are NUL-separated raw paths: never C-quoted, so a
+  // non-ASCII or control-character filename survives byte-for-byte (a
+  // quoted token would end in '"' and evade the executable-extension
+  // probe gate downstream). Tokens are not trimmed: spaces are filename
+  // bytes under '-z'.
+  const addLines = (out) => {
+    if (out === null) return;
+    out.split('\0').filter(Boolean).forEach(f => fileSet.add(normalizePath(unquoteGitPath(f))));
+  };
+  if (baseCommit) {
+    addLines(runGit(['diff', '--name-only', '-z', '--end-of-options', String(baseCommit)]));
+    addLines(runGit(['diff', '--name-only', '-z', '--end-of-options', String(baseCommit), 'HEAD']));
   }
-  return Array.from(fileSet);
+  const statusOut = runGit(['status', '--porcelain', '-z', '-uall']); // list untracked files individually; a collapsed 'dir/' token evades the executable-extension probe gate (state-rel filter below already drops .sdw/state entries)
+  if (statusOut !== null) {
+    const tokens = statusOut.split('\0');
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (!token || token.length < 4) continue;
+      const code = token.slice(0, 2);
+      const rel = unquoteGitPath(token.slice(3));
+      if (rel) fileSet.add(normalizePath(rel));
+      // With '-z' a rename/copy entry is 'XY new\0old\0': the second token
+      // is the bare origin path with no status prefix. Both sides count.
+      if ((code.includes('R') || code.includes('C')) && tokens[i + 1]) {
+        const orig = unquoteGitPath(tokens[i + 1]);
+        if (orig) fileSet.add(normalizePath(orig));
+        i += 1;
+      }
+    }
+  }
+  const stateRel = resolveStateRel(cwd);
+  return Array.from(fileSet).filter(f => !isUnderStateRel(f, stateRel));
 }
 
 /**
@@ -50,6 +196,11 @@ function getTouchedFiles(baseCommit, projectRoot) {
  * SDW_JUDGE_COMMAND environment variable (CI/unattended injection). When no
  * command is configured the judge defaults to the current agent model instance:
  * the host agent performs the judgment and submits the verdict.
+ *
+ * Spec 00184: callers pass the config as it read at judge-dispatch start, so a
+ * mid-session llmConfig.judge change resolves here on the next dispatch while
+ * an envelope already built for an in-flight judge keeps its own values. The
+ * availableModels catalog on that fresh config drives AC4 fallback to current.
  */
 function resolveJudgeConfig(config) {
   const scoring = (config && typeof config.scoring === 'object' && config.scoring) ? config.scoring : {};
@@ -91,14 +242,19 @@ function resolveJudgeConfig(config) {
   const baseModel = llmModel || normOpt(scoring.judgeModel);
   const baseEffort = llmEffort || normOpt(scoring.judgeEffort);
   const fb = applyJudgeFallback(baseModel, baseEffort, config);
+  const effortResolution = resolveEffectiveEffort(fb.effort, fb.model, config || {});
 
   return {
     mode: command ? 'command' : 'agent',
     judgeMode,
     command,
     model: fb.model,
+    requestedModel: fb.requestedModel !== undefined ? fb.requestedModel : (baseModel || null),
+    fallback: fb.fallback === true,
     provider: normOpt(scoring.judgeProvider),
-    effort: fb.effort,
+    effort: effortResolution.effectiveEffort,
+    requestedEffort: effortResolution.requestedEffort,
+    effectiveEffort: effortResolution.effectiveEffort,
     apiEndpoint: normOpt(scoring.judgeApiEndpoint),
     criticity,
     timeoutMs,
@@ -110,14 +266,21 @@ function applyJudgeFallback(model, effort, config) {
   const requested = model || null;
   const available = config && Array.isArray(config.availableModels) ? config.availableModels : null;
   if (!requested || requested === 'current' || !available || available.length === 0) {
-    return { model: requested, effort: effort || null };
+    return { model: requested, effort: effort || null, requestedModel: requested, fallback: false };
   }
-  if (available.includes(requested)) return { model: requested, effort: effort || null };
+  if (available.includes(requested)) {
+    return { model: requested, effort: effort || null, requestedModel: requested, fallback: false };
+  }
   try {
     const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
     if (llmMod && typeof llmMod.applyModelFallback === 'function') {
       const fb = llmMod.applyModelFallback('judge', { model: requested, effort: effort || null, source: null }, available);
-      return { model: fb.model, effort: fb.effort };
+      return {
+        model: fb.model,
+        effort: fb.effort,
+        requestedModel: fb.requestedModel || requested,
+        fallback: fb.fallback === true || fb.model !== requested
+      };
     }
   } catch (_) {
     // fall through
@@ -125,7 +288,7 @@ function applyJudgeFallback(model, effort, config) {
   console.warn(
     `[sdw-llm] Fallback: role "judge" requested model "${requested}" unavailable in active harness; using fallback source "current".`
   );
-  return { model: 'current', effort: effort || null };
+  return { model: 'current', effort: effort || null, requestedModel: requested, fallback: true };
 }
 
 function normOpt(value) {
@@ -185,11 +348,14 @@ function buildJudgeEnvelope(options) {
   const resolvedSkillsRoot = skillsRoot || 'skills';
   let resolvedModel = (judge && judge.model) || null;
   let resolvedEffort = (judge && judge.effort) || null;
+  let requestedEffort = (judge && judge.requestedEffort) || resolvedEffort || null;
+  let requestedModel = normOpt(judge && judge.requestedModel) || null;
+  let fallback = Boolean(judge && judge.fallback === true);
+  const effectiveConfig = (options && options.config && typeof options.config === 'object')
+    ? options.config
+    : {};
+  const merged = { ...effectiveConfig };
   try {
-    const effectiveConfig = (options && options.config && typeof options.config === 'object')
-      ? options.config
-      : {};
-    const merged = { ...effectiveConfig };
     if (options && options.llmConfig && typeof options.llmConfig === 'object') {
       merged.llmConfig = options.llmConfig;
     }
@@ -201,12 +367,20 @@ function buildJudgeEnvelope(options) {
           if (!resolvedModel && res.model) resolvedModel = res.model;
           else if (!resolvedModel) resolvedModel = res.model;
           else if (merged.llmConfig) resolvedModel = res.model;
-          if (!resolvedEffort && res.effort) resolvedEffort = res.effort;
-          else if (merged.llmConfig && res.effort) resolvedEffort = res.effort;
+          if (!resolvedEffort && res.effort) {
+            resolvedEffort = res.effort;
+            requestedEffort = res.effort;
+          } else if (merged.llmConfig && res.effort) {
+            resolvedEffort = res.effort;
+            requestedEffort = res.effort;
+          }
           // When an explicit llmConfig is present it wins over a stale judge param.
           if (merged.llmConfig) {
             resolvedModel = res.model;
-            if (res.effort) resolvedEffort = res.effort;
+            if (res.effort) {
+              resolvedEffort = res.effort;
+              requestedEffort = res.effort;
+            }
           }
         }
       }
@@ -215,6 +389,13 @@ function buildJudgeEnvelope(options) {
     // keep judge-provided values
   }
   // Spec 00080 AC8: unavailable configured model falls back to "current".
+  // Spec 00221 AC4: record requestedModel/fallback provenance on the envelope.
+  if (resolvedModel && resolvedModel !== 'current' && requestedModel && requestedModel !== resolvedModel) {
+    // A fresh llmConfig resolution superseded any stale judge fallback record.
+    fallback = false;
+    requestedModel = null;
+  }
+  const preFallbackModel = resolvedModel;
   try {
     const available = (options && Array.isArray(options.availableModels) && options.availableModels)
       || (options && options.config && Array.isArray(options.config.availableModels) && options.config.availableModels)
@@ -223,25 +404,46 @@ function buildJudgeEnvelope(options) {
       const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
       if (llmMod && typeof llmMod.applyModelFallback === 'function') {
         const fb = llmMod.applyModelFallback('judge', { model: resolvedModel, effort: resolvedEffort, source: null }, available);
+        requestedModel = fb.requestedModel || resolvedModel;
+        fallback = fb.fallback === true || fb.model !== resolvedModel;
         resolvedModel = fb.model;
         resolvedEffort = fb.effort;
       } else {
         console.warn(
           `[sdw-llm] Fallback: role "judge" requested model "${resolvedModel}" unavailable in active harness; using fallback source "current".`
         );
+        requestedModel = resolvedModel;
+        fallback = true;
         resolvedModel = 'current';
       }
     }
   } catch (_) {
     // fallback must never fail the run
   }
+  if (!fallback && !requestedModel) {
+    requestedModel = preFallbackModel || resolvedModel || null;
+  }
+  if (fallback && !requestedModel) {
+    requestedModel = preFallbackModel || null;
+  }
+  const explicitEffective = (judge && judge.effectiveEffort !== undefined)
+    ? normOpt(judge.effectiveEffort)
+    : ((options && options.effectiveEffort !== undefined) ? normOpt(options.effectiveEffort) : undefined);
+  const effortResolution = resolveEffectiveEffort(requestedEffort || resolvedEffort, resolvedModel, merged);
+  const effectiveEffort = explicitEffective !== undefined
+    ? explicitEffective
+    : effortResolution.effectiveEffort;
   const envelope = {
     type: 'judge',
     role: 'conformance_judge',
     slug,
     runId,
     model: resolvedModel,
-    effort: resolvedEffort,
+    requestedModel,
+    fallback,
+    effort: effectiveEffort,
+    requestedEffort: requestedEffort || effortResolution.requestedEffort,
+    effectiveEffort,
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.promptFileRel,
     verdictFile: paths.verdictFileRel,
@@ -254,6 +456,53 @@ function buildJudgeEnvelope(options) {
     envelope.cwd = fenceOpts.fenceRoot;
     envelope.workingDir = fenceOpts.fenceRoot;
     envelope.sandboxFence = fenceOpts.fenceText;
+  }
+  // Spec 00411 AC4: with enableMultiAgent, the judge envelope carries the
+  // resolved agent and the exact sdw_runner.cjs dispatch command.
+  if (merged.enableMultiAgent === true) {
+    try {
+      const runner = require('./sdw_runner.cjs');
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      const resolvedRole = llmMod && typeof llmMod.resolveRoleConfig === 'function'
+        ? llmMod.resolveRoleConfig(merged, 'judge', { env: (options && options.env) || process.env }) : null;
+      const agent = runner.normalizeAgent((resolvedRole && resolvedRole.agent) || (judge && judge.agent) || null);
+      const cwd = (fenceOpts && fenceOpts.fenceRoot) || targetRoot || process.cwd();
+      const judgeRoot = targetRoot ? path.resolve(targetRoot) : process.cwd();
+      const rawStateDir = stateDir || merged.stateDir;
+      const resolvedStateDir = rawStateDir
+        ? path.resolve(judgeRoot, String(rawStateDir).replace(/\{projectRoot\}/g, judgeRoot))
+        : path.join(judgeRoot, '.sdw', 'state');
+      const runnerConfig = typeof runner.resolveRunnerConfig === 'function'
+        ? runner.resolveRunnerConfig({}, merged, judgeRoot) : {};
+      const command = runner.buildDispatchCommand({
+        scriptPath: `${resolvedSkillsRoot}/sdw-run/scripts/sdw_runner.cjs`,
+        role: 'judge', agent,
+        model: resolvedModel && resolvedModel !== 'current' ? resolvedModel : null,
+        effort: effectiveEffort,
+        promptFile: paths.promptFileAbs, cwd,
+        timeoutMs: (judge && judge.timeoutMs) || (merged.implementation && merged.implementation.timeoutMs),
+        stateDir: resolvedStateDir,
+        evidenceFile: paths.verdictFileAbs,
+        pollIntervalMs: runnerConfig.pollIntervalMs,
+        idleTimeoutMs: runnerConfig.idleTimeoutMs,
+        completionGraceMs: runnerConfig.completionGraceMs,
+        killGraceMs: runnerConfig.killGraceMs,
+        maxRetries: runnerConfig.maxRetries
+      });
+      envelope.agent = agent;
+      envelope.multiAgent = { agent, model: resolvedModel, effort: effectiveEffort, role: 'judge', cwd, promptFile: paths.promptFileAbs };
+      envelope.runnerCommand = command;
+    } catch (_) {}
+  }
+  // Forward the Step 4 gate-reuse descriptor to the fresh-context judge so it
+  // receives the same gate summary (or fail-closed reason) as the prompt.
+  if (options && options.gateReuse && typeof options.gateReuse === 'object') {
+    const gr = options.gateReuse;
+    envelope.gateReuse = {
+      reusable: gr.reusable === true,
+      reason: (gr.reason === undefined || gr.reason === null) ? null : String(gr.reason),
+      gate: (gr.gate && typeof gr.gate === 'object' && !Array.isArray(gr.gate)) ? { ...gr.gate } : null
+    };
   }
   return envelope;
 }
@@ -268,25 +517,39 @@ function collectRawDiff(targetRoot, baseCommit) {
   const cwd = targetRoot || process.cwd();
   let text = '';
   let files = [];
+  // CR-001 sibling shape: argv spawnSync, never shell interpolation of
+  // baseCommit; an unverifiable base yields empty diff/files, no execution.
+  const diffArgs = baseCommit ? ['diff', '--end-of-options', String(baseCommit)] : ['diff', 'HEAD'];
   try {
-    text = execSync(baseCommit ? `git diff ${baseCommit}` : 'git diff HEAD', {
+    const proc = spawnSync('git', diffArgs, {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 64 * 1024 * 1024
     });
+    text = proc.status === 0 ? String(proc.stdout || '') : '';
   } catch (e) {
     text = '';
   }
   try {
-    const names = execSync(baseCommit ? `git diff --name-only ${baseCommit}` : 'git diff --name-only HEAD', {
+    const nameArgs = baseCommit ? ['diff', '--name-only', '-z', '--end-of-options', String(baseCommit)] : ['diff', '--name-only', '-z', 'HEAD'];
+    const proc = spawnSync('git', nameArgs, {
       cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore']
     });
-    files = names.split('\n').map(l => normalizePath(l.trim())).filter(Boolean);
+    const names = proc.status === 0 ? String(proc.stdout || '') : '';
+    files = names.split('\0').filter(Boolean).map(f => normalizePath(unquoteGitPath(f)));
   } catch (e) {
     files = [];
+  }
+  const stateRel = resolveStateRel(cwd);
+  if (stateRel) {
+    const excludedFiles = new Set(files.filter(f => isUnderStateRel(f, stateRel)));
+    if (excludedFiles.size > 0) {
+      files = files.filter(f => !excludedFiles.has(f));
+      text = stripStateDiffSections(text, excludedFiles);
+    }
   }
   return { text, bytes: Buffer.byteLength(text, 'utf8'), files };
 }
@@ -361,7 +624,7 @@ function capDiffInput(diff) {
 }
 
 function normalizeDiffPath(p) {
-  let out = String(p || '').trim().replace(/\\/g, '/');
+  let out = unquoteGitPath(String(p || '').trim()).replace(/\\/g, '/');
   while (out.startsWith('./')) out = out.slice(2);
   if (out.startsWith('a/') || out.startsWith('b/')) out = out.slice(2);
   return out;
@@ -379,13 +642,13 @@ function parseDiffSections(diffText) {
   let current = null;
   let offset = 0;
   for (const line of lines) {
-    const match = /^diff --git a\/(.*) b\/(.*)$/.exec(line.trimEnd());
-    if (match) {
+    const parsed = diffGitHeaderPaths(line.trimEnd());
+    if (parsed) {
       if (current) sections.push(current);
       current = {
-        aFile: normalizeDiffPath(match[1]),
-        bFile: normalizeDiffPath(match[2]),
-        file: normalizeDiffPath(match[2]),
+        aFile: parsed.aFile,
+        bFile: parsed.bFile,
+        file: parsed.bFile,
         index: offset,
         lines: [line]
       };
@@ -446,6 +709,92 @@ function criteriaBlock(acs) {
   return acs.map(ac => `- ${ac.id.trim()}: ${ac.text}`).join('\n');
 }
 
+// Mapped spec risks (spec 00420 AC5): negative scenarios and testable
+// invariants produced by dag_planner.parseRiskObligations. Entries are
+// normalized to {id, text}; anything unusable drops out.
+function normalizeRiskEntries(risks) {
+  if (!Array.isArray(risks)) return [];
+  const normalized = [];
+  for (const risk of risks) {
+    if (typeof risk === 'string' && risk.trim()) {
+      normalized.push({ id: risk.trim(), text: '' });
+    } else if (risk && typeof risk === 'object' && typeof risk.id === 'string' && risk.id.trim()) {
+      normalized.push({
+        id: risk.id.trim(),
+        text: String(risk.text || risk.bullet || '').trim().replace(/^(?:NS|INV)\d+\s*(?:\([^)]*\))?\s*:\s*/, '')
+      });
+    }
+  }
+  return normalized;
+}
+
+function risksBlock(risks) {
+  return normalizeRiskEntries(risks)
+    .map(risk => (risk.text ? `- ${risk.id}: ${risk.text}` : `- ${risk.id}`))
+    .join('\n');
+}
+
+const GATE_REUSE_REASONS = new Set(['missing-gate', 'gate-not-passed', 'missing-fingerprint', 'fingerprint-mismatch']);
+
+/**
+ * Normalizes the Step 5 gate-reuse descriptor without mutating the caller's
+ * object. Only an explicitly reusable descriptor yields the reuse path; every
+ * other shape, including an absent descriptor, is fail-closed to a concrete
+ * fallback reason so the judge never treats stale or missing Step 4 test gate
+ * evidence as a pass on the current tree.
+ */
+function normalizeGateReuse(raw) {
+  if (raw && typeof raw === 'object' && raw.reusable === true) {
+    const gate = (raw.gate && typeof raw.gate === 'object' && !Array.isArray(raw.gate)) ? raw.gate : {};
+    const selected = Array.isArray(gate.selected)
+      ? gate.selected.map(s => {
+        // Step 4 affected-test selection records {file, reason} objects
+        // (test_selection.cjs). Render the file path, not "[object Object]".
+        if (s && typeof s === 'object' && !Array.isArray(s)) {
+          if (typeof s.file === 'string' && s.file.length > 0) return s.file;
+          if (typeof s.path === 'string' && s.path.length > 0) return s.path;
+        }
+        return String(s);
+      }).join(', ')
+      : (gate.selected === undefined || gate.selected === null ? '' : String(gate.selected));
+    return {
+      reusable: true,
+      status: gate.status === undefined || gate.status === null ? '' : String(gate.status),
+      scope: gate.scope === undefined || gate.scope === null ? '' : String(gate.scope),
+      selected,
+      total: gate.total === undefined || gate.total === null ? '' : String(gate.total),
+      durationMs: gate.durationMs === undefined || gate.durationMs === null ? '' : String(gate.durationMs)
+    };
+  }
+  const rawReason = raw && typeof raw === 'object' && typeof raw.reason === 'string' ? raw.reason.trim() : '';
+  return {
+    reusable: false,
+    reason: GATE_REUSE_REASONS.has(rawReason) ? rawReason : 'missing-gate'
+  };
+}
+
+/**
+ * Renders the judge's Step 4 test gate guidance through the judge-step4-gate*
+ * template fragments. A reusable gate carries the recorded gate facts and
+ * forbids a full-suite rerun while allowing affected or targeted suites. A
+ * non-reusable gate names the exact fail-closed reason and instructs the judge
+ * to run tests; it carries no full-suite prohibition and no claim that tests
+ * passed on an identical tree.
+ */
+function renderJudgeGateSection(raw) {
+  const gate = normalizeGateReuse(raw);
+  if (gate.reusable) {
+    return renderTemplate('judge-step4-gate', {
+      GATE_STATUS: gate.status,
+      GATE_SCOPE: gate.scope,
+      GATE_SELECTED: gate.selected,
+      GATE_TOTAL: gate.total,
+      GATE_DURATION: gate.durationMs
+    });
+  }
+  return renderTemplate('judge-step4-gate-unavailable', { GATE_REASON: gate.reason });
+}
+
 /**
  * Builds the fenced judge prompt: acceptance criteria plus diff only
  * (Spec 027 AC3). Cumulative transcripts, evidence records, and blueprints are
@@ -453,6 +802,7 @@ function criteriaBlock(acs) {
  */
 function buildJudgePrompt(options) {
   const { slug, acs, criticity, judge } = options;
+  const risks = normalizeRiskEntries(options.risks);
   const diff = capDiffInput(options.diff);
   const criticityLevel = CRITICITY_LEVELS.includes(criticity) ? criticity : DEFAULT_CRITICITY;
   const total = acs.length;
@@ -474,6 +824,13 @@ function buildJudgePrompt(options) {
   lines.push(`## Acceptance criteria (${total})`);
   lines.push(criteriaBlock(acs));
   lines.push('');
+  if (risks.length > 0) {
+    lines.push(`## Invariants & negative scenarios — mapped risks (${risks.length})`);
+    lines.push(risksBlock(risks));
+    lines.push('');
+    lines.push('Provide a per-risk verdict with evidence for every mapped risk above: include one verdict entry per risk id (for example `NS1`) with verdict "verified" or "failed" and its evidence. A verdict that omits any mapped risk fails closed.');
+    lines.push('');
+  }
   lines.push(`## Code diff (${diff.files.length} file(s), ${diff.bytes} byte(s)${diff.truncated ? ', TRUNCATED' : ''})`);
   if (diff.files && diff.files.length > 0) {
     lines.push('');
@@ -513,6 +870,11 @@ function buildJudgePrompt(options) {
       BASE_LABEL: uncappedDiffBaseLabel
     }));
   }
+  // Step 4 test gate handoff. The descriptor is caller-owned and always
+  // fail-closed: no descriptor (or any unusable record) tells the judge to
+  // run tests instead of assuming the capped diff was already verified.
+  lines.push('');
+  lines.push(renderJudgeGateSection(options.gateReuse));
   lines.push('');
 
   const judgeMeta = [];
@@ -521,8 +883,24 @@ function buildJudgePrompt(options) {
   if (judge && judge.effort) judgeMeta.push(`effort=${judge.effort}`);
   if (judge && judge.apiEndpoint) judgeMeta.push(`endpoint=${judge.apiEndpoint}`);
 
+  const identity = resolveDispatchIdentity('conformance_judge', {
+    config: options.config,
+    llmConfig: options.llmConfig,
+    model: options.model || (judge && judge.model),
+    effort: options.effort || (judge && judge.effort),
+    requestedEffort: options.requestedEffort !== undefined
+      ? options.requestedEffort
+      : (judge && judge.requestedEffort),
+    effectiveEffort: options.effectiveEffort !== undefined
+      ? options.effectiveEffort
+      : (judge && judge.effectiveEffort),
+    provider: options.provider || (judge && judge.provider),
+    harness: options.harness || options.harnessAdapter,
+    env: options.env
+  });
+
   return {
-    prompt: lines.join('\n'),
+    prompt: prependRoleBrief(lines.join('\n'), identity),
     criteriaText: criteriaBlock(acs) + '\n',
     criticity: criticityLevel,
     judgeMeta,
@@ -628,8 +1006,21 @@ function buildSupplementaryJudgePrompt(options) {
   }));
   lines.push('');
 
+  const briefRole = typeof opts.role === 'string' && opts.role.trim() ? opts.role.trim() : 'conformance_judge';
+  const identity = resolveDispatchIdentity(briefRole, {
+    config: opts.config,
+    llmConfig: opts.llmConfig,
+    model: opts.model,
+    effort: opts.effort,
+    requestedEffort: opts.requestedEffort,
+    effectiveEffort: opts.effectiveEffort,
+    provider: opts.provider,
+    harness: opts.harness || opts.harnessAdapter,
+    env: opts.env
+  });
+
   return {
-    prompt: lines.join('\n'),
+    prompt: prependRoleBrief(lines.join('\n'), identity),
     criteriaText: criteriaBlock(acs) + '\n',
     criticity: criticityLevel,
     totalAcs: acs.length,
@@ -721,6 +1112,16 @@ function buildSplitSubsetArtifacts(options) {
     diff: { text: cappedSubset.text, files: visibleFiles, bytes: cappedSubset.bytes, truncated: cappedSubset.truncated },
     criticity: opts.criticity,
     skillsRoot: opts.skillsRoot,
+    role: typeof opts.role === 'string' && opts.role.trim() ? opts.role.trim() : 'split_judge',
+    config: opts.config,
+    llmConfig: opts.llmConfig,
+    model: opts.model,
+    effort: opts.effort,
+    requestedEffort: opts.requestedEffort,
+    effectiveEffort: opts.effectiveEffort,
+    provider: opts.provider,
+    harness: opts.harness || opts.harnessAdapter,
+    env: opts.env,
     ...((opts.fenceRoot || opts.cloneRoot || opts.sandboxRoot) ? { fenceRoot: opts.fenceRoot, cloneRoot: opts.cloneRoot, sandboxRoot: opts.sandboxRoot, sourceRoot: opts.sourceRoot } : {})
   });
   const names = subsetArtifactNames(label);
@@ -802,8 +1203,10 @@ function sliceVerdictToIds(verdict, criterionIds) {
  */
 function validateVerdict(raw, options) {
   const acs = (options && options.acs) || [];
+  const risks = normalizeRiskEntries(options && options.risks);
   const errors = [];
   const knownIds = new Set(acs.map(ac => ac.id.trim()));
+  risks.forEach(risk => knownIds.add(risk.id));
 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { valid: false, errors: ['Verdict must be a JSON object of the shape {"score": <0-10>, "verdicts": [...]}.'], data: null };
@@ -851,6 +1254,13 @@ function validateVerdict(raw, options) {
       const id = ac.id.trim();
       if (!seen.has(id)) {
         errors.push(`Missing verdict for acceptance criterion ${id}.`);
+      }
+    }
+    // Spec 00420 AC5/NS4: a verdict omitting a mapped risk fails closed
+    // instead of scoring on acceptance criteria alone.
+    for (const risk of risks) {
+      if (!seen.has(risk.id)) {
+        errors.push(`Missing verdict for mapped risk ${risk.id}.`);
       }
     }
   }
@@ -1287,10 +1697,25 @@ function applyVerdict(verdict, options) {
     }
   }
 
+  // Spec 00420 AC5: a mapped risk judged failed (or left without a verified
+  // verdict) cannot record a passing score even when every criterion passes.
+  const risks = normalizeRiskEntries(options && options.risks);
+  const failingRisks = [];
+  for (const risk of risks) {
+    const entry = byId[risk.id];
+    if (!entry || entry.verdict !== 'verified') {
+      failingRisks.push({
+        id: risk.id,
+        text: risk.text,
+        reason: entry && entry.verdict === 'failed' ? entry.evidence : 'No verified verdict produced for this mapped risk.'
+      });
+    }
+  }
+
   const totalAcs = acs.length;
   const verifiedCount = verifiedAcs.length;
   const score = totalAcs === 0 ? 0 : Math.max(0, Math.min(10, Math.round((verifiedCount / totalAcs) * 10)));
-  const passed = totalAcs > 0 && score >= minScore;
+  const passed = totalAcs > 0 && score >= minScore && failingRisks.length === 0;
 
   let feedback;
   if (totalAcs === 0) {
@@ -1299,6 +1724,9 @@ function applyVerdict(verdict, options) {
     feedback = `Conformance score is ${score}/10 (minimum required: ${minScore}/10).\n` +
       `The following acceptance criteria were judged unmet:\n` +
       failingAcs.map(f => `- ${f.id}: ${f.text}\n  Reason: ${f.reason}`).join('\n') +
+      (failingRisks.length > 0
+        ? `\nThe following mapped risks were judged unmet:\n` + failingRisks.map(f => `- ${f.id}: ${f.text}\n  Reason: ${f.reason}`).join('\n')
+        : '') +
       `\nAddress the reasons above and re-run the workflow.`;
   } else {
     feedback = `Conformance score is ${score}/10 (meets or exceeds required threshold ${minScore}/10). ${verifiedCount}/${totalAcs} acceptance criteria judged verified against the diff.`;
@@ -1313,12 +1741,17 @@ function applyVerdict(verdict, options) {
     failingCount: failingAcs.length,
     verifiedAcs,
     failingAcs,
+    failingRisks,
     touchedFiles: options && Array.isArray(options.touchedFiles) ? options.touchedFiles : [],
     evidenceLinks: {},
     judge: {
       mode: judgeMeta.mode || 'agent',
       criticity: judgeMeta.criticity || DEFAULT_CRITICITY,
       model: judgeMeta.model || null,
+      requestedModel: judgeMeta.requestedModel !== undefined && judgeMeta.requestedModel !== null
+        ? judgeMeta.requestedModel
+        : (judgeMeta.model || null),
+      fallback: judgeMeta.fallback === true,
       provider: judgeMeta.provider || null,
       effort: judgeMeta.effort || null,
       apiEndpoint: judgeMeta.apiEndpoint || null,
@@ -1473,6 +1906,45 @@ function allFlagValues(values, flag) {
   return out;
 }
 
+// Loads the effective project config for the CLI subset emitter (spec 00174
+// CR-002) and resolves the split-judge dispatch identity from it, so the
+// emitted prompt carries the same provider/model/effort/harness as the
+// configured judge rather than unresolved markers. Missing or unreadable
+// config degrades to no identity fields, keeping unresolved fallbacks honest.
+function resolveSubsetCliIdentity(specFile) {
+  try {
+    const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+    if (!sdwConfig || typeof sdwConfig.loadConfig !== 'function') return {};
+    const findRoot = typeof sdwConfig.findProjectRoot === 'function'
+      ? sdwConfig.findProjectRoot
+      : (dir) => path.resolve(dir);
+    const roots = [];
+    if (specFile) roots.push(findRoot(path.dirname(path.resolve(specFile))));
+    roots.push(findRoot(process.cwd()));
+    const projectRoot = roots.find(root => fs.existsSync(path.join(root, '.sdw', 'config.json')));
+    if (!projectRoot) return {};
+    const config = sdwConfig.loadConfig(projectRoot);
+    const llmConfig = config.llmConfig;
+    const identity = resolveDispatchIdentity('split_judge', {
+      config,
+      llmConfig,
+      env: process.env
+    });
+    return {
+      config,
+      llmConfig,
+      model: identity.model,
+      effort: identity.effectiveEffort,
+      requestedEffort: identity.requestedEffort,
+      effectiveEffort: identity.effectiveEffort,
+      provider: identity.provider,
+      harness: identity.harness
+    };
+  } catch (_) {
+    return {};
+  }
+}
+
 /**
  * Deterministic subset emitter (Spec 00119 round 2): carves one labelled
  * subset criteria/diff/prompt artifact set from an uncapped full diff.
@@ -1551,7 +2023,8 @@ function subsetCliMain(argv) {
     uncappedDiffText,
     files: allFlagValues(values, '--files'),
     criticity: criticity || undefined,
-    skillsRoot: lastFlag(values, '--skills-root') || undefined
+    skillsRoot: lastFlag(values, '--skills-root') || undefined,
+    ...resolveSubsetCliIdentity(specFile)
   });
   if (!built.valid) return failWith(1, built.errors.join('\n'));
   try {

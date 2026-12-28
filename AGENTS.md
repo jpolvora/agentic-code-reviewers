@@ -350,5 +350,7 @@ Before marking any runner change complete:
 | `sdw-security-checks` | Secrets and credential leak gate |
 | `sdw-memory` / `sdw-retro` | Traps, knowledge store, run retrospectives |
 | `sdw-changelog` | Append delivery records to `CHANGELOG.md` |
+| `sdw-monitor` / `sdw-verify` / `sdw-watch-verify` | Read-only run monitoring, adversarial verification, merged-PR watch probes |
+| `sdw-yolo` | Opt-in workflow-skip fast path (explicit confirmation required) |
 
 When changing SDW skills or configuration, update this file, `README.md`, and `docs/index.md`.

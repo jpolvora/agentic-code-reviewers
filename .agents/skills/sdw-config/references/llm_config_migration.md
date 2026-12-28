@@ -20,11 +20,62 @@ Absent, `null`, or `"current"` inherits the harness model (zero breaking change)
 | `scoring.judgeModel` / `scoring.judgeEffort` | `"judge"` (`llmConfig.judge`) |
 | `codeReview.model` / `codeReview.effort` (`codeReview` section) | `"reviewer"` (`llmConfig.reviewer`) |
 | `harness.subagent.defaultModel` / `harness.subagent.defaultEffort` (`harness.subagent` section) | `"implement"` and `"test"` (`llmConfig.implement`, `llmConfig.test`) |
-| (no knob; always `current`) | `"orch"`, `"fixer"`, `"ship"`, `"retro"`, `"refine"` |
+| (no knob; always `current`) | `"fixer"`, `"ship"`, `"retro"`, `"refine"` |
 
-Resolution precedence per role: explicit `llmConfig.<role>` > legacy
-per-section knob (`scoring.judgeModel`, `codeReview.model`,
+Resolution precedence per role: explicit non-`"current"` `llmConfig.<role>` override >
+`profiles[activeProfile].<role>` > explicit `"current"` `llmConfig.<role>` >
+legacy per-section knob (`scoring.judgeModel`, `codeReview.model`,
 `harness.subagent.defaultModel`) > `"current"`.
+
+## Named LLM Profiles (`activeProfile` & `profiles`)
+
+Instead of rewriting every `llmConfig` entry when switching providers, keep
+named 8-role presets under top-level `profiles` and pick one with
+`activeProfile` (schema default `"default"`):
+
+- **`default`**: all 8 roles set to `"current"` (host-inherited model).
+- **`opencode-cheaper`**: `judge` `opencode-go/subq-savant-1.5`
+  (`high`), `refine` `opencode-go/subq-savant-1.5` (`default`), remaining
+  6 roles `opencode-go/beam-contributor` (`high`).
+- **`opencode-max`**: `implement` `opencode-go/muse-ember-1.1`
+  (`max`), `test` `opencode-go/deepseek-v4.1-flash` (`max`), `judge`
+  `opencode-go/deepseek-v4.1-flash` (`high`), `reviewer` `opencode-go/muse-ember-1.1`
+  (`high`), `fixer` `opencode-go/deepseek-v4.1-flash` (`high`), `ship`
+  `opencode-go/hy4-flash` (`high`), `retro` `opencode-go/beam-contributor`
+  (`high`), `refine` `opencode-go/muse-ember-1.1` (`high`).
+- **`antigravity`**: `judge`/`reviewer`
+  `gemini-helium-high`, `implement`/`fixer`/`refine` `gemini-helium-medium`,
+  `test` `gemini-helium-low`, `ship`/`retro` `gemini-4-hydrogen-low`.
+
+```json
+{
+  "activeProfile": "antigravity",
+  "profiles": {
+    "default": { "implement": "current", "test": "current", "judge": "current", "reviewer": "current", "fixer": "current", "ship": "current", "retro": "current", "refine": "current" },
+    "opencode-cheaper": { "...": "8-role OpenCode preset" },
+    "opencode-max": { "...": "8-role OpenCode preset" },
+    "antigravity": { "...": "8-role Antigravity preset" }
+  },
+  "llmConfig": { "implement": "current", "test": "current", "judge": "current", "reviewer": "current", "fixer": "current", "ship": "current", "retro": "current", "refine": "current" }
+}
+```
+
+- Custom keys under `profiles` accept any valid 8-role object, for example a
+  user-defined `opencode-power` profile with no code change; roles the custom
+  profile omits fall back to `"current"`. There is no `opencode` builtin:
+  `activeProfile: "opencode"` without a consumer-defined `profiles.opencode`
+  key fails `sdw-config check` naming the unknown profile, while a
+  consumer-defined `profiles.opencode` key remains user data and keeps
+  resolving.
+- Scaffolded `"current"` entries in `llmConfig` never mask a selected profile;
+  set a concrete model in `llmConfig.<role>` to override one role.
+- `sdw-config check` validates schema shape for **every** profile, rejects an
+  `activeProfile` missing from `profiles`, and checks catalog membership
+  (`availableModels`, `--models`, or host CLI) only for the active profile,
+  explicit `llmConfig` overrides, and legacy model keys so inactive provider
+  presets do not fail under another harness's catalog.
+- Changing `activeProfile` or `profiles` in `.sdw/config.json` mid-session
+  takes effect on the next `sdw-run` dispatch via `resolveDispatchConfig()`.
 
 ## Unavailable-model fallback (`availableModels`)
 
@@ -75,3 +126,77 @@ Cheap judge and reviewer models with a strong implement model:
 
 The first recipe shows the strong implement pattern; the second recipe shows
 the cheap judge and reviewer pattern alongside a strong implement model.
+
+## Antigravity (`agy`) Gemini Helium & Hydrogen Profiles
+
+Verified `agy models` Google/Gemini IDs encode effort directly in the model ID
+(`-low`, `-medium`, `-high`, `-xhigh`), with no bare `gemini-helium` or
+`gemini-4-hydrogen` IDs. Carbon has no `-xhigh` ID, and Orchestrator planner
+IDs carry no effort suffix. Validate edits with
+`node skills/sdw-config/scripts/sdw_config.cjs check`.
+
+### Profile A: Helium-first frugal (best cost/benefit, all plans)
+
+```json
+{
+  "harness": {
+    "adapter": "auto",
+    "subagent": {
+      "defaultModel": "gemini-helium-low",
+      "defaultEffort": "low"
+    }
+  },
+  "llmConfig": {
+    "implement": { "model": "gemini-helium-medium" },
+    "test": { "model": "gemini-helium-low" },
+    "judge": { "model": "gemini-helium-high" },
+    "reviewer": { "model": "gemini-helium-high" },
+    "fixer": { "model": "gemini-helium-medium" },
+    "ship": { "model": "gemini-helium-low" },
+    "retro": { "model": "gemini-helium-low" },
+    "refine": { "model": "gemini-helium-medium" }
+  }
+}
+```
+
+### Profile B: Escalated gate / Orchestrator (Pro / Ultra / Team / PAYG)
+
+Use Profile A as the base and raise `judge` and `reviewer` to
+`{ "model": "gemini-helium-xhigh" }`, `{ "model": "gemini-4-neon-high" }`, or
+`{ "model": "gemini-4-carbon-high" }` for multi-subsystem specs or after a
+Step 5/7 rejection. The verified `gemini-pro-orchestrator-neon` and
+`gemini-pro-orchestrator` planner IDs carry no effort suffix and are not
+assigned to any `llmConfig` role.
+
+### Profile C: Hydrogen fallback
+
+Replace `gemini-helium-<tier>` with `gemini-4-hydrogen-<tier>` (`gemini-4-hydrogen-low`,
+`gemini-4-hydrogen-medium`, `gemini-4-hydrogen-high`, `gemini-4-hydrogen-xhigh`)
+only on accounts or builds where Helium is unavailable in `agy models`.
+
+### `harness.effortVariants` and `agy models` Validation Caveat
+
+Because verified `agy models` IDs already encode effort in the suffix, omit
+redundant `effort` fields on suffixed `llmConfig` entries. If you keep clamping
+metadata for explicit overrides, map each suffixed ID to its single matching
+level:
+
+```json
+{
+  "harness": {
+    "effortVariants": {
+      "gemini-helium-low": ["low"],
+      "gemini-helium-medium": ["medium"],
+      "gemini-helium-high": ["high"],
+      "gemini-helium-xhigh": ["xhigh"],
+      "gemini-4-carbon-high": ["high"]
+    }
+  }
+}
+```
+
+`sdw-config check` resolves the model catalog in order: `--models <file>`,
+then `config.availableModels`, then host CLI (`agy models` before
+`opencode models` when the active harness is `antigravity`; `opencode models`
+before `agy models` otherwise). If the CLI is missing or fails on a read-only
+filesystem, `sdw-config check` degrades cleanly to a skipped-catalog warning.

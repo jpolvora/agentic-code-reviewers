@@ -8,15 +8,26 @@ const PLACEHOLDER = /^(?:tbd|todo|placeholder|\?+|[-–—.]{1,3}|\.{3}|n\/?a)$/
 
 const SPEC_STATUSES = ['draft', 'awaiting-approval', 'ready-to-implement', 'implemented', 'abandoned'];
 
-// Optional frontmatter ranking. Absent values read as `medium` so every
+// Optional frontmatter ranking. Absent values read as `mid` so every
 // specification authored before the field existed stays valid (AC1, AC2).
-const SPEC_PRIORITIES = ['high', 'medium', 'low'];
-const DEFAULT_PRIORITY = 'medium';
+const SPEC_PRIORITIES = ['low', 'mid', 'high', 'urgent'];
+const DEFAULT_PRIORITY = 'mid';
 
 // Optional frontmatter specification type. Absent values default to `feature`
 // (AC1..AC4 of 00077).
 const SPEC_TYPES = ['feature', 'bugfix', 'task'];
 const DEFAULT_TYPE = 'feature';
+
+// Spec 00166 canonical format: the full title is the first H1 after the
+// frontmatter, plain human prose follows it, and the agent area starts at the
+// exact heading `## Implementation Plan`. There is no single-layer fallback
+// and no compatibility parser for the retired Part 1 / Part 2 headings.
+const PLAN_HEADING = '## Implementation Plan';
+const REWRITE_INSTRUCTION = 'rewrite the spec using the dual-layer spec format';
+const LEGACY_AREA_HEADINGS = [
+  '## Part 1 — For humans',
+  '## Part 2 — For the implementing agent',
+];
 
 function normalizeType(value) {
   const normalized = String(value === undefined || value === null ? '' : value).trim();
@@ -31,7 +42,8 @@ function normalizePriority(value) {
 // Spec filenames: `00036-slug.md` (original) or `00036-v01-slug.md`,
 // `00036-v02-slug.md`, ... (versioned revisions). Both forms are valid;
 // the sync/index layer resolves the latest revision per prefix+slug group.
-const SPEC_FILENAME_RE = /^(\d{5})(?:-v(\d{2}))?-(.+)\.md$/;
+// Prefixes are at least five digits and widen for larger SCM provider ids.
+const SPEC_FILENAME_RE = /^(\d{5,})(?:-v(\d{2}))?-(.+)\.md$/;
 
 function parseSpecFilename(filename) {
   const base = String(filename || '').split('/').pop();
@@ -85,15 +97,151 @@ function parseArgs(argv) {
   return options;
 }
 
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value == null ? '' : value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function frontmatter(text) {
   const match = text.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
   if (!match) return null;
   const values = {};
   for (const line of match[1].split('\n')) {
     const item = line.match(/^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/);
-    if (item) values[item[1]] = item[2].trim().replace(/^['"]|['"]$/g, '');
+    if (item) values[item[1]] = stripMatchingSurroundingQuotes(item[2]);
   }
   return values;
+}
+
+function splitCanonical(text) {
+  const normalized = String(text || '').replace(/\r\n?/g, '\n');
+  const fmMatch = normalized.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
+  const fm = frontmatter(normalized);
+  const bodyStart = fmMatch ? fmMatch[0].length : 0;
+  const body = normalized.slice(bodyStart);
+  const lines = body.split('\n');
+  const fenced = [];
+  let fence = null;
+  for (const line of lines) {
+    const marker = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) {
+        fence = { char: marker[1][0], length: marker[1].length };
+        fenced.push(true);
+        continue;
+      }
+      if (marker[1][0] === fence.char && marker[1].length >= fence.length) {
+        fence = null;
+        fenced.push(true);
+        continue;
+      }
+    }
+    fenced.push(Boolean(fence));
+  }
+
+  let firstNonEmptyIndex = -1;
+  let h1 = null;
+  let planOffset = -1;
+  let planCount = 0;
+  const legacyHeadings = [];
+  const malformedHeadings = [];
+  let offset = bodyStart;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trimEnd();
+    if (line.trim() !== '' && firstNonEmptyIndex < 0) firstNonEmptyIndex = i;
+    if (!fenced[i]) {
+      if (!h1) {
+        const match = line.match(/^#\s+(.+)$/);
+        if (match && !line.startsWith('##')) {
+          h1 = { text: match[1].trim(), line: trimmed, index: i, offset, endOffset: offset + line.length };
+        }
+      }
+      if (LEGACY_AREA_HEADINGS.includes(trimmed)) {
+        legacyHeadings.push(trimmed);
+      } else if (trimmed === PLAN_HEADING) {
+        planCount += 1;
+        if (planOffset < 0) planOffset = offset;
+      } else if (/^##\s+implementation/i.test(trimmed)) {
+        malformedHeadings.push(trimmed);
+      }
+    }
+    offset += line.length + 1;
+  }
+
+  const findings = [];
+  if (!h1) {
+    findings.push({
+      code: 'title-missing',
+      message: `title-missing: a canonical specification must open with an H1 title directly after the frontmatter (# <title>); rewrite the spec using the dual-layer spec format.`,
+    });
+  } else {
+    if (firstNonEmptyIndex !== h1.index) {
+      findings.push({
+        code: 'title-not-first',
+        message: `title-not-first: the H1 title must be the first non-empty line after the frontmatter; found "${h1.line}" after other content - rewrite the spec using the dual-layer spec format.`,
+      });
+    }
+    if (fm && fm.title !== undefined && h1.text !== fm.title) {
+      findings.push({
+        code: 'title-mismatch',
+        message: `title-mismatch: H1 title "${h1.text}" does not match the frontmatter title "${fm.title}" - rewrite the spec using the dual-layer spec format.`,
+      });
+    }
+  }
+
+  for (const heading of [...new Set(legacyHeadings)]) {
+    findings.push({
+      code: 'area-legacy-heading',
+      message: `area-legacy-heading: retired heading "${heading}" is no longer supported - rewrite the spec using the dual-layer spec format so human prose follows the H1 and the agent area uses "${PLAN_HEADING}".`,
+    });
+  }
+  if (planCount > 1) {
+    findings.push({
+      code: 'area-malformed',
+      message: `area-malformed: ${PLAN_HEADING} appears ${planCount} times; each specification must carry exactly one "${PLAN_HEADING}" heading - rewrite the spec using the dual-layer spec format.`,
+    });
+  }
+  for (const heading of malformedHeadings) {
+    findings.push({
+      code: 'area-malformed',
+      message: `area-malformed: malformed plan heading "${heading}" - the agent area must use the exact heading "${PLAN_HEADING}"; rewrite the spec using the dual-layer spec format.`,
+    });
+  }
+  if (planCount === 0 && legacyHeadings.length === 0 && malformedHeadings.length === 0) {
+    findings.push({
+      code: 'plan-missing',
+      message: `plan-missing: missing required heading "${PLAN_HEADING}" - the agent area must use exactly "${PLAN_HEADING}"; there is no single-layer fallback - rewrite the spec using the dual-layer spec format.`,
+    });
+  }
+
+  const hasH1 = Boolean(h1);
+  const humanBody = hasH1 && planOffset >= h1.endOffset ? normalized.slice(h1.endOffset, planOffset) : '';
+  const planBody = planOffset >= 0 ? normalized.slice(planOffset + PLAN_HEADING.length) : '';
+  const blocking = !hasH1 || planCount !== 1 || legacyHeadings.length > 0 || malformedHeadings.length > 0;
+
+  return {
+    normalized,
+    fm,
+    bodyStart,
+    h1,
+    firstNonEmptyIndex,
+    planOffset,
+    planCount,
+    legacyHeadings,
+    malformedHeadings,
+    humanBody,
+    planBody,
+    findings,
+    blocking,
+  };
 }
 
 function compositeReason(text) {
@@ -293,10 +441,10 @@ const INVARIANT_TOPICS = [
 // already approved or implemented when the gate landed are frozen authoring
 // history and are not retroactively invalidated (re-check them in compat
 // mode); local specs are outside the import gate entirely.
-function invariantsApplicable(text, fm) {
+function invariantsApplicable(text, fm, humanBody) {
   if (!fm || !['github', 'azure-devops'].includes(fm.source)) return false;
   if (!['draft', 'awaiting-approval'].includes(fm.status)) return false;
-  const description = normalizedDescription(text);
+  const description = typeof humanBody === 'string' && humanBody.trim() ? humanBody : normalizedDescription(text);
   const acText = [...text.matchAll(/^- AC\d+:.*$/gm)].map((row) => row[0]).join('\n');
   return /(?:persist|state|shared|contract|cross-skill|on-disk|database|multi-step|lifecycle)/i.test(`${description}\n${acText}`);
 }
@@ -317,6 +465,32 @@ const SCAFFOLD_PROMPTS = [
   /describe legacy on-disk data/,
   /describe multi-attempt sequences/,
 ];
+
+const MEMORY_RECONCILIATION_HEADING = '## Memory Reconciliation';
+
+// Spec 00141 AC2 scoping (spec Assumptions chosen default + the Invariants
+// gate precedent above): hard authoring failure only for tracker specs
+// still being authored (draft/awaiting-approval) in dual-layer format.
+// Local specs (treatment unsettled in the spec assumptions, outside the
+// import gate as with Invariants), legacy single-layer specs (which
+// validate exactly as today per spec_standard section 3), and frozen
+// approved (ready-to-implement)/implemented/abandoned history stay
+// outside the hard gate. Awaiting-approval is still authoring, mirroring
+// invariantsApplicable; ready-to-implement is the approved state AC2
+// exempts alongside implemented.
+function memoryReconciliationApplicable(fm, isDualLayer) {
+  if (!fm || !isDualLayer) return false;
+  if (!['github', 'azure-devops'].includes(fm.source)) return false;
+  return ['draft', 'awaiting-approval'].includes(fm.status);
+}
+
+function memoryReconciliationFindings(text) {
+  if (headingPresent(text, MEMORY_RECONCILIATION_HEADING)) return [];
+  return [{
+    code: 'memory-reconciliation',
+    message: `Required final section is missing: ${MEMORY_RECONCILIATION_HEADING} (Consulted, Fixed by this spec, Not fixed).`,
+  }];
+}
 
 function invariantsWarnings(text) {
   if (!headingPresent(text, INVARIANTS_HEADING)) return [];
@@ -359,6 +533,108 @@ function invariantsFindings(text) {
     });
   }
   return errors;
+}
+
+// Spec 00420 AC1/AC2 + 00431: risk traceability. Bullets under
+// `### Negative scenarios` and testable bullets under
+// `## Invariants & Edge Cases` must reference a declared `AC<n>` id or carry a
+// `waived because <reason>` marker; citing an undeclared AC id fails closed
+// (`negative-unknown-ac` / `invariant-unknown-ac`). The structural topic bullets the
+// invariants coverage gate requires (producers, consumers, ordering keys,
+// legacy data, multi-attempt/failure-after-success sequences) are section
+// scaffolding, not testable risk bullets, so they stay exempt.
+const RISK_WAIVED_RE = /\bwaived because\s+\S/i;
+const RISK_NA_RE = /\bn\/?a because\s+\S/i;
+const INVARIANT_TOPIC_BULLET_RE = /^(?:producers?(?:\s*(?:&|,|\band\b)\s*consumers?)?|consumers?|ordering\b|legacy\b|multi[-\s]attempt\b)/i;
+
+function riskSectionBullets(text, isHeading) {
+  const bullets = [];
+  let inSection = false;
+  let fence = null;
+  for (const line of String(text || '').split('\n')) {
+    const marker = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (marker) {
+      if (!fence) fence = { char: marker[1][0], length: marker[1].length };
+      else if (marker[1][0] === fence.char && marker[1].length >= fence.length) fence = null;
+      continue;
+    }
+    if (fence) continue;
+    if (isHeading(line)) {
+      inSection = true;
+      continue;
+    }
+    if (inSection && /^#{1,6}\s+/.test(line)) {
+      inSection = false;
+      continue;
+    }
+    if (!inSection) continue;
+    const bullet = line.match(/^\s{0,3}[-*+]\s+(.*\S)\s*$/);
+    if (bullet) bullets.push(bullet[1].trim());
+  }
+  return bullets;
+}
+
+function parseRiskBullets(text) {
+  const source = String(text || '');
+  const record = (kind, prefix, index, bullet) => ({
+    id: `${prefix}${index + 1}`,
+    kind,
+    text: bullet,
+    bullet,
+    acIds: [...new Set(bullet.match(/\bAC\d+\b/g) || [])],
+    waived: RISK_WAIVED_RE.test(bullet) || RISK_NA_RE.test(bullet),
+  });
+  const negatives = riskSectionBullets(source, (line) =>
+    /^#{2,6}\s+Negative scenarios\s*$/i.test(line.trimEnd()))
+    .filter((bullet) => !isPlaceholder(bullet))
+    .map((bullet, index) => record('negative', 'NS', index, bullet));
+  const invariants = riskSectionBullets(source, (line) => line.trimEnd() === INVARIANTS_HEADING)
+    .filter((bullet) => !isPlaceholder(bullet))
+    .filter((bullet) => !INVARIANT_TOPIC_BULLET_RE.test(bullet.replace(/^\*+/, '')))
+    .map((bullet, index) => record('invariant', 'INV', index, bullet));
+  return [...negatives, ...invariants];
+}
+
+// Applicability mirrors the existing authoring gates: tracker specs still
+// being authored (draft/awaiting-approval). The gate engages whenever a
+// spec carries parsed risk bullets (negative scenarios or testable
+// invariants), whether or not any bullet carries an NS<n>/INV<n> label;
+// frozen implemented/ready-to-implement/abandoned specs stay outside.
+function riskTraceabilityApplicable(fm, risks) {
+  if (!fm || !['github', 'azure-devops'].includes(fm.source)) return false;
+  if (!['draft', 'awaiting-approval'].includes(fm.status)) return false;
+  return risks.length > 0;
+}
+
+function declaredAcIds(text) {
+  const normalized = String(text || '').replace(/\r\n?/g, '\n');
+  return new Set([...normalized.matchAll(/^- (AC[1-9][0-9]*):/gm)].map((row) => row[1]));
+}
+
+function riskTraceabilityFindings(text) {
+  const declared = declaredAcIds(text);
+  const findings = [];
+  for (const risk of parseRiskBullets(text)) {
+    if (risk.waived) continue;
+    const heading = risk.kind === 'negative' ? '### Negative scenarios' : INVARIANTS_HEADING;
+    if (risk.acIds.length === 0) {
+      const code = risk.kind === 'negative' ? 'negative-unmapped' : 'invariant-unmapped';
+      findings.push({
+        code,
+        message: `${code}: ${risk.id} bullet "${risk.bullet}" under ${heading} must reference at least one AC<n> id or carry a waived because <reason> marker.`,
+      });
+      continue;
+    }
+    const unknown = risk.acIds.filter((acId) => !declared.has(acId));
+    if (unknown.length) {
+      const code = risk.kind === 'negative' ? 'negative-unknown-ac' : 'invariant-unknown-ac';
+      findings.push({
+        code,
+        message: `${code}: ${risk.id} bullet "${risk.bullet}" under ${heading} references unknown AC id(s): ${unknown.join(', ')} (not declared in the specification acceptance criteria).`,
+      });
+    }
+  }
+  return findings;
 }
 
 function closureFindings(text) {
@@ -407,13 +683,174 @@ function closureFindings(text) {
   return { errors, warnings };
 }
 
+const GENERIC_DOCUMENT_TOKENS = new Set(['file', 'spec', 'specification', 'name']);
+const DESCRIPTIVE_HUMAN_LABELS = new Set(['goal', 'why', 'user-visible change', 'scope']);
+const ACTION_VERB_BASES = [
+  'add', 'allow', 'apply', 'audit', 'build', 'bump', 'change', 'check',
+  'clean', 'commit', 'configure', 'create', 'delete', 'disable', 'discover',
+  'document', 'drop', 'edit', 'emit', 'enable', 'enforce', 'ensure', 'exclude',
+  'execute', 'expose', 'fail', 'fix', 'generate', 'include', 'install',
+  'integrate', 'inspect', 'keep', 'load', 'make', 'mark', 'merge', 'migrate',
+  'modify', 'move', 'parse', 'pass', 'persist', 'publish', 'push', 'record',
+  'refactor', 'reject', 'release', 'remove', 'rename', 'render', 'replace',
+  'report', 'require', 'reset', 'restore', 'resume', 'return', 'review', 'run',
+  'save', 'search', 'select', 'set', 'ship', 'skip', 'sort', 'store',
+  'support', 'tag', 'test', 'update', 'use', 'validate', 'verify', 'wire',
+  'write', 'rewrite'
+];
+
+function actionVerbRoot(token) {
+  let t = String(token || '').toLowerCase();
+  if (t.length > 4 && (t.endsWith('ies') || t.endsWith('ied'))) t = `${t.slice(0, -3)}y`;
+  else if (t.length > 5 && t.endsWith('ing')) t = t.slice(0, -3);
+  else if (t.length > 4 && t.endsWith('ed')) t = t.slice(0, -2);
+  if (t.length > 3 && t.endsWith('s') && !t.endsWith('ss')) t = t.slice(0, -1);
+  if (t.length >= 3 && t.endsWith('e')) t = t.slice(0, -1);
+  if (t.length > 3 && t.endsWith('y')) t = `${t.slice(0, -1)}i`;
+  return t;
+}
+
+const ACTION_VERB_ROOTS = new Set(ACTION_VERB_BASES.map(actionVerbRoot));
+
+function isDescriptiveHumanLine(line) {
+  const trimmed = String(line || '').trim().replace(/^(?:[-*+]\s+)/, '');
+  const match = trimmed.match(/^([^:]{1,60}):/);
+  if (!match) return false;
+  const label = match[1].replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  return DESCRIPTIVE_HUMAN_LABELS.has(label);
+}
+
+function conflictTokens(text) {
+  const stop = new Set(['the', 'a', 'an', 'of', 'to', 'in', 'is', 'are', 'be', 'all', 'every', 'each', 'and', 'or', 'for', 'on', 'with', 'as', 'at', 'by', 'it', 'its', 'this', 'that']);
+  const tokens = new Set();
+  for (const raw of String(text || '').toLowerCase().match(/[a-z]+/g) || []) {
+    let token = raw;
+    if (token.length > 3 && token.endsWith('s') && !token.endsWith('ss')) token = token.slice(0, -1);
+    if (token.length >= 3 && !stop.has(token) && !GENERIC_DOCUMENT_TOKENS.has(token)) tokens.add(token);
+  }
+  return tokens;
+}
+
+// Spec 00149 AC1-AC4: an Area 1 prohibition (out of scope / forbidden /
+// must not ...) contradicted by an affirmative Area 2 step is a conflict
+// defect; Area 2 is normative on conflict, but the divergence itself fails
+// authoring validation instead of passing silently. A negated Area 2 step
+// restating the prohibition is compliance, not a conflict.
+// Descriptive human-area labels (Goal, Why, User-visible change, Scope)
+// describe intent and state, not prohibitions, and overlap must include a
+// shared action verb so incidental file-path/config vocabulary alone never
+// looks like a contradiction.
+function areaConflictFindings(body1, body2) {
+  const errors = [];
+  const prohibitionLines = String(body1 || '').split('\n')
+    .filter((line) => !isDescriptiveHumanLine(line))
+    .filter((line) => /\b(?:out of scope|forbidden|must not|shall not|never|do not)\b/i.test(line));
+  if (!prohibitionLines.length) return errors;
+  const stepLines = [...String(body2 || '').matchAll(/^\s*\d+\.\s+(.+)$/gm)].map((m) => m[1]);
+  for (const line of prohibitionLines) {
+    const prohibited = conflictTokens(line);
+    for (const step of stepLines) {
+      if (/\b(?:do not|must not|shall not|never|not)\b/i.test(step)) continue;
+      const stepTokens = conflictTokens(step);
+      const overlap = [...prohibited].filter((token) => stepTokens.has(token));
+      const sharedAction = overlap.some((token) => ACTION_VERB_ROOTS.has(actionVerbRoot(token)));
+      if (overlap.length >= 3 && sharedAction) {
+        errors.push({
+          code: 'area-conflict',
+          message: `Area 1/Area 2 conflict: Area 2 step "${step.trim()}" contradicts the Area 1 prohibition "${line.trim()}" (conflict). Area 2 is normative on conflict, and the conflict is a specification defect.`,
+        });
+        return errors;
+      }
+    }
+  }
+  return errors;
+}
+
+function canonicalFindingsFromSplit(split, mode) {
+  const errors = [...split.findings];
+  if (split.blocking) return errors;
+  if (mode !== 'authoring') return errors;
+
+  const body1 = split.humanBody;
+  const body2 = split.planBody;
+
+  if (!body1.trim() || sectionIsPlaceholder(body1)) {
+    errors.push({
+      code: 'area1-empty',
+      message: 'The human prose area after the H1 must not be empty of required content: plain human prose covering goal, why, user-visible change, scope, out of scope, and human-owned decisions.',
+    });
+  } else {
+    const topics = [
+      ['goal', /\b(?:goal|objective)\b/i],
+      ['why', /\bwhy\b/i],
+      ['user-visible change', /user-visible/i],
+      ['scope', /\bscope\b/i],
+      ['out of scope', /out of scope/i],
+      ['human-owned decisions', /human-owned decisions/i],
+    ];
+    const missingTopics = topics.filter(([, re]) => !re.test(body1)).map(([label]) => label);
+    if (missingTopics.length) {
+      errors.push({
+        code: 'area1-content',
+        message: `The human prose area must cover goal, why, user-visible change, scope, out of scope, and human-owned decisions (missing: ${missingTopics.join(', ')}).`,
+      });
+    }
+  }
+
+  if (/^- AC\d+:/m.test(body1)) {
+    errors.push({
+      code: 'single-source',
+      message: 'The human prose area duplicates normative acceptance criteria: the single-source rule keeps EARS acceptance criteria only in the Implementation Plan area (duplicated normative list in the human area).',
+    });
+  }
+
+  if (!body2.trim() || sectionIsPlaceholder(body2)) {
+    errors.push({
+      code: 'area2-empty',
+      message: 'The Implementation Plan area must not be empty of required content: ordered steps with Done when: gates, exact files and symbols, EARS acceptance criteria, invariants and edge cases, negative scenarios, and exact validation commands.',
+    });
+  } else {
+    if (!/^\s*\d+\.\s+\S/m.test(body2)) {
+      errors.push({ code: 'area2-steps', message: 'The Implementation Plan must include ordered steps for the implementing agent.' });
+    }
+    if (!/Done when:/.test(body2)) {
+      errors.push({ code: 'area2-done-when', message: 'The Implementation Plan must include ordered steps with Done when: gates.' });
+    }
+    if (!/[\w./-]+\.(?:cjs|md|json)\b/.test(body2)) {
+      errors.push({ code: 'area2-files', message: 'The Implementation Plan must name exact files and symbols.' });
+    }
+    if (!/^- AC\d+:\s+.*\bshall\b/im.test(body2)) {
+      errors.push({ code: 'area2-acceptance-criteria', message: 'The Implementation Plan must carry the EARS acceptance criteria, single-sourced in the plan area.' });
+    }
+    if (!/invariants/i.test(body2)) {
+      errors.push({ code: 'area2-invariants', message: 'The Implementation Plan must cover invariants and edge cases.' });
+    }
+    if (!/negative/i.test(body2)) {
+      errors.push({ code: 'area2-negative', message: 'The Implementation Plan must cover negative scenarios.' });
+    }
+    if (!/(?:validate_spec\.cjs[^\n]*--mode=authoring|node\s+\S*validate_spec\.cjs|--mode=authoring)/.test(body2)) {
+      errors.push({ code: 'area2-validation', message: 'The Implementation Plan must include exact validation commands (for example `node skills/sdw-spec/scripts/validate_spec.cjs --mode=authoring <spec>`).' });
+    }
+  }
+
+  errors.push(...areaConflictFindings(body1, body2));
+  return errors;
+}
+
+function dualLayerFindings(text, mode) {
+  const split = splitCanonical(text);
+  return { format: 'canonical', errors: canonicalFindingsFromSplit(split, mode) };
+}
+
 function validate(text, options) {
   const mode = (options && options.mode) || 'authoring';
   const errors = [];
   const warnings = [];
   const normalizedText = String(text || '').replace(/\r\n?/g, '\n');
+  const split = splitCanonical(normalizedText);
+  const planText = split.planBody;
 
-  const fm = frontmatter(normalizedText);
+  const fm = split.fm;
   if (!fm) {
     errors.push({ code: 'frontmatter-missing', message: 'Required YAML frontmatter is missing.' });
   } else {
@@ -428,15 +865,23 @@ function validate(text, options) {
     if (!['local', 'github', 'azure-devops'].includes(fm.source)) {
       errors.push({ code: 'source', message: 'source must be local, github, or azure-devops.' });
     }
-    if (['github', 'azure-devops'].includes(fm.source) && !/^### Prior Work Sweep\s*$/m.test(normalizedText)) {
-      errors.push({ code: 'prior-work', message: 'Tracker specifications require ### Prior Work Sweep.' });
+    if (['github', 'azure-devops'].includes(fm.source) && !/^### Prior Work Sweep\s*$/m.test(planText)) {
+      errors.push({ code: 'prior-work', message: 'Tracker specifications require ### Prior Work Sweep inside the Implementation Plan area.' });
     }
     // Spec 00105 AC1: applicable imported specs carry an Invariants & Edge
     // Cases section in authoring mode; compat mode, local specs, frozen
     // approved/implemented specs, and non-applicable specs stay outside.
-    if (mode === 'authoring' && invariantsApplicable(normalizedText, fm)) {
-      errors.push(...invariantsFindings(normalizedText));
-      warnings.push(...invariantsWarnings(normalizedText));
+    if (mode === 'authoring' && invariantsApplicable(normalizedText, fm, split.humanBody)) {
+      errors.push(...invariantsFindings(planText));
+      warnings.push(...invariantsWarnings(planText));
+    }
+    // Spec 00420 AC1/AC2 + 00430: risk traceability for tracker drafts
+    // regardless of NS<n>/INV<n> labeling; frozen specs stay valid.
+    if (mode === 'authoring') {
+      const riskBullets = parseRiskBullets(normalizedText);
+      if (riskTraceabilityApplicable(fm, riskBullets)) {
+        errors.push(...riskTraceabilityFindings(normalizedText));
+      }
     }
     // Spec 00080 AC11: the optional tracker coordinates are validated only when
     // present; absent keys stay valid for same-repository and local specs.
@@ -446,7 +891,7 @@ function validate(text, options) {
     if (fm.sourceRepo !== undefined && fm.sourceRepo !== '' && !/^[^\s#/?]+\/[^\s#/?]+$/.test(fm.sourceRepo)) {
       errors.push({ code: 'sourceRepo', message: 'sourceRepo must be the owner/repo form.' });
     }
-    // AC3: an unknown priority is rejected; absent is valid and reads as medium.
+    // AC3: an unknown priority is rejected; absent is valid and reads as mid.
     if (fm.priority !== undefined && fm.priority !== '' && !SPEC_PRIORITIES.includes(fm.priority)) {
       errors.push({ code: 'priority', message: `priority must be one of: ${SPEC_PRIORITIES.join(', ')}.` });
     }
@@ -456,10 +901,15 @@ function validate(text, options) {
     }
   }
 
-  for (const heading of ['## Description', '## Acceptance Criteria']) {
-    if (!normalizedText.includes(heading)) {
-      errors.push({ code: 'section', message: `Required section is missing: ${heading}` });
-    }
+  // Spec 00166: one canonical format only. Missing or retired markers fail
+  // closed in canonicalFindingsFromSplit; there is no single-layer fallback.
+  const canonicalErrors = canonicalFindingsFromSplit(split, mode);
+  errors.push(...canonicalErrors);
+
+  // Spec 00141 AC2: authoring-mode Memory Reconciliation gate, scoped by
+  // memoryReconciliationApplicable (tracker, canonical, still authoring).
+  if (mode === 'authoring' && memoryReconciliationApplicable(fm, !split.blocking)) {
+    errors.push(...memoryReconciliationFindings(planText));
   }
 
   const rows = [...normalizedText.matchAll(/^- (AC([1-9][0-9]*)):\s*(.+)$/gm)];
@@ -484,14 +934,23 @@ function validate(text, options) {
     }
   });
 
-  const description = normalizedDescription(normalizedText);
+  const description = split.humanBody || normalizedDescription(normalizedText);
   const modification = (options && options.modification) || /\b(?:modify|modification|bug\s*fix|bugfix|existing\s+(?:feature|workflow|behavior)|refactor|upgrade)\b/i.test(description);
   if (modification && !/^### Design Intent\s*$/m.test(normalizedText)) {
     errors.push({ code: 'design-intent', message: 'Modification specifications require ### Design Intent.' });
   }
 
-  const closure = closureFindings(normalizedText);
-  const readiness = readinessFindings(normalizedText);
+  // Canonical specs carry the closure/readiness sections inside the
+  // Implementation Plan area only when retained (scaffolds do); absent
+  // headings are governed by the per-area checks instead.
+  let closure = { errors: [], warnings: [] };
+  let readiness = { errors: [], warnings: [] };
+  if (headingPresent(planText, '## Out of Scope') || headingPresent(planText, '## Assumptions & Open Questions')) {
+    closure = closureFindings(planText);
+  }
+  if (headingPresent(planText, '## Definition of Ready (DoR)') || headingPresent(planText, '## Validation & Observation Notes')) {
+    readiness = readinessFindings(planText);
+  }
 
   if (mode === 'authoring') {
     errors.push(...closure.errors, ...readiness.errors);
@@ -504,6 +963,7 @@ function validate(text, options) {
   return {
     ok: errors.length === 0,
     mode,
+    format: 'canonical',
     errors,
     warnings,
     acceptanceCriteria: rows.map((row) => row[1])
@@ -556,6 +1016,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+  PLAN_HEADING,
+  REWRITE_INSTRUCTION,
+  splitCanonical,
+  dualLayerFindings,
   EARS_PATTERNS,
   SPEC_STATUSES,
   SPEC_PRIORITIES,
@@ -568,6 +1032,8 @@ module.exports = {
   parseSpecFilename,
   isSpecFilename,
   earsViolation,
+  parseRiskBullets,
+  riskTraceabilityFindings,
   validate,
   validateFile,
   parseArgs,

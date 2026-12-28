@@ -19,6 +19,23 @@ interface ScmProvider {
   queryWorkItems(query: Record<string, any>): Promise<NormalizedWorkItem[]>;
 
   /**
+   * Creates a remote issue/work item for the shared two-layer issue body and
+   * returns the created item coordinates ({ id, title, url, state }); the
+   * caller normalizes the result. Supported only by github/ado providers;
+   * disabled (`none`) and unsupported providers are refused before any call.
+   */
+  createWorkItem(options: {
+    title: string;
+    body: string;
+    labels?: string[];
+    label?: string;
+    type?: string;
+    repo?: string;
+    organization?: string;
+    project?: string;
+  }): Promise<{ id: string; title: string; url: string; state: string }>;
+
+  /**
    * Reports whether the provider can block on native pull-request check watch
    * instead of caller-side timer polling. Defaults to false.
    */
@@ -67,6 +84,12 @@ All provider implementations must return items normalized to this canonical stru
 
 `invariantsTouched` and `knownConsumers` are optional retro hints (spec 00105 AC5). Providers ordinarily omit them; when present on the fetched item, in the retro candidate JSON handed to `sdw-spec import --candidate <path>`, or passed as repeatable `--invariants-touched` / `--known-consumers` flags, import lifts them verbatim into the `## Invariants & Edge Cases` section.
 
+### 2.0 Create Operation (`createWorkItem` / `sdw-spec issue create`)
+
+`sdw-spec issue create` creates a remote SCM issue only, through the provider's `createWorkItem({ title, body, ... })`. The body reuses the shared two-layer specification format (the full title as the first H1, human prose directly below it, and `## Implementation Plan` for the implementing agent) and passes authoring validation before any provider call; `NormalizedWorkItem`-style coordinates (`id`, `title`, `url`, `state`) are returned to the router, which reports the issue URL. No local specification, registry row, or working-tree change is written. Provider resolution refuses `none` and unsupported providers; a provider failure surfaces the error instead of falling back. During an active sdw-run or sdw-batch the router defaults authoring here when SCM is configured and authenticated, and falls back to a local specification with a notice naming the reason when SCM is unconfigured (disabled `none`), unsupported, CLI-missing, or unauthenticated, without starting an interactive login.
+
+Priority is optional on issue creation: a structured `priority` value or a `**Priority:** <level>` marker in the human area is validated against the closed levels `low`, `mid`, `high`, and `urgent` before any provider call, naming all four levels on failure. A supplied priority renders or preserves the `**Priority:**` marker; an omitted priority leaves the marker absent. On import, a valid marker persists as the specification frontmatter `priority`.
+
 ### 2.1 Persisted Specification Coordinates (spec 00080)
 
 When `sdw-spec import` writes a specification from a tracker item, it persists the provider coordinates in the spec frontmatter so the closing reference is a pure function of persisted values:
@@ -80,6 +103,8 @@ When `sdw-spec import` writes a specification from a tracker item, it persists t
 | `sourceUrl` | absolute URL | Canonical item URL returned by the provider. |
 
 The validator checks `sourceIssue` and `sourceRepo` only when present: a non-integer `sourceIssue` or a `sourceRepo` outside `owner/repo` is rejected with an error naming the offending key. Specs that omit these keys stay valid.
+
+Provider item ids are provider-assigned positive integers. `sdw-spec import` treats `(source, sourceIssue)` as the specification identity: the same item imported again reuses or refuses the existing file, while equal numeric ids from different providers remain distinct. Imported prefixes are derived deterministically from `(source, provider id)` as defined in [`spec_standard.md`](spec_standard.md) section 2, widened past five digits when needed; prefix alone is never identity, and a pre-existing duplicate-prefix collision fails closed with `DuplicatePrefixCollisionError`.
 
 `sdw-ship-pr` renders the closing reference from these keys: `github` with `sourceRepo` → `Closes <sourceRepo>#<sourceIssue>`; `github` without `sourceRepo` → `Closes #<sourceIssue|id>`; `azure-devops` → `Fixes AB#<sourceIssue|id>`. A tracker specification that resolves no closing reference fails the `closing-reference` pre-PR gate (see `sdw-ship-pr/references/ship_protocol.md` §1.4).
 

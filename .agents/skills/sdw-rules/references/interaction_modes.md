@@ -20,12 +20,14 @@ The protocol must be understandable by the least capable model in the least capa
 | # | Situation | Default behavior |
 |---|---|---|
 | 1 | **Read-only inquiry** — question, analysis, opinion, review, explanation, investigation | Read/search freely; **no confirmation**; write nothing. |
-| 2 | **Explicit, clear, non-destructive action** — imperative order naming the target and the change | Execute. No plan prompt. |
+| 2 | **Explicit, clear, non-destructive action** — imperative order explicitly naming the target and the change (e.g., a single-target edit outside an issue/spec-scoping flow) | Execute. No plan prompt or unnecessary questionnaire. |
 | 3 | **Destructive or irreversible action** — delete, move, overwrite, bulk edit, publish, force-push, reset | **Confirm first**, unless the user explicitly ordered that exact action. |
 | 4 | **Ambiguous, underspecified, or opinion request** — "can you improve…", "what about…", "make it better" | Investigate read-only → present a plan → **wait for explicit confirmation** → execute. |
 | 5 | **Invoked skill or command with a clear contract** — `/sdw-spec new`, `sdw-run run`, a documented CLI | Follow the skill's own instructions **unattended**. Do not re-ask what the skill already defines. Stop only on an uncovered destructive step or a decision gap the skill does not resolve. |
 
 If two rows apply, the safer row wins: destructive + explicit → confirm; ambiguous + non-destructive → plan.
+
+**Context persistence & repository file mutation:** A conversation that starts in read-only, investigation, issue-creation, or spec-authoring mode stays non-mutating for repository files until the user explicitly changes modes. Follow-up prompts that describe desired repository changes during such a conversation are requirement descriptions, not direct edit orders: update only the issue or spec, or ask for confirmation before modifying any repository file. Modifying repository files requires one of: (a) explicit authorization to edit the named file directly, (b) an explicit `sdw-run` spec order, or (c) confirmed `sdw-yolo` workflow-skip consent.
 
 ---
 
@@ -60,7 +62,7 @@ No plan is needed for a confirmed read-only answer; the answer itself is the del
 
 - **Yes:** an explicit affirmative that selects an option — "yes", "go", "do A", "approved".
 - **No / negotiate:** "not B", "do A but skip step 2", "wait" → narrow the scope and re-confirm.
-- **Not confirmation:** silence, an emoji alone, "ok" after an unrelated message, a thumbs-up on a question that offered multiple options, or the user continuing to ask questions.
+- **Not confirmation:** silence, an emoji alone, "ok" after an unrelated message, a thumbs-up on a question that offered multiple options, the user continuing to ask questions, or describing desired repository behavior during an investigation, issue-creation, or spec-authoring conversation without explicitly ordering direct file edits, `sdw-run`, or confirmed `sdw-yolo`.
 - **Expiration:** confirmation covers exactly the plan shown. Any new file, target, or destructive step requires a new confirmation.
 - **Explicit order beats the plan:** if the user already said "delete X", do not ask again for X; confirm only the parts they did not state.
 
@@ -121,6 +123,7 @@ Some skills are designed to run almost fully unattended (`sdw-run` runs, batch q
 
 - "It's small and safe" → still not authorized.
 - "The spec exists / was approved" → a spec is a document, not an order.
+- "The user described what the repo should do next" (during investigation, issue creation, or spec authoring) → requirement description, not an implementation order; update only the issue/spec or ask for confirmation before modifying repository files.
 - "The user probably wants…" → ask.
 - "I'll do it and mention it afterwards" → no.
 - A plan presented **after** the changes is not a plan; it is a report of unauthorized work.
@@ -131,6 +134,8 @@ Some skills are designed to run almost fully unattended (`sdw-run` runs, batch q
 ## 11. Worked examples
 
 **Ambiguous (plan + confirm).** User: "the dry-run feels wrong." → Investigate read-only, find that `--dry-run` executes the pipeline in one path. Plan: A) make it plan-only, B) add `--sandbox` for real isolated execution. Recommend A+B. Ask. Change nothing until approved.
+
+**Issue-scoping / requirement description (do not edit repo files).** After asking to create an issue, User: "all skills have to be routed; map each skill and add it to the router." → Treat this as issue/spec refinement, not a direct edit order. Update only the issue or spec, or ask whether to track it there vs. authorize direct file edits, `sdw-run`, or confirmed `sdw-yolo`. Do not modify repository files until explicitly authorized.
 
 **Explicit (execute).** User: "rename `--dry-run`'s help text to 'Print the execution plan'." → Edit that line, run the tests, report. No plan prompt.
 

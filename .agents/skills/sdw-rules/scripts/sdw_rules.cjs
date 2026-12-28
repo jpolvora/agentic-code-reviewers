@@ -8,6 +8,18 @@ function normalizePath(p) {
   return String(p || '').replace(/\\/g, '/');
 }
 
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value == null ? '' : value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function findProjectRoot(startDir) {
   let curr = path.resolve(startDir || process.cwd());
   while (true) {
@@ -83,7 +95,13 @@ function parseArgs(args) {
  */
 function cmdDoctor(options) {
   const root = path.resolve(options.root || findProjectRoot());
-  const skillsDir = path.join(root, 'skills');
+  // Canonical skills/ wins when present (upstream repo); a fresh skeleton
+  // provisions skills only vendored under .agents/skills/, so fall back there.
+  const canonicalSkillsDir = path.join(root, 'skills');
+  const consumerSkillsDir = path.join(root, '.agents', 'skills');
+  const skillsDir = fs.existsSync(canonicalSkillsDir)
+    ? canonicalSkillsDir
+    : (fs.existsSync(consumerSkillsDir) ? consumerSkillsDir : canonicalSkillsDir);
   const violations = [];
   const checkedSkills = [];
 
@@ -136,7 +154,20 @@ function cmdDoctor(options) {
       });
     }
 
-    // 3. Every skill except sdw-rules must reference the shared rules skill.
+    // 3. Product-skill purity: no root harness document tokens in SKILL.md prose.
+    const harnessDocRe = /\b(AGENTS|README|GLOSSARY|FEATURES)\.md\b/gi;
+    lines.forEach((lineText, idx) => {
+      for (const match of String(lineText).matchAll(harnessDocRe)) {
+        violations.push({
+          skill: skillName,
+          rule: 'harness_document_reference',
+          line: idx + 1,
+          message: `SKILL.md in "${skillName}" (skills/${skillName}/SKILL.md) at line ${idx + 1} references root harness document "${match[0]}"`
+        });
+      }
+    });
+
+    // 4. Every skill except sdw-rules must reference the shared rules skill.
     if (skillName !== 'sdw-rules') {
       if (/sdw-rules/i.test(content)) {
         skillInfo.referencesRules = true;
@@ -165,6 +196,215 @@ function cmdDoctor(options) {
     summary: passed
       ? `sdw-rules doctor passed: ${checkedSkills.length} skills verified with 0 violations.`
       : `sdw-rules doctor failed: ${violations.length} violations found across ${checkedSkills.length} skills.`
+  };
+}
+
+/**
+ * Subcommand: audit-skills (spec 00399)
+ * Deterministic per-skill inventory (SKILL.md, references/, templates/,
+ * scripts/) with size/verbosity metrics, a pass/fail verdict against the
+ * budgets below, semantic-duplication findings with line ranges and a
+ * canonical-owner candidate, and the explicit-step rubric for weaker-model
+ * adherence. Canonical owners, allowlisted repeats, and the rubric rationale
+ * live in references/skill_source_of_truth.md.
+ */
+const SKILL_AUDIT_BUDGETS = {
+  skillMdMaxLines: 120,
+  rulesSkillMdMaxLines: 80,
+  skillMdMaxBytes: 32768,
+  skillMdMaxWords: 4000,
+  duplicateMinChars: 80,
+  duplicateMinWords: 8
+};
+
+// Intentional repeats: matched against the normalized line. The version
+// directive is required by scripts/verify_skills.cjs in every SKILL.md, so
+// it is kept at each point of use; the dispatch-model sentence is a
+// high-stakes checklist weaker models must see where they act.
+const SKILL_AUDIT_ALLOWLIST = [
+  {
+    id: 'tier1-version-directive',
+    match: 'read version from package.json',
+    canonicalOwner: 'skills/sdw-rules/SKILL.md',
+    action: 'keep-intentionally',
+    reason: 'Tier 1 authoring standard requires the version directive in every SKILL.md (enforced by scripts/verify_skills.cjs); repeated at point of use, not drift.'
+  },
+  {
+    id: 'dispatch-model-envelope',
+    match: 'honor the resolved model passed in the dispatch envelope',
+    canonicalOwner: 'skills/sdw-rules/SKILL.md',
+    action: 'keep-intentionally',
+    reason: 'High-stakes dispatch checklist repeated at each point of use so weaker models do not skip model resolution; wording must stay identical.'
+  }
+];
+
+// sdw-verify is LLM-driven by contract (its SKILL.md: no mandatory
+// deterministic probe scripts); exact commands are replaced by the explicit
+// approval/probe steps. Recorded here so the exemption is auditable, not silent.
+const SKILL_AUDIT_COMMAND_EXEMPT = {
+  'sdw-verify': 'LLM-driven skill with no mandatory deterministic scripts by contract; ordered approval and probe steps are the exact commands.'
+};
+
+function collectSkillFiles(dir, predicate) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...collectSkillFiles(full, predicate));
+    else if (entry.isFile() && predicate(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+function skillFileMetrics(absPath, root) {
+  const content = fs.readFileSync(absPath, 'utf8');
+  return {
+    file: normalizePath(path.relative(root, absPath)),
+    lines: content.split(/\r?\n/).length,
+    bytes: Buffer.byteLength(content, 'utf8'),
+    words: (content.match(/\S+/g) || []).length
+  };
+}
+
+function normalizeSkillLine(line) {
+  return String(line || '')
+    .trim()
+    .replace(/^[-*#>\d.)\s]+/, '')
+    .replace(/[`*_]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function explicitStepRubric(content, skillName) {
+  const exempt = SKILL_AUDIT_COMMAND_EXEMPT[skillName] || null;
+  const rubric = {
+    intent: /^description:\s*\S+/m.test(content),
+    orderedSteps: /^\s*\d+[.)]\s+/m.test(content) || /^#{1,4}\s+Step\s+\d+/im.test(content) || /##\s*Steps/i.test(content),
+    doneWhen: /Done when:/i.test(content),
+    exactCommands: exempt ? true : (/`(?:node|npm)\s[^`]+`/.test(content) || /^\s*node\s+\S+\.cjs/m.test(content) || /scripts\/[\w./-]+\.cjs/.test(content)),
+    prohibitions: /\b(never|must not|do not|forbidden|prohibited)\b/i.test(content),
+    negativeScenarios: /\b(negative|failure|fail|fails|failed|stop|halt|error|missing|invalid|timeout|unreadable|blocked|declin\w*)\b/i.test(content)
+  };
+  if (exempt) rubric.exactCommandsExemption = exempt;
+  rubric.missing = Object.keys(rubric).filter(k => k !== 'missing' && k !== 'exactCommandsExemption' && rubric[k] !== true);
+  return rubric;
+}
+
+function cmdAuditSkills(options) {
+  const root = path.resolve((options && options.root) || findProjectRoot());
+  const canonicalSkillsDir = path.join(root, 'skills');
+  const consumerSkillsDir = path.join(root, '.agents', 'skills');
+  const skillsDir = fs.existsSync(canonicalSkillsDir) ? canonicalSkillsDir
+    : (fs.existsSync(consumerSkillsDir) ? consumerSkillsDir : canonicalSkillsDir);
+  const budgets = SKILL_AUDIT_BUDGETS;
+  const violations = [];
+  const skills = [];
+  const lineIndex = new Map(); // normalized line -> [{file,line,skill}]
+
+  if (!fs.existsSync(skillsDir)) {
+    return { passed: false, budgets, skills: [], duplicates: [], violations: [{ skill: 'skills', rule: 'dir_exists', message: 'skills directory does not exist' }], summary: 'skill audit failed: skills directory does not exist.' };
+  }
+
+  const skillNames = fs.readdirSync(skillsDir, { withFileTypes: true })
+    .filter(e => e.isDirectory()).map(e => e.name).sort();
+
+  for (const skillName of skillNames) {
+    const skillDir = path.join(skillsDir, skillName);
+    const skillMdPath = path.join(skillDir, 'SKILL.md');
+    const groups = {};
+    for (const kind of ['references', 'templates', 'scripts']) {
+      const files = collectSkillFiles(path.join(skillDir, kind), () => true);
+      const ms = files.map(f => skillFileMetrics(f, root));
+      groups[kind] = {
+        files: ms.length,
+        lines: ms.reduce((s, m) => s + m.lines, 0),
+        bytes: ms.reduce((s, m) => s + m.bytes, 0),
+        words: ms.reduce((s, m) => s + m.words, 0)
+      };
+    }
+    if (!fs.existsSync(skillMdPath)) {
+      violations.push({ skill: skillName, rule: 'skill_md_exists', message: `Missing SKILL.md in ${skillName}` });
+      skills.push({ name: skillName, skillMd: null, groups, totals: { files: 0, lines: 0, bytes: 0, words: 0 }, rubric: null, verdict: 'fail' });
+      continue;
+    }
+    const content = fs.readFileSync(skillMdPath, 'utf8');
+    const skillMd = skillFileMetrics(skillMdPath, root);
+    const maxLines = skillName === 'sdw-rules' ? budgets.rulesSkillMdMaxLines : budgets.skillMdMaxLines;
+    if (skillMd.lines > maxLines) violations.push({ skill: skillName, rule: 'skill_md_budget_exceeded', message: `SKILL.md in "${skillName}" is ${skillMd.lines} lines (budget ${maxLines})` });
+    if (skillMd.bytes > budgets.skillMdMaxBytes) violations.push({ skill: skillName, rule: 'skill_md_budget_exceeded', message: `SKILL.md in "${skillName}" is ${skillMd.bytes} bytes (budget ${budgets.skillMdMaxBytes})` });
+    if (skillMd.words > budgets.skillMdMaxWords) violations.push({ skill: skillName, rule: 'skill_md_budget_exceeded', message: `SKILL.md in "${skillName}" is ${skillMd.words} words (budget ${budgets.skillMdMaxWords})` });
+
+    const rubric = explicitStepRubric(content, skillName);
+    if (rubric.missing.length > 0) {
+      violations.push({ skill: skillName, rule: 'explicit_step_missing', message: `SKILL.md in "${skillName}" is missing explicit-step rubric item(s): ${rubric.missing.join(', ')}` });
+    }
+
+    // Index instruction prose for cross-skill duplication (SKILL.md + refs + templates).
+    const proseFiles = [skillMdPath,
+      ...collectSkillFiles(path.join(skillDir, 'references'), n => n.endsWith('.md')),
+      ...collectSkillFiles(path.join(skillDir, 'templates'), n => n.endsWith('.md'))];
+    for (const abs of proseFiles) {
+      const rel = normalizePath(path.relative(root, abs));
+      fs.readFileSync(abs, 'utf8').split(/\r?\n/).forEach((lineText, idx) => {
+        const norm = normalizeSkillLine(lineText);
+        if (norm.length >= budgets.duplicateMinChars && norm.split(' ').length >= budgets.duplicateMinWords) {
+          if (!lineIndex.has(norm)) lineIndex.set(norm, []);
+          lineIndex.get(norm).push({ file: rel, line: idx + 1, skill: skillName });
+        }
+      });
+    }
+
+    const totals = {
+      files: 1 + groups.references.files + groups.templates.files + groups.scripts.files,
+      lines: skillMd.lines + groups.references.lines + groups.templates.lines + groups.scripts.lines,
+      bytes: skillMd.bytes + groups.references.bytes + groups.templates.bytes + groups.scripts.bytes,
+      words: skillMd.words + groups.references.words + groups.templates.words + groups.scripts.words
+    };
+    skills.push({ name: skillName, skillMd, groups, totals, rubric, verdict: 'pending' });
+  }
+
+  const duplicates = [];
+  for (const [norm, locations] of [...lineIndex.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    const ownerSkills = new Set(locations.map(l => l.skill));
+    if (ownerSkills.size < 2) continue;
+    const allow = SKILL_AUDIT_ALLOWLIST.find(a => norm.includes(a.match));
+    const sdwRulesLoc = locations.find(l => l.skill === 'sdw-rules');
+    const canonicalOwnerCandidate = allow ? allow.canonicalOwner
+      : (sdwRulesLoc ? sdwRulesLoc.file : [...locations].sort((a, b) => (a.file < b.file ? -1 : 1))[0].file);
+    duplicates.push({
+      kind: 'line',
+      text: norm.slice(0, 160),
+      locations: locations.map(({ file, line }) => ({ file, line, lineEnd: line })),
+      canonicalOwnerCandidate,
+      requiredAction: allow ? allow.action : 'deduplicate',
+      ...(allow ? { allowlistId: allow.id, reason: allow.reason } : { reason: 'Long instruction line repeated across skills with no allowlist entry; move to the canonical owner and reference it, or allowlist with a keep-intentionally reason.' })
+    });
+    if (!allow) {
+      violations.push({
+        skill: [...ownerSkills].sort().join(','),
+        rule: 'semantic_duplication',
+        message: `Duplicated instruction line (canonical owner candidate: ${canonicalOwnerCandidate}) at ${locations.map(l => `${l.file}:${l.line}`).join(', ')}: "${norm.slice(0, 80)}..."`
+      });
+    }
+  }
+
+  for (const s of skills) {
+    s.verdict = violations.some(v => v.skill === s.name || String(v.skill).split(',').includes(s.name)) ? 'fail' : 'pass';
+  }
+  const passed = violations.length === 0;
+  return {
+    passed,
+    budgets,
+    skillsCheckedCount: skills.length,
+    skills,
+    duplicates,
+    duplicatesCount: duplicates.length,
+    violationsCount: violations.length,
+    violations,
+    summary: passed
+      ? `skill audit passed: ${skills.length} skills within budgets and explicit-step rubric; ${duplicates.length} allowlisted duplicate group(s), 0 to deduplicate.`
+      : `skill audit failed: ${violations.length} violation(s) across ${skills.length} skills; ${duplicates.filter(d => d.requiredAction === 'deduplicate').length} duplicate group(s) require deduplication.`
   };
 }
 
@@ -242,7 +482,7 @@ function cmdAuditSpec(specPath, options) {
   const fmValue = (key) => {
     if (!fmMatch) return null;
     const m = fmMatch[1].match(new RegExp(`^${key}:\\s*(.*)$`, 'm'));
-    return m ? m[1].trim().replace(/^['"]|['"]$/g, '') : null;
+    return m ? stripMatchingSurroundingQuotes(m[1]) : null;
   };
   const descriptionMatch = content.match(/## Description\s*\n([\s\S]*?)(?=\n## |$)/);
   const acText = [...content.matchAll(/^- AC\d+:.*$/gm)].map((row) => row[0]).join('\n');
@@ -372,7 +612,7 @@ function main() {
   const options = parseArgs(args);
 
   if (!options.subcommand) {
-    console.error('Usage: sdw_rules.cjs <doctor|audit-spec|log-trap> [options]');
+    console.error('Usage: sdw_rules.cjs <doctor|audit-skills|audit-spec|log-trap> [options]');
     process.exit(1);
   }
 
@@ -387,6 +627,21 @@ function main() {
           console.error(`  - [${v.rule}] ${v.skill}: ${v.message}`);
         }
       }
+    }
+    process.exit(result.passed ? 0 : 1);
+  } else if (options.subcommand === 'audit-skills') {
+    const result = cmdAuditSkills(options);
+    if (options.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`[sdw-rules audit-skills] ${result.summary}`);
+      for (const s of result.skills) {
+        if (s.skillMd) console.log(`  ${s.verdict === 'pass' ? '+' : '!'} ${s.name} (SKILL.md: ${s.skillMd.lines} lines, ${s.skillMd.bytes} bytes, ${s.skillMd.words} words; refs ${s.groups.references.files}, templates ${s.groups.templates.files}, scripts ${s.groups.scripts.files})`);
+      }
+      for (const d of result.duplicates) {
+        console.log(`  ~ [${d.requiredAction}] canonical owner candidate: ${d.canonicalOwnerCandidate}; at ${d.locations.map(l => `${l.file}:${l.line}`).join(', ')}`);
+      }
+      for (const v of result.violations) console.error(`  - [${v.rule}] ${v.skill}: ${v.message}`);
     }
     process.exit(result.passed ? 0 : 1);
   } else if (options.subcommand === 'audit-spec') {
@@ -419,16 +674,21 @@ function main() {
     }
     process.exit(result.success ? 0 : 1);
   } else {
-    console.error(`Unknown subcommand "${options.subcommand}". Available: doctor, audit-spec, log-trap`);
+    console.error(`Unknown subcommand "${options.subcommand}". Available: doctor, audit-skills, audit-spec, log-trap`);
     process.exit(1);
   }
 }
 
 module.exports = {
   cmdDoctor,
+  cmdAuditSkills,
   cmdAuditSpec,
   cmdLogTrap,
-  findProjectRoot
+  findProjectRoot,
+  SKILL_AUDIT_BUDGETS,
+  SKILL_AUDIT_ALLOWLIST,
+  explicitStepRubric,
+  normalizeSkillLine
 };
 
 if (require.main === module) {

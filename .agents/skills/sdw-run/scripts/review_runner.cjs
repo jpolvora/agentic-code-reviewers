@@ -82,8 +82,48 @@ function applyAutoFixes(findings, projectRoot) {
   return [];
 }
 
+// Spec 00411 AC4: build the sdw_runner.cjs dispatch command for the
+// reviewer role when enableMultiAgent is true; null (host-native) otherwise.
+function buildReviewerRunnerCommand(options = {}) {
+  const config = options.config || {};
+  if (config.enableMultiAgent !== true) return null;
+  try {
+    const runner = require('./sdw_runner.cjs');
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    const resolvedRole = llmMod && typeof llmMod.resolveRoleConfig === 'function'
+      ? llmMod.resolveRoleConfig(config, 'reviewer', { env: options.env || process.env }) : null;
+    const root = options.projectRoot ? path.resolve(options.projectRoot) : process.cwd();
+    const resolveProjectPath = (raw) => {
+      if (!raw) return null;
+      const expanded = String(raw).replace(/\{projectRoot\}/g, root);
+      return path.isAbsolute(expanded) ? expanded : path.resolve(root, expanded);
+    };
+    const runnerConfig = typeof runner.resolveRunnerConfig === 'function'
+      ? runner.resolveRunnerConfig(options.runner && typeof options.runner === 'object' ? { runner: options.runner } : {}, config, root) : {};
+    return runner.buildDispatchCommand({
+      role: 'reviewer',
+      agent: runner.normalizeAgent(options.agent || (resolvedRole && resolvedRole.agent) || null),
+      model: options.model || (resolvedRole && resolvedRole.model),
+      effort: options.effort || (resolvedRole && resolvedRole.effort),
+      promptFile: options.promptFile,
+      cwd: options.cwd || options.projectRoot || process.cwd(),
+      timeoutMs: options.timeoutMs || (config.implementation && config.implementation.timeoutMs),
+      stateDir: resolveProjectPath(options.stateDir || config.stateDir),
+      evidenceFile: resolveProjectPath(options.evidenceFile || options.evidence || options.artifactFile || options.artifact),
+      pollIntervalMs: runnerConfig.pollIntervalMs,
+      idleTimeoutMs: runnerConfig.idleTimeoutMs,
+      completionGraceMs: runnerConfig.completionGraceMs,
+      killGraceMs: runnerConfig.killGraceMs,
+      maxRetries: runnerConfig.maxRetries
+    });
+  } catch (e) {
+    return null;
+  }
+}
+
 module.exports = {
   getFilesToReview,
   runAutomatedReview,
-  applyAutoFixes
+  applyAutoFixes,
+  buildReviewerRunnerCommand
 };

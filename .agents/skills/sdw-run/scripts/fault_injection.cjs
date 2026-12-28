@@ -23,8 +23,10 @@ replacement, testCommand, and optionally expectTest / timeoutMs.
 Faults are applied only in an isolated copy of --root; the original
 working tree is never mutated, including dirty or untracked files.
 The isolated copy excludes .git, node_modules, and .sdw/state /
-.sdw/sandbox, so a test command that loads an installed dependency
-fails to load in the copy. A module-resolution failure (Cannot find
+.sdw/sandbox, then exposes the project root's node_modules read-only
+through a directory symlink (a junction on Windows) when it exists;
+the link is unlinked before the copy is removed and the original
+node_modules is never written. A module-resolution failure (Cannot find
 module / ERR_MODULE_NOT_FOUND / MODULE_NOT_FOUND), at load or inside a
 test body, is undetected, never detected. Any other file-level
 failure that names the test file, not a test (SyntaxError,
@@ -115,7 +117,12 @@ function extractFailingTests(output) {
     const tap = line.match(/^\s*not ok\s+\d+\s*-\s*(.+)$/i) || line.match(/^\s*not ok\s+(.+)$/i);
     if (tap) { push(tap[1]); continue; }
     const spec = line.match(/^\s*[✖✗×]\s+(.+)$/);
-    if (spec) push(spec[1]);
+    if (spec) {
+      // The spec reporter repeats failures under a "failing tests:" heading;
+      // that heading is output chrome, not a failing test name.
+      const name = spec[1].trim().replace(/\s+\(\d+(?:\.\d+)?\s*m?s\)\s*$/, '').trim();
+      if (!/^failing tests:\s*$/i.test(name)) push(spec[1]);
+    }
   }
   return names;
 }
@@ -196,6 +203,32 @@ function copyRoot(root, workDir) {
   });
 }
 
+function linkNodeModulesReadOnly(root, workDir) {
+  const source = path.resolve(root, 'node_modules');
+  if (!fs.existsSync(source) || !fs.statSync(source).isDirectory()) return false;
+  const target = path.join(workDir, 'node_modules');
+  if (fs.existsSync(target)) return false;
+  try {
+    fs.symlinkSync(source, target, process.platform === 'win32' ? 'junction' : 'dir');
+    return true;
+  } catch (err) {
+    throw failClosed(`isolation failure linking node_modules (${source} -> ${target}): ${err && err.message ? err.message : err} (fail closed, no mutations)`);
+  }
+}
+
+function unlinkNodeModulesLink(isoBase) {
+  if (!isoBase) return;
+  const linkPath = path.join(isoBase, 'work', 'node_modules');
+  // copyRoot excludes node_modules, so this path is only ever the link created
+  // by linkNodeModulesReadOnly. Unlink unconditionally: lstatSync().isSymbolicLink()
+  // is false for Windows junctions, and rmSync would traverse the junction.
+  try {
+    fs.unlinkSync(linkPath);
+  } catch (_) {
+    try { fs.rmdirSync(linkPath); } catch (__) {}
+  }
+}
+
 function removeTree(dir) {
   if (!dir) return;
   try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch (_) {}
@@ -248,6 +281,11 @@ function runOneFault(root, fault, defaultTimeoutMs, options = {}) {
       copyRoot(root, workDir);
     } catch (err) {
       throw failClosed(`invalid fault "${fault.id}": isolation failure copying root: ${err && err.message ? err.message : err}`);
+    }
+    try {
+      linkNodeModulesReadOnly(root, workDir);
+    } catch (err) {
+      throw failClosed(`invalid fault "${fault.id}": ${err && err.message ? err.message : err}`);
     }
     const targetRel = String(fault.file).split('/');
     const isoTarget = path.join(workDir, ...targetRel);
@@ -367,6 +405,7 @@ function runOneFault(root, fault, defaultTimeoutMs, options = {}) {
     base.durationMs = Date.now() - started;
     return base;
   } finally {
+    unlinkNodeModulesLink(isoBase);
     removeTree(isoBase);
   }
 }

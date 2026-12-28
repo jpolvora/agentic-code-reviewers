@@ -4,6 +4,14 @@ const path = require('path');
 const os = require('os');
 const { execSync, spawnSync } = require('child_process');
 
+let emitMonitorErrorEvent = () => false;
+try {
+  const _errorEmitter = require('../../sdw-monitor/scripts/error_event_emitter.cjs');
+  if (_errorEmitter && typeof _errorEmitter.emitErrorEvent === 'function') {
+    emitMonitorErrorEvent = _errorEmitter.emitErrorEvent;
+  }
+} catch {}
+
 // Import SCM provider contract from sdw-spec
 let scmContract;
 try {
@@ -22,6 +30,44 @@ try {
   sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
 } catch (e) {
   sdwConfig = null;
+}
+
+// Spec 00178: shared Step 4 test-gate record evaluator. Follows the existing
+// sibling-skill require pattern used for sdw-run's test_selection module.
+let gateRecord;
+try {
+  gateRecord = require('../../sdw-run/scripts/gate_record.cjs');
+} catch (e) {
+  try {
+    gateRecord = require(path.join(__dirname, '../../sdw-run/scripts/gate_record.cjs'));
+  } catch (err) {
+    gateRecord = null;
+  }
+}
+
+// Spec 00407 AC6/AC7: shared conformance-suite module and product test
+// discovery from sdw-run, so the pre-PR conformance rows evaluate exactly
+// the suites Step 4 and the product test command use.
+let conformanceTests;
+try {
+  conformanceTests = require('../../sdw-run/scripts/conformance_tests.cjs');
+} catch (e) {
+  try {
+    conformanceTests = require(path.join(__dirname, '../../sdw-run/scripts/conformance_tests.cjs'));
+  } catch (err) {
+    conformanceTests = null;
+  }
+}
+
+let testSelection;
+try {
+  testSelection = require('../../sdw-run/scripts/test_selection.cjs');
+} catch (e) {
+  try {
+    testSelection = require(path.join(__dirname, '../../sdw-run/scripts/test_selection.cjs'));
+  } catch (err) {
+    testSelection = null;
+  }
 }
 
 // Constitution path resolution from sdw-project (spec 00089): one shared
@@ -86,6 +132,79 @@ function listBranchFiles(executor, base, head) {
   return out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 100);
 }
 
+function loadSecurityScanner() {
+  try {
+    return require('../../sdw-security-checks/scripts/sdw_security_checks.cjs');
+  } catch (e) {
+    try {
+      return require(path.join(__dirname, '../../sdw-security-checks/scripts/sdw_security_checks.cjs'));
+    } catch (err) {
+      return null;
+    }
+  }
+}
+
+function redactSensitiveText(text) {
+  const scanner = loadSecurityScanner();
+  if (scanner && typeof scanner.redactText === 'function') return scanner.redactText(text);
+  return String(text == null ? '' : text)
+    .replace(/(?<![A-Za-z0-9/._-])\/(?:home|Users)\/[A-Za-z0-9._-]+(?:\/[^\s'"\]]*)?/g, '[REDACTED]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]');
+}
+
+function resolveRepoVisibility({ executor, config = {}, options = {} } = {}) {
+  const explicit = options.visibility || options.repoVisibility
+    || config.visibility || config.repoVisibility;
+  if (explicit) return String(explicit).toLowerCase() === 'public' ? 'public' : 'private';
+  if (options.publicRepo === true || config.publicRepo === true) return 'public';
+  const provider = String(options.scmProvider || config.scmProvider || '').toLowerCase();
+  if ((provider === 'github' || provider === 'none' || provider === '') && typeof executor === 'function') {
+    try {
+      const raw = String(executor('gh repo view --json visibility,isPrivate') || '').trim();
+      if (raw) {
+        const data = JSON.parse(raw);
+        const vis = String(data.visibility || '').toLowerCase();
+        if (vis === 'public' || data.isPrivate === false) return 'public';
+        if (vis === 'private' || data.isPrivate === true) return 'private';
+      }
+    } catch (e) {}
+  }
+  if ((provider === 'ado' || provider === 'azure-devops') && typeof executor === 'function' && options.repo) {
+    try {
+      const raw = String(executor(`az repos show --repository ${options.repo} --query isPrivate -o tsv`) || '').trim().toLowerCase();
+      if (raw === 'false') return 'public';
+      if (raw === 'true') return 'private';
+    } catch (e) {}
+  }
+  return 'private';
+}
+
+function gitRefResolvable(projectRoot, ref) {
+  if (!ref) return false;
+  try {
+    const res = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: projectRoot, encoding: 'utf8', stdio: 'ignore' });
+    return res.status === 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function runShipSecurityGate({ projectRoot, config = {}, options = {}, executor, head, base, prTitle, prBody } = {}) {
+  const scanner = loadSecurityScanner();
+  const visibility = resolveRepoVisibility({ executor, config, options });
+  if (!scanner || typeof scanner.scan !== 'function') {
+    return { exitCode: 2, visibility, findings: [], message: 'Security checks enabled but the sdw-security-checks scanner is unavailable.' };
+  }
+  const branchName = options.branchName || head || null;
+  const canRange = Boolean(base && head && gitRefResolvable(projectRoot, base) && gitRefResolvable(projectRoot, head));
+  const scanOptions = canRange
+    ? { root: projectRoot, base, head, metadata: true, branchName, prTitle: prTitle || null, prBody: prBody || null, visibility }
+    : { root: projectRoot, staged: false, metadata: true, branchName, prTitle: prTitle || null, prBody: prBody || null, visibility, excludeStateDir: true };
+  const result = scanner.scan(scanOptions);
+  return { ...result, visibility: result.visibility || visibility, mode: canRange ? 'range' : 'worktree' };
+}
+
 function getSpecTitle(projectRoot, specSlug) {
   try {
     if (!specSlug) return null;
@@ -102,6 +221,152 @@ function getSpecTitle(projectRoot, specSlug) {
   return null;
 }
 
+// Spec 00175: read the delivery summary source text from a specification's
+// Part 1 prose and Part 2 acceptance criteria, plus split provenance when the
+// child names its parent. Returns null when no readable specification exists.
+function extractSpecSection(content, headingRegex) {
+  const lines = String(content || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const heading = lines[i].match(/^(#{1,6})\s+(.+?)\s*$/);
+    if (!heading || !headingRegex.test(heading[2].trim())) continue;
+    const level = heading[1].length;
+    const body = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      const next = lines[j].match(/^(#{1,6})\s+/);
+      if (next && next[1].length <= level) break;
+      body.push(lines[j]);
+    }
+    return body.join('\n').trim();
+  }
+  return null;
+}
+
+function firstTwoSentences(text) {
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return null;
+  const sentences = normalized.match(/[^.!?]+[.!?]+(?=\s|$)|[^.!?]+$/g) || [normalized];
+  return sentences.slice(0, 2).map((s) => s.trim()).join(' ').trim() || null;
+}
+
+function readSpecDeliverySummary(projectRoot, specSlug) {
+  try {
+    if (!projectRoot || !specSlug) return null;
+    const dir = path.join(projectRoot, '.sdw', 'specs');
+    if (!fs.existsSync(dir)) return null;
+    const normSlug = String(specSlug).replace(/^\d+-/, '');
+    const files = fs.readdirSync(dir)
+      .filter((f) => f === `${specSlug}.md` || f.replace(/^\d+-/, '').replace(/\.md$/, '') === normSlug)
+      .sort();
+    for (const f of files) {
+      const content = fs.readFileSync(path.join(dir, f), 'utf8');
+      const goalSection = extractSpecSection(content, /^goal$/i);
+      const bulletsSection = extractSpecSection(content, /^user-visible changes?$/i);
+      const acSection = extractSpecSection(content, /^acceptance criteria$/i);
+      const acIds = acSection
+        ? [...new Set(acSection.split(/\r?\n/)
+          .map((line) => line.match(/^\s*[-*]\s+\*{0,2}AC\s*(\d+)\b/i))
+          .filter(Boolean)
+          .map((match) => Number(match[1])))]
+          .sort((a, b) => a - b)
+        : [];
+      const parentMatch = content.match(/parent(?:\s+specification)?\s+[`\[]?([0-9][a-z0-9-]*)[`\]]?(?:[^.\n]{0,120}?)\bAC\s*(\d+)\s*[-–—]\s*AC?\s*(\d+)/i);
+      return {
+        goal: goalSection ? firstTwoSentences(goalSection) : null,
+        bullets: bulletsSection
+          ? bulletsSection.split(/\r?\n/)
+            .map((line) => line.match(/^\s*[-*]\s+(.+?)\s*$/))
+            .filter(Boolean)
+            .map((match) => match[1].trim())
+            .slice(0, 5)
+          : [],
+        acceptanceCount: acIds.length,
+        acceptanceIds: acIds,
+        parent: parentMatch
+          ? { specification: parentMatch[1], range: `AC${parentMatch[2]}-AC${parentMatch[3]}` }
+          : null
+      };
+    }
+  } catch (e) {}
+  return null;
+}
+
+function formatAcceptanceCriteria(count, ids) {
+  if (!count || !ids || ids.length === 0) return null;
+  const contiguous = ids.length > 1 && ids.every((id, i) => i === 0 || id === ids[i - 1] + 1);
+  const compact = contiguous
+    ? `AC${ids[0]}-AC${ids[ids.length - 1]}`
+    : ids.map((id) => `AC${id}`).join(', ');
+  return `${count} (${compact})`;
+}
+
+// Spec 00175 AC5: keep the rendered delivery summary within 12 lines and
+// 800 characters so large specifications stay readable. Spec 00179 AC1:
+// bounding must never cut prose mid-sentence, so an oversized line is either
+// cut at its last complete sentence inside the budget or omitted entirely.
+const DELIVERY_SUMMARY_MAX_LINES = 12;
+const DELIVERY_SUMMARY_MAX_CHARS = 800;
+
+// Returns the prefix of `line` that ends at a complete sentence within
+// `maxChars`, or null when no sentence boundary fits. Null tells the caller to
+// drop the line instead of emitting a mid-sentence fragment.
+function truncateDeliveryLine(line, maxChars) {
+  if (line.length <= maxChars) return line;
+  if (maxChars <= 1) return null;
+  const slice = line.slice(0, maxChars);
+  let cut = -1;
+  const sentenceEnd = /[.!?]["')\]]*(?=\s|$)/g;
+  let match;
+  while ((match = sentenceEnd.exec(slice)) !== null) cut = match.index + match[0].length;
+  if (cut <= 0) return null;
+  return slice.slice(0, cut).trimEnd();
+}
+
+function dropBoundedLine(bounded, index) {
+  bounded.splice(index, 1);
+  while (bounded.length > 0 && bounded[bounded.length - 1] === '') bounded.pop();
+  while (bounded.length > 0 && bounded[0] === '') bounded.shift();
+}
+
+function boundDeliverySummaryLines(lines) {
+  const bounded = lines.slice(0, DELIVERY_SUMMARY_MAX_LINES);
+  while (bounded.length > 0 && bounded[bounded.length - 1] === '') bounded.pop();
+  const rendered = () => bounded.join('\n');
+  while (rendered().length > DELIVERY_SUMMARY_MAX_CHARS && bounded.length > 0) {
+    let longest = 0;
+    for (let i = 1; i < bounded.length; i++) {
+      if (bounded[i].length > bounded[longest].length) longest = i;
+    }
+    const overflow = rendered().length - DELIVERY_SUMMARY_MAX_CHARS;
+    const target = bounded[longest].length - overflow;
+    const shortened = truncateDeliveryLine(bounded[longest], Math.max(1, target));
+    // No sentence boundary fits the budget, or the cut made no progress: omit
+    // the whole line rather than leave a mid-sentence fragment behind.
+    if (shortened === null || shortened === bounded[longest]) {
+      dropBoundedLine(bounded, longest);
+      continue;
+    }
+    bounded[longest] = shortened;
+  }
+  return bounded;
+}
+
+function buildDeliverySummaryLines(summary, issueLink) {
+  if (!summary) return [];
+  const blocks = [];
+  if (summary.goal) blocks.push([summary.goal]);
+  if (summary.bullets && summary.bullets.length > 0) {
+    blocks.push(summary.bullets.map((bullet) => `- ${bullet}`));
+  }
+  const meta = [];
+  const acceptance = formatAcceptanceCriteria(summary.acceptanceCount, summary.acceptanceIds);
+  if (acceptance) meta.push(`- Acceptance criteria: ${acceptance}`);
+  if (summary.parent) meta.push(`- Parent: ${summary.parent.specification} (delivered parent ${summary.parent.range})`);
+  const trackerId = issueLink && issueLink.present ? (issueLink.sourceIssue || issueLink.id) : null;
+  if (trackerId) meta.push(`- Tracker item: ${trackerId}`);
+  if (meta.length > 0) blocks.push(meta);
+  return boundDeliverySummaryLines(blocks.flatMap((block, index) => (index === 0 ? block : ['', ...block])));
+}
+
 // Spec 00051: the provider-specific closing keyword is the only SCM syntax the
 // body needs; where it appears is provider-agnostic. Spec 00080: the GitHub form
 // is qualified with the persisted `sourceRepo` when present so cross-repository
@@ -115,10 +380,32 @@ const ISSUE_CLOSING_KEYWORDS = new Map([
 // `Fixes AB#12`, `Resolves #7`, in any letter case.
 const CLOSING_KEYWORD_LINE = /^(Closes|Fixes|Resolves)\s+(?:[^\s#/]+\/[^\s#]+)?\s*(AB)?#\d+\b/i;
 
+// Spec 00137 AC1: the real `gh pr checks --json` bucket values, mapped
+// explicitly in terminal-state detection. `pending` is the only
+// non-terminal bucket; `pass`/`skipping` are terminal passes, `fail` is a
+// terminal failure, and `cancel` is terminal (superseded below, never a pass).
+const GH_CHECK_BUCKETS = new Set(['pass', 'fail', 'pending', 'skipping', 'cancel']);
+const GH_PASS_BUCKETS = new Set(['pass', 'skipping']);
+const GH_FAIL_BUCKETS = new Set(['fail', 'cancel']);
+const GH_PENDING_BUCKETS = new Set(['pending']);
+const GH_TERMINAL_BUCKETS = new Set(['pass', 'fail', 'skipping', 'cancel']);
+
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value == null ? '' : value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function parseFrontmatterValue(frontmatter, key) {
   const match = String(frontmatter || '').match(new RegExp(`^${key}:\\s*(.*)$`, 'm'));
   if (!match) return null;
-  const raw = match[1].trim().replace(/^["']|["']$/g, '');
+  const raw = stripMatchingSurroundingQuotes(match[1]);
   return raw && raw !== 'null' && raw !== '~' ? raw : null;
 }
 
@@ -289,14 +576,413 @@ function buildPrTitle({ explicit, specSlug, specTitle, head, base, commits }) {
   return `feat(${head}): ${first}${suffix}`.slice(0, 120);
 }
 
-function buildPrBody({ explicit, specSlug, specTitle, head, base, commits, files, config, issueLink }) {
+const TURBO_DISCLOSURE = 'Turbo delivery: judge scoring (Step 5) and local code review (Step 7) were skipped by explicit user choice; review is delegated to CI. A Step 8 loop converging with zero review threads is not a passed review.';
+
+function stepSkippedWithReason(state, step) {
+  const stepObj = state && state.steps && state.steps[step];
+  return Boolean(stepObj && stepObj.status === 'skipped' && stepObj.output
+    && String(stepObj.output.reason || '').toLowerCase().includes('turbo'));
+}
+
+function isTurboRunState(state) {
+  if (!state || typeof state !== 'object') return false;
+  if (state.mode === 'turbo') return true;
+  return stepSkippedWithReason(state, 5);
+}
+
+function readRunTurboFlag(projectRoot, runId, specSlug, config) {
+  if (!runId) return false;
+  try {
+    const stateFile = locateStateFile(projectRoot, runId, specSlug, config || {});
+    if (!stateFile) return false;
+    return isTurboRunState(JSON.parse(fs.readFileSync(stateFile, 'utf8')));
+  } catch (e) {
+    return false;
+  }
+}
+
+// Spec 00427: technical run datasheet. Informative only: rendered from run
+// state, batch manifests, and an explicit config allowlist, fail-open with
+// `n/a` when optional data is missing, and never consulted by any gate.
+const DATASHEET_STEP_NAMES = {
+  1: 'derivation', 2: 'refinement', 3: 'dag_generation', 4: 'implementation',
+  5: 'scoring', 6: 'delivery_commit', 7: 'code_review', 8: 'pr_preparation'
+};
+const DATASHEET_ROLES = ['implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
+const DATASHEET_CONFIG_KEYS = [
+  'activeProfile', 'enableTestingFeatures', 'enableMultiAgent', 'scoreMin',
+  'automation.autoShip', 'automation.autoMerge', 'pushDelivery', 'securityChecksEnabled',
+  'useWorktrees', 'enableParallelDAG', 'parallelDagMinAcs', 'turboBatch',
+  'turboGuardrailMaxAcs', 'turboGuardrailMaxTargetFiles', 'strictMode', 'autoResolveGaps',
+  'prePrDiscovery', 'runAllTests', 'requiredBuild', 'implementation.mode',
+  'verification.testScope', 'dag.maxUnits', 'dag.maxAcsPerUnit', 'dag.maxFilesPerUnit',
+  'scmProvider', 'scmCodeReviewEnabled', 'constitution.enabled', 'changelogEnabled',
+  'harness.adapter'
+];
+
+function datasheetText(value, maxLength = 120) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).replace(/\s+/g, ' ').replace(/\|/g, '/').replace(/`/g, '').trim();
+  if (!text) return null;
+  if (/[@]/.test(text) || /:\/\//.test(text) || /\/(home|Users)\//i.test(text)
+    || /[A-Za-z]:\\/.test(text) || /secret|password|passwd|credential|api[-_]?key|access[-_]?token|bearer\s/i.test(text)) return null;
+  return text.length > maxLength ? text.slice(0, maxLength).trimEnd() : text;
+}
+
+function datasheetToken(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  if (typeof value !== 'string') return null;
+  const text = datasheetText(value, 200);
+  if (!text || /\s/.test(text)) return null;
+  return /^[A-Za-z0-9][A-Za-z0-9._\-/#:+]*$/.test(text) ? text : null;
+}
+
+function datasheetConfigValue(config, dotted) {
+  let current = config;
+  for (const part of dotted.split('.')) {
+    if (!current || typeof current !== 'object') return undefined;
+    current = current[part];
+  }
+  return current;
+}
+
+function datasheetTime(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatDatasheetDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return 'n/a';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60000) {
+    const seconds = (ms / 1000).toFixed(1).replace(/\.0$/, '');
+    return seconds === '60' ? '1m 0s' : `${seconds}s`;
+  }
+  let minutes = Math.floor(ms / 60000);
+  let seconds = Math.round((ms % 60000) / 1000);
+  if (seconds === 60) { minutes += 1; seconds = 0; }
+  return `${minutes}m ${seconds}s`;
+}
+
+function datasheetStep(state, step) {
+  if (!state || typeof state !== 'object') return null;
+  const steps = state.steps;
+  if (Array.isArray(steps)) {
+    return steps.find((s) => s && (s.step === step || s.number === step)) || steps[step - 1] || null;
+  }
+  if (steps && typeof steps === 'object') return steps[step] || steps[String(step)] || null;
+  return null;
+}
+
+function datasheetStepSkipReason(step) {
+  if (!step || typeof step !== 'object') return null;
+  const output = step.output && typeof step.output === 'object' ? step.output : {};
+  for (const candidate of [step.skipReason, step.reason, output.skipReason, output.reason]) {
+    const text = datasheetText(candidate, 80);
+    if (text) return text;
+  }
+  return null;
+}
+
+// 00445 AC3: derive a missing step start from persisted run-state
+// evidence in priority order: Step 4 task dispatchedAt (then gate
+// durationMs anchored at completion, then task completedAt), the
+// preceding step's completedAt, then the latest state-file or artifact
+// timestamp at or before this step's completion. Returns null when no
+// usable evidence exists, so the row renders `-`/`n/a` (AC4).
+function datasheetDerivedStepStartMs({ runState, stepNumber, step, completedMs, createdMs, updatedMs, stateFileMtimeMs, projectRoot }) {
+  const atOrBeforeCompletion = (ms) => ms !== null && (completedMs === null || ms <= completedMs);
+  if (stepNumber === 4 && step && typeof step === 'object') {
+    const taskValues = step.tasks && typeof step.tasks === 'object' && !Array.isArray(step.tasks)
+      ? Object.values(step.tasks).filter((task) => task && typeof task === 'object')
+      : [];
+    const dispatched = taskValues
+      .map((task) => datasheetTime(task.dispatchedAt))
+      .filter(atOrBeforeCompletion);
+    if (dispatched.length > 0) return Math.min(...dispatched);
+    if (completedMs !== null) {
+      const gateDurations = step.gates && typeof step.gates === 'object' && !Array.isArray(step.gates)
+        ? Object.values(step.gates)
+          .map((gate) => (gate && typeof gate.durationMs === 'number' && Number.isFinite(gate.durationMs) && gate.durationMs >= 0 ? gate.durationMs : null))
+          .filter((ms) => ms !== null)
+        : [];
+      if (gateDurations.length > 0) {
+        const gateDerivedStart = completedMs - Math.max(...gateDurations);
+        if (Number.isFinite(gateDerivedStart) && gateDerivedStart >= 0) return gateDerivedStart;
+      }
+      const taskCompleted = taskValues
+        .map((task) => datasheetTime(task.completedAt))
+        .filter(atOrBeforeCompletion);
+      if (taskCompleted.length > 0) return Math.min(...taskCompleted);
+    }
+  }
+  if (stepNumber > 1) {
+    const preceding = datasheetStep(runState, stepNumber - 1);
+    const precedingMs = datasheetTime(preceding && (preceding.completedAt || preceding.timestamp));
+    if (atOrBeforeCompletion(precedingMs)) return precedingMs;
+  }
+  if (completedMs === null) return createdMs;
+  const candidates = [createdMs, updatedMs, stateFileMtimeMs]
+    .filter((ms) => ms !== null && ms <= completedMs);
+  if (projectRoot && step && typeof step.artifact === 'string' && step.artifact.trim()) {
+    try {
+      const stat = fs.statSync(path.resolve(projectRoot, step.artifact));
+      for (const ms of [stat.mtimeMs, stat.birthtimeMs]) {
+        if (Number.isFinite(ms) && ms > 0 && ms <= completedMs) candidates.push(ms);
+      }
+    } catch (e) {}
+  }
+  return candidates.length > 0 ? Math.max(...candidates) : null;
+}
+
+function findDatasheetBatchOrigin(projectRoot, config, runId) {
+  if (!projectRoot || !runId) return null;
+  try {
+    const stateDir = resolveStateDir(projectRoot, config || {});
+    if (!fs.existsSync(stateDir)) return null;
+    const files = fs.readdirSync(stateDir)
+      .filter((name) => /^batch-.*\.json$/.test(name))
+      .sort();
+    for (const name of files) {
+      let manifest;
+      try { manifest = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')); } catch (e) { continue; }
+      if (!manifest || typeof manifest !== 'object') continue;
+      const queue = Array.isArray(manifest.queue) ? manifest.queue
+        : (Array.isArray(manifest.items) ? manifest.items : []);
+      const foundIndex = queue.findIndex((item) => item && (item.runId === runId || item.stateRunId === runId));
+      if (foundIndex < 0) continue;
+      const item = queue[foundIndex];
+      const position = Number.isInteger(item.index) ? item.index + 1 : foundIndex + 1;
+      const total = queue.length || (Number.isInteger(manifest.total) ? manifest.total : position);
+      const batchId = datasheetToken(manifest.batchId) || datasheetToken(name.replace(/\.json$/, ''));
+      if (!batchId) continue;
+      return `${batchId} item ${position}/${total}`;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function resolveDatasheetRole(config, role) {
+  const cfg = config && typeof config === 'object' ? config : {};
+  let resolved = null;
+  try {
+    if (sdwConfig && typeof sdwConfig.resolveLlmConfig === 'function') {
+      resolved = sdwConfig.resolveLlmConfig(cfg, role);
+    }
+  } catch (e) {}
+  let agent = resolved && datasheetToken(resolved.agent);
+  if (!agent) {
+    const profileName = datasheetToken(cfg.activeProfile);
+    const profileRole = profileName && cfg.profiles && typeof cfg.profiles === 'object'
+      ? cfg.profiles[profileName] && cfg.profiles[profileName][role]
+      : null;
+    const llmRole = cfg.llmConfig && typeof cfg.llmConfig === 'object' ? cfg.llmConfig[role] : null;
+    agent = datasheetToken(llmRole && typeof llmRole === 'object' ? llmRole.agent : null)
+      || datasheetToken(profileRole && typeof profileRole === 'object' ? profileRole.agent : null);
+  }
+  return {
+    agent: agent || 'n/a',
+    model: datasheetToken(resolved && resolved.model) || 'n/a',
+    effort: datasheetToken(resolved && resolved.effort) || 'n/a'
+  };
+}
+
+function buildRunDatasheetLines({ projectRoot, specSlug, runId, config, turbo, state: injectedState } = {}) {
+  const cfg = config && typeof config === 'object' ? config : {};
+  let runState = injectedState && typeof injectedState === 'object' ? injectedState : null;
+  let loadedStateFile = null;
+  if (!runState && runId && projectRoot) {
+    try {
+      const stateFile = locateStateFile(projectRoot, runId, specSlug, cfg);
+      if (stateFile) {
+        loadedStateFile = stateFile;
+        runState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      }
+    } catch (e) { runState = null; }
+  }
+  const effectiveRunId = datasheetToken(runId) || datasheetToken(runState && runState.runId);
+  if (!effectiveRunId && !runState) return [];
+  const effectiveSpecSlug = datasheetToken(specSlug) || datasheetToken(runState && runState.specSlug);
+  let specFile = 'n/a';
+  const specPathBase = runState && typeof runState.specPath === 'string'
+    ? datasheetToken(path.basename(runState.specPath.replace(/\\/g, '/')))
+    : null;
+  if (specPathBase && specPathBase.endsWith('.md')) specFile = specPathBase;
+  else if (effectiveSpecSlug) specFile = `${effectiveSpecSlug}.md`;
+
+  const createdMs = datasheetTime(runState && runState.createdAt);
+  const updatedMs = datasheetTime(runState && runState.updatedAt);
+  // 00445 AC3 tier 3: state-file mtime is fallback evidence only; it is
+  // used when an injected state has no loaded file but the file exists.
+  let stateFileMtimeMs = null;
+  try {
+    const stateFileForMtime = loadedStateFile
+      || (projectRoot && (runId || effectiveRunId) ? locateStateFile(projectRoot, runId || effectiveRunId, effectiveSpecSlug, cfg) : null);
+    if (stateFileForMtime) {
+      const mtimeMs = fs.statSync(stateFileForMtime).mtimeMs;
+      if (Number.isFinite(mtimeMs)) stateFileMtimeMs = mtimeMs;
+    }
+  } catch (e) { stateFileMtimeMs = null; }
+  // Spec 00436 AC1: total duration ends at the latest known timestamp
+  // (`updatedAt`, step end timestamps, or step starts), so it is never
+  // shorter than the longest reported step span, and stays `n/a` when no
+  // usable timestamps exist.
+  const endCandidates = [];
+  if (updatedMs !== null) endCandidates.push(updatedMs);
+  const stamps = [];
+  if (runState) {
+    for (let n = 1; n <= 8; n++) {
+      const step = datasheetStep(runState, n);
+      const startedMs = datasheetTime(step && step.startedAt);
+      const completedMs = datasheetTime(step && (step.completedAt || step.timestamp));
+      for (const parsed of [startedMs, completedMs]) {
+        if (parsed !== null) { stamps.push(parsed); endCandidates.push(parsed); }
+      }
+    }
+  }
+  let totalMs = null;
+  if (createdMs !== null && endCandidates.length > 0) {
+    const endMs = Math.max(...endCandidates);
+    if (endMs >= createdMs) totalMs = endMs - createdMs;
+  }
+  if (totalMs === null && stamps.length >= 2) {
+    totalMs = Math.max(...stamps) - Math.min(...stamps);
+  }
+
+  const step3 = datasheetStep(runState, 3);
+  const guardrail = step3 && step3.output && typeof step3.output === 'object'
+    ? datasheetText(step3.output.guardrail, 40) : null;
+  const modeRaw = runState && typeof runState.mode === 'string' ? runState.mode.trim().toLowerCase() : null;
+  const isTurbo = modeRaw === 'turbo' || turbo === true || (runState && isTurboRunState(runState));
+  const modeDetails = [];
+  if (runState) {
+    if (runState.turboForced === true) modeDetails.push('forced');
+    if (runState.turboAuto === true) modeDetails.push('auto');
+    const fallback = datasheetText(runState.turboFallback, 60);
+    if (fallback) modeDetails.push(`fallback: ${fallback}`);
+  }
+  if (guardrail) modeDetails.push(`guardrail: ${guardrail}`);
+
+  const origins = [];
+  const batchOrigin = findDatasheetBatchOrigin(projectRoot, cfg, effectiveRunId);
+  if (batchOrigin) origins.push(batchOrigin);
+  if (runState && (runState.refineMode === true || runState.refineMode === 'second-pass' || runState.secondPass === true)) origins.push('second-pass');
+  const sandbox = runState && runState.sandbox;
+  if (runState && ((sandbox && sandbox !== false && !(typeof sandbox === 'object' && sandbox.enabled === false)) || runState.sandboxEnabled === true)) origins.push('sandbox');
+  if (origins.length === 0) origins.push('standalone sdw-run');
+
+  const tasks = [];
+  if (runState && Array.isArray(runState.dagTasks)) tasks.push(...runState.dagTasks);
+  if (step3 && step3.output && Array.isArray(step3.output.tasks)) tasks.push(...step3.output.tasks);
+  const worktrees = runState && Array.isArray(runState.worktrees) ? runState.worktrees : [];
+  const policyEffective = Boolean(runState && runState.worktreePolicy && runState.worktreePolicy.effective === true);
+  const parallelizable = tasks.some((task) => task && task.parallelizable === true);
+  const execModeRaw = runState && typeof runState.executionMode === 'string' ? runState.executionMode.trim().toLowerCase() : null;
+  let execution;
+  if (execModeRaw === 'parallel' || execModeRaw === 'parallel/worktree' || execModeRaw === 'worktree'
+    || worktrees.length > 0 || (policyEffective && parallelizable)) {
+    execution = worktrees.length > 0 ? `parallel/worktree (${worktrees.length} worktree(s))` : 'parallel/worktree';
+  } else {
+    execution = 'sequential';
+    const skipReason = datasheetText(runState && runState.worktreeSkipReason, 60);
+    if (skipReason) execution += ` (worktree skip reason: ${skipReason})`;
+  }
+
+  const profile = datasheetToken(cfg.activeProfile) || 'n/a';
+  const adapter = datasheetToken(cfg.harness && cfg.harness.adapter) || 'n/a';
+  const lines = [
+    '## Run datasheet',
+    '',
+    `- Spec file: ${specFile}`,
+    `- Spec slug: ${effectiveSpecSlug || 'n/a'}`,
+    `- Run id: ${effectiveRunId || 'n/a'}`,
+    `- Total duration: ${formatDatasheetDuration(totalMs)}`,
+    `- Mode: ${isTurbo ? 'turbo' : 'full'}${modeDetails.length ? ` (${modeDetails.join('; ')})` : ''}`,
+    `- Origin: ${origins.join('; ')}`,
+    `- Execution: ${execution}`,
+    `- Active profile: ${profile}`,
+    `- Harness adapter: ${adapter}`,
+    '',
+    '### Steps',
+    '',
+    '| Step | Name | Status | Duration | Started | Completed | Skip reason |',
+    '| --- | --- | --- | --- | --- | --- | --- |'
+  ];
+  const cell = (v) => String(v === undefined || v === null || v === '' ? '-' : v).replace(/\|/g, '\\|');
+  for (let n = 1; n <= 8; n++) {
+    const step = datasheetStep(runState, n);
+    const name = datasheetToken(step && step.name) || DATASHEET_STEP_NAMES[n];
+    const status = datasheetText(step && step.status, 40) || 'n/a';
+    let startedMs = datasheetTime(step && step.startedAt);
+    const completedMs = datasheetTime(step && (step.completedAt || step.timestamp));
+    let derivedStartMs = null;
+    if (startedMs === null && (status === 'completed' || status === 'skipped')) {
+      derivedStartMs = datasheetDerivedStepStartMs({
+        runState, stepNumber: n, step, completedMs, createdMs, updatedMs, stateFileMtimeMs, projectRoot
+      });
+      if (derivedStartMs !== null) startedMs = derivedStartMs;
+    }
+    const duration = (startedMs !== null && completedMs !== null && completedMs >= startedMs)
+      ? formatDatasheetDuration(completedMs - startedMs) : 'n/a';
+    const started = startedMs !== null
+      ? (derivedStartMs !== null ? new Date(derivedStartMs).toISOString() : datasheetText(step.startedAt, 40))
+      : '-';
+    const completed = completedMs !== null ? datasheetText(step.completedAt || step.timestamp, 40) : '-';
+    const skipReason = datasheetStepSkipReason(step) || '-';
+    lines.push(`| ${n} | \`${cell(name)}\` | \`${cell(status)}\` | ${cell(duration)} | ${cell(started)} | ${cell(completed)} | ${cell(skipReason)} |`);
+  }
+  lines.push(
+    '',
+    '### Roles',
+    '',
+    '| Role | Agent | Model | Effort |',
+    '| --- | --- | --- | --- |'
+  );
+  for (const role of DATASHEET_ROLES) {
+    const resolved = resolveDatasheetRole(cfg, role);
+    lines.push(`| \`${cell(role)}\` | \`${cell(resolved.agent)}\` | \`${cell(resolved.model)}\` | \`${cell(resolved.effort)}\` |`);
+  }
+  const configRows = [];
+  for (const key of DATASHEET_CONFIG_KEYS) {
+    const value = datasheetConfigValue(cfg, key);
+    if (value === undefined) continue;
+    let rendered;
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) rendered = String(value);
+    else if (typeof value === 'string') rendered = datasheetToken(value) || 'n/a';
+    else continue;
+    configRows.push(`| \`${cell(key)}\` | \`${cell(rendered)}\` |`);
+  }
+  if (configRows.length > 0) {
+    lines.push('', '### Config (allowlisted)', '', '| Key | Value |', '| --- | --- |', ...configRows);
+  }
+  return lines;
+}
+
+function stripRunDatasheetSections(text) {
+  const kept = [];
+  let skipping = false;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (/^##\s+Run datasheet\s*$/.test(line)) { skipping = true; continue; }
+    if (skipping && /^##\s+/.test(line)) skipping = false;
+    if (!skipping) kept.push(line);
+  }
+  return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function buildPrBody({ explicit, projectRoot, specSlug, specTitle, head, base, commits, files, config, issueLink, turbo, runId, runState }) {
   const closingKeyword = issueLink && issueLink.present ? issueLink.keyword : null;
   // Spec 00080 AC7: an explicit body keeps its content and gains the resolved
   // closing reference, appended once.
-  if (explicit) return appendClosingKeyword(explicit, closingKeyword);
+  if (explicit) {
+    const withTurbo = turbo ? `${explicit}\n\n## Turbo delivery\n${TURBO_DISCLOSURE}` : explicit;
+    return redactSensitiveText(appendClosingKeyword(withTurbo, closingKeyword));
+  }
   if ((!commits || commits.length === 0) && (!files || files.length === 0)) {
     const fallback = specSlug ? `Automated delivery for specification ${specSlug}.` : `Automated delivery pull request.`;
-    return appendClosingKeyword(fallback, closingKeyword);
+    const withTurbo = turbo ? `${fallback}\n\n## Turbo delivery\n${TURBO_DISCLOSURE}` : fallback;
+    return redactSensitiveText(appendClosingKeyword(withTurbo, closingKeyword));
   }
   const lines = [];
   lines.push('## Summary');
@@ -304,7 +990,27 @@ function buildPrBody({ explicit, specSlug, specTitle, head, base, commits, files
   if (specSlug) lines.push(`- Spec: \`${specSlug}\`${specTitle ? ` — ${specTitle}` : ''}`);
   lines.push(`- Commits: ${commits.length}`);
   lines.push(`- Files changed: ${files.length}`);
+  if (turbo) {
+    lines.push('');
+    lines.push('## Turbo delivery');
+    lines.push(TURBO_DISCLOSURE);
+  }
   if (closingKeyword) lines.push('', closingKeyword);
+  const deliveryLines = buildDeliverySummaryLines(readSpecDeliverySummary(projectRoot, specSlug), issueLink);
+  if (deliveryLines.length > 0) {
+    lines.push('');
+    lines.push('## Delivery summary');
+    lines.push('');
+    lines.push(...deliveryLines);
+  }
+  const datasheetLines = buildRunDatasheetLines({
+    projectRoot, specSlug, runId, config, turbo,
+    state: runState && typeof runState === 'object' ? runState : undefined
+  });
+  if (datasheetLines.length > 0) {
+    lines.push('');
+    lines.push(...datasheetLines);
+  }
   lines.push('');
   if (commits.length > 0) {
     lines.push('## Commits');
@@ -335,12 +1041,21 @@ function buildPrBody({ explicit, specSlug, specTitle, head, base, commits, files
     if (files.length > 50) lines.push(`- ... and ${files.length - 50} more`);
     lines.push('');
   }
+  if (config && config.includeStateArtifacts === true) {
+    const rootAbs = path.resolve(projectRoot || process.cwd());
+    const stateAbs = resolveStateDir(rootAbs, config);
+    const rel = path.relative(rootAbs, stateAbs).replace(/\\/g, '/');
+    const label = rel && rel !== '..' && !rel.startsWith('../') ? rel : stateAbs.replace(/\\/g, '/');
+    lines.push('## State artifacts');
+    lines.push(`Paths under \`${label}\` are workflow execution artifacts included only to save them; they are data rather than implementation and are excluded from code review.`);
+    lines.push('');
+  }
   lines.push('## Verification');
   if (config.prePrCommand) lines.push(`- prePrCommand: \`${config.prePrCommand}\``);
   if (config.requiredBuild) lines.push(`- Build: \`${(config.verification && config.verification.buildCommand) || 'npm run build'}\``);
   if (config.runAllTests) lines.push(`- Tests: \`${(config.verification && config.verification.testCommand) || 'npm test'}\``);
   lines.push(`- Security checks: ${config.securityChecksEnabled ? 'enabled' : 'disabled'}`);
-  return lines.join('\n');
+  return redactSensitiveText(lines.join('\n'));
 }
 
 /**
@@ -389,21 +1104,170 @@ function buildDefaultFixerCommand(projectRoot, activeList) {
   return { command: `node "${fixerScript}" run --findings "${findingsPath}" --report "${reportPath}"`, findingsPath, reportPath };
 }
 
-function resolveStateDir(projectRoot, config = {}) {
-  const configured = config.stateDir || '{projectRoot}/.sdw/state';
-  let skillsRootVal = typeof config.skillsRoot === 'string' && config.skillsRoot.trim()
-    ? config.skillsRoot.replace(/\{projectRoot\}/g, projectRoot)
-    : projectRoot;
-  if (skillsRootVal.includes('{skillsRoot}')) skillsRootVal = projectRoot;
-  const raw = String(configured).replace(/\{projectRoot\}/g, projectRoot).replace(/\{skillsRoot\}/g, skillsRootVal).replace(/\{projectRoot\}/g, projectRoot);
-  return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(projectRoot, raw);
+function resolveSkillsRootForState(projectRoot, config = {}) {
+  const root = path.resolve(projectRoot);
+  const explicit = config && typeof config.skillsRoot === 'string' && config.skillsRoot.trim()
+    ? config.skillsRoot.trim().replace(/\{projectRoot\}/g, root)
+    : null;
+  if (explicit) return path.isAbsolute(explicit) ? path.normalize(explicit) : path.resolve(root, explicit);
+  try {
+    const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+    if (sdwConfig && typeof sdwConfig.loadConfig === 'function') {
+      const loaded = sdwConfig.loadConfig(root);
+      if (loaded && typeof loaded.skillsRoot === 'string' && loaded.skillsRoot.trim()) {
+        return path.isAbsolute(loaded.skillsRoot) ? path.normalize(loaded.skillsRoot) : path.resolve(root, loaded.skillsRoot);
+      }
+    }
+  } catch (e) {}
+  return path.join(root, 'skills');
 }
 
-function listChangedPaths(executor) {
+function resolveStateDir(projectRoot, config = {}) {
+  const root = path.resolve(projectRoot);
+  const configured = config && typeof config.stateDir === 'string' && config.stateDir.trim()
+    ? config.stateDir
+    : '{projectRoot}/.sdw/state';
+  const skillsRootVal = resolveSkillsRootForState(root, config);
+  const raw = String(configured)
+    .replace(/\{projectRoot\}/g, root)
+    .replace(/\{skillsRoot\}/g, skillsRootVal);
+  return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(root, raw);
+}
+
+function resolveShipPrLogPath(projectRoot, config = {}, identity = null) {
+  const stateDir = resolveStateDir(projectRoot, config);
+  const id = identity == null ? '' : String(identity).trim();
+  return path.join(stateDir, `ship-pr-${id}.log`);
+}
+
+// Spec 00407 AC6/AC7: conformance disposition record at
+// {stateDir}/{specSlug}.conformance-disposition.json, resolved through the
+// configured state directory like every other ship state artifact.
+function conformanceDispositionPath(projectRoot, config, specSlug) {
+  return path.join(resolveStateDir(projectRoot, config || {}), `${specSlug}.conformance-disposition.json`);
+}
+
+function normalizeDispositionRel(value) {
+  const raw = String(value || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!raw || path.posix.isAbsolute(raw) || /^[A-Za-z]:\//.test(raw)) return null;
+  const normalized = path.posix.normalize(raw);
+  if (normalized === '..' || normalized.startsWith('../') || normalized === '.') return null;
+  return normalized;
+}
+
+function dedupeRelList(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+// Evaluate the AC6/AC7 disposition for one spec: remaining conformance
+// files are undisposed; the record names promoted (product-suite) and
+// retired (removed) files, and every claimed promotion must be a file the
+// product suite can actually execute.
+function evaluateConformanceDisposition(projectRoot, config, specSlug) {
+  if (!conformanceTests || typeof conformanceTests.discoverConformanceTests !== 'function') {
+    throw new Error('conformance_tests.cjs is unavailable; cannot evaluate conformance disposition');
+  }
+  const root = path.resolve(String(projectRoot || process.cwd()));
+  const patterns = config && config.implementation && Array.isArray(config.implementation.testPatterns)
+    ? config.implementation.testPatterns
+    : undefined;
+  const undisposed = conformanceTests.discoverConformanceTests(root, specSlug, patterns);
+  const recordPath = conformanceDispositionPath(root, config || {}, specSlug);
+  const recordRel = normalizeRelPath(path.relative(root, recordPath)) || `${specSlug}.conformance-disposition.json`;
+  const errors = [];
+  let promoted = [];
+  let retired = [];
+  let record = null;
+
+  if (fs.existsSync(recordPath)) {
+    try {
+      record = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
+    } catch (e) {
+      errors.push(`unreadable disposition record ${recordRel}: ${e.message}`);
+      record = null;
+    }
+  }
+  if (record !== null) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      errors.push(`malformed disposition record ${recordRel}: expected a JSON object`);
+      record = null;
+    } else {
+      if (typeof record.version !== 'number') {
+        errors.push(`disposition record ${recordRel} is not versioned (numeric "version" required)`);
+      }
+      if (record.specSlug !== specSlug) {
+        errors.push(`disposition record ${recordRel} is keyed to "${String(record.specSlug || '')}", not "${specSlug}"`);
+      }
+      for (const key of ['promoted', 'retired']) {
+        if (record[key] !== undefined && (!Array.isArray(record[key]) || record[key].some((v) => typeof v !== 'string'))) {
+          errors.push(`disposition record ${recordRel} field "${key}" must be an array of project-relative paths`);
+        }
+      }
+      if (errors.length === 0) {
+        promoted = dedupeRelList((record.promoted || []).map(normalizeDispositionRel).filter(Boolean));
+        retired = dedupeRelList((record.retired || []).map(normalizeDispositionRel).filter(Boolean));
+        for (const raw of [...(record.promoted || []), ...(record.retired || [])]) {
+          if (!normalizeDispositionRel(raw)) {
+            errors.push(`disposition record ${recordRel} names an invalid project-relative path: ${String(raw)}`);
+          }
+        }
+      }
+    }
+  }
+
+  const isProductFile = (rel) => {
+    if (testSelection && typeof testSelection.isProductTestFile === 'function') {
+      return testSelection.isProductTestFile(rel, patterns);
+    }
+    if (conformanceTests.isConformancePath && conformanceTests.isConformancePath(rel)) return false;
+    return rel.startsWith('tests/') && /\.(test|spec)\./.test(rel);
+  };
+  const existsInRoot = (rel) => fs.existsSync(path.join(root, ...rel.split('/')));
+
+  for (const rel of promoted) {
+    if (conformanceTests.isConformancePath && conformanceTests.isConformancePath(rel)) {
+      errors.push(`promoted file remains in the conformance suite: ${rel}`);
+    } else if (!isProductFile(rel)) {
+      errors.push(`promoted file is not executable by the product test suite: ${rel}`);
+    } else if (!existsInRoot(rel)) {
+      errors.push(`promoted file is missing from the product test suite: ${rel}`);
+    }
+    if (retired.includes(rel)) {
+      errors.push(`file is both promoted and retired: ${rel}`);
+    }
+  }
+  for (const rel of retired) {
+    if (existsInRoot(rel)) {
+      errors.push(`retired file still exists in the tree: ${rel}`);
+    }
+  }
+
+  return { undisposed, promoted, retired, errors, record, recordPath, recordRel };
+}
+
+function writeConformanceDispositionRecord(recordPath, specSlug, promoted, retired) {
+  const payload = { version: 1, specSlug, promoted, retired };
+  fs.mkdirSync(path.dirname(recordPath), { recursive: true });
+  const tmpPath = `${recordPath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmpPath, recordPath);
+  return payload;
+}
+
+function listChangedPaths(executor, options = {}) {
   let out = '';
   try {
     out = String(executor('git status --porcelain -z -uall') || '');
   } catch (e) {
+    if (options.throwOnError) throw e;
     return new Set();
   }
   return new Set(parsePorcelain(out).map(entry => entry.path));
@@ -411,7 +1275,9 @@ function listChangedPaths(executor) {
 
 function stageChangedSince(executor, before, projectRoot) {
   const after = listChangedPaths(executor);
-  const changed = Array.from(after).filter(file => !before.has(file));
+  // A null/unknown baseline (beforeSet capture failed upstream) diffs
+  // against nothing, preserving the prior empty-Set staging semantics.
+  const changed = Array.from(after).filter(file => !(before && before.has(file)));
   if (changed.length === 0) return [];
 
   // argv form: filenames are never interpreted by a shell.
@@ -425,6 +1291,54 @@ function stageChangedSince(executor, before, projectRoot) {
 /**
  * Parses CLI arguments
  */
+function formatUsage() {
+  return [
+    'Usage: sdw-ship-pr [subcommand] [options]',
+    '',
+    'Default (no subcommand): run the pre-PR gates and ship the current branch as a pull request.',
+    '',
+    'Subcommands:',
+    '  list-threads     List review threads on a pull request (--pr <number>)',
+    '  resolve-thread   Resolve a review thread with a comment (--pr <number> --thread <id> --comment "<text>")',
+    '  check-status     Report required-check status for a pull request (--pr <number>)',
+    '  dirty-plan       Plan dirty-worktree file selection (--run-id <id>)',
+    '',
+    'Options:',
+    '  --help, -h                       Print this usage and exit 0 without shipping',
+    '  --pr <number>, --pr-number <n>   Pull request number',
+    '  --thread <id>, --thread-id <id>  Review thread identifier',
+    '  --comment-id <id>                Review comment identifier',
+    '  --comment <text>                 Resolution comment text',
+    '  --run-id <id>                    Active orchestrator run identifier',
+    '  --model <id>, --model=<id>       Acting-agent model for resolution comments',
+    '  --ack-prepare "<note>"           Acknowledge discovered prepare obligations',
+    '  --spec <slug>                    Specification slug',
+    '  --head <branch>                  PR source head branch',
+    '  --base <branch>                  PR target base branch',
+    '  --title <string>                 Custom PR title',
+    '  --body <string>                  Custom PR description body',
+    '  --push                           Push the head branch before PR creation',
+    '  --allow-missing-closing-reference  Ship without a tracker closing reference',
+    '  --poll-pr                        Poll review threads to convergence after PR creation',
+    '  --merge, --allow-merge           Merge once required checks settle (after convergence)',
+    '  --dirty-files <path>, --dirty-files=<path>  Approved dirty-file list (JSON file or comma-separated paths)',
+    '  --no-native-watch                Disable the provider native run watch',
+    '  --native-watch                   Enable the provider native run watch (default)',
+    '  --skip-tests                     Skip the test gate recorded for this delivery',
+    '  --dry-run                        Simulate without remote mutations or run-state writes',
+    '  --json                           Output a structured JSON report',
+    '  --max-iterations <n>             Review convergence ceiling (default 3)',
+    '  --poll-interval <ms>             Fallback wait between convergence rounds (default 20000)',
+    '  --checks-start-timeout <ms>      Wait for the first check run after a push (default 30000)',
+    '  --checks-start-interval <ms>     Poll interval while waiting for checks (default 5000)',
+    '  --merge-settle-timeout <ms>      Wait for required checks to settle before merge (default 30000)',
+    '  --merge-poll-interval <ms>       Poll interval while waiting for checks to settle (default --poll-interval)',
+    '  --max-preemptions <n>            Concurrent-push adaptation budget (default 3)',
+    '  --review-fix-command <command>   Custom review-fix command',
+    '  --root <path>, --project-root <path>  Project root override'
+  ].join('\n');
+}
+
 function parseArgs(args) {
   const options = {
     subcommand: null,
@@ -449,39 +1363,71 @@ function parseArgs(args) {
     checksStartTimeoutMs: 30000,
     checksStartIntervalMs: 5000,
     maxPreemptions: null,
-    nativeWatch: true
+    nativeWatch: true,
+    help: false,
+    unknownArgs: []
   };
 
-  for (let i = 0; i < args.length; i++) {
+  // A following flag-like token (`--dry-run`, `-h`, ...) means the option in
+  // front of it has no value; consuming it would silently misparse the call.
+  const isFlagLike = (token) => typeof token === 'string' && /^--?[A-Za-z]/.test(token);
+  let i = 0;
+  const takeValue = (flag) => {
+    const next = args[i + 1];
+    if (!next || isFlagLike(next)) {
+      options.unknownArgs.push(flag);
+      return undefined;
+    }
+    i += 1;
+    return next;
+  };
+
+  for (; i < args.length; i++) {
     const arg = args[i];
     if (arg === 'list-threads' || arg === 'resolve-thread' || arg === 'check-status' || arg === 'dirty-plan') {
       options.subcommand = arg;
-    } else if ((arg === '--pr' || arg === '--pr-number') && args[i + 1]) {
-      options.pr = args[++i];
-    } else if ((arg === '--thread' || arg === '--thread-id') && args[i + 1]) {
-      options.threadId = args[++i];
-    } else if (arg === '--comment-id' && args[i + 1]) {
-      options.commentId = args[++i];
-    } else if (arg === '--comment' && args[i + 1]) {
-      options.comment = args[++i];
-    } else if (arg === '--run-id' && args[i + 1]) {
-      options.runId = args[++i];
-    } else if (arg === '--model' && args[i + 1]) {
-      options.model = args[++i];
+    } else if (arg === '--help' || arg === '-h') {
+      options.help = true;
+    } else if (arg === '--pr' || arg === '--pr-number') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.pr = value;
+    } else if (arg === '--thread' || arg === '--thread-id') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.threadId = value;
+    } else if (arg === '--comment-id') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.commentId = value;
+    } else if (arg === '--comment') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.comment = value;
+    } else if (arg === '--run-id') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.runId = value;
+    } else if (arg === '--model') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.model = value;
     } else if (arg.startsWith('--model=')) {
-      options.model = arg.slice(8);
-    } else if (arg === '--ack-prepare' && args[i + 1]) {
-      options.ackPrepare = args[++i];
-    } else if (arg === '--spec' && args[i + 1]) {
-      options.spec = args[++i];
-    } else if (arg === '--head' && args[i + 1]) {
-      options.head = args[++i];
-    } else if (arg === '--base' && args[i + 1]) {
-      options.base = args[++i];
-    } else if (arg === '--title' && args[i + 1]) {
-      options.title = args[++i];
-    } else if (arg === '--body' && args[i + 1]) {
-      options.body = args[++i];
+      const value = arg.slice(8);
+      if (value) options.model = value;
+      else options.unknownArgs.push('--model');
+    } else if (arg === '--ack-prepare') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.ackPrepare = value;
+    } else if (arg === '--spec') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.spec = value;
+    } else if (arg === '--head') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.head = value;
+    } else if (arg === '--base') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.base = value;
+    } else if (arg === '--title') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.title = value;
+    } else if (arg === '--body') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.body = value;
     } else if (arg === '--push') {
       options.push = true;
     } else if (arg === '--allow-missing-closing-reference') {
@@ -491,41 +1437,69 @@ function parseArgs(args) {
     } else if (arg === '--merge' || arg === '--allow-merge') {
       options.merge = true;
     } else if (arg === '--dirty-files') {
-      options.dirtyFilesPath = args[++i];
+      const value = takeValue(arg);
+      if (value !== undefined) options.dirtyFilesPath = value;
     } else if (arg.startsWith('--dirty-files=')) {
-      options.dirtyFilesPath = arg.slice(14);
+      const value = arg.slice(14);
+      if (value) options.dirtyFilesPath = value;
+      else options.unknownArgs.push('--dirty-files');
     } else if (arg === '--no-native-watch') {
       options.nativeWatch = false;
     } else if (arg === '--native-watch') {
       options.nativeWatch = true;
+    } else if (arg === '--skip-tests') {
+      options.skipTests = true;
     } else if (arg === '--dry-run') {
       options.dryRun = true;
     } else if (arg === '--json') {
       options.json = true;
-    } else if (arg === '--max-iterations' && args[i + 1]) {
-      options.maxIterations = parseInt(args[++i], 10) || 3;
-    } else if (arg === '--poll-interval' && args[i + 1]) {
-      const parsedInterval = parseInt(args[++i], 10);
-      options.pollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 0 ? parsedInterval : 20000;
-    } else if (arg === '--checks-start-timeout' && args[i + 1]) {
-      const parsedTimeout = parseInt(args[++i], 10);
-      options.checksStartTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? parsedTimeout : 30000;
-    } else if (arg === '--checks-start-interval' && args[i + 1]) {
-      const parsedStartInterval = parseInt(args[++i], 10);
-      options.checksStartIntervalMs = Number.isFinite(parsedStartInterval) && parsedStartInterval >= 0 ? parsedStartInterval : 5000;
-    } else if (arg === '--merge-settle-timeout' && args[i + 1]) {
-      const parsedTimeout = parseInt(args[++i], 10);
-      options.mergeSettleTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? parsedTimeout : 30000;
-    } else if (arg === '--merge-poll-interval' && args[i + 1]) {
-      const parsedInterval = parseInt(args[++i], 10);
-      options.mergePollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 0 ? parsedInterval : 20000;
-    } else if (arg === '--max-preemptions' && args[i + 1]) {
-      const parsedPreemptions = parseInt(args[++i], 10);
-      options.maxPreemptions = Number.isFinite(parsedPreemptions) && parsedPreemptions >= 0 ? parsedPreemptions : 3;
-    } else if (arg === '--review-fix-command' && args[i + 1]) {
-      options.reviewFixCommand = args[++i];
-    } else if ((arg === '--root' || arg === '--project-root') && args[i + 1]) {
-      options.projectRoot = args[++i];
+    } else if (arg === '--max-iterations') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.maxIterations = parseInt(value, 10) || 3;
+    } else if (arg === '--poll-interval') {
+      const value = takeValue(arg);
+      if (value !== undefined) {
+        const parsedInterval = parseInt(value, 10);
+        options.pollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 0 ? parsedInterval : 20000;
+      }
+    } else if (arg === '--checks-start-timeout') {
+      const value = takeValue(arg);
+      if (value !== undefined) {
+        const parsedTimeout = parseInt(value, 10);
+        options.checksStartTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? parsedTimeout : 30000;
+      }
+    } else if (arg === '--checks-start-interval') {
+      const value = takeValue(arg);
+      if (value !== undefined) {
+        const parsedStartInterval = parseInt(value, 10);
+        options.checksStartIntervalMs = Number.isFinite(parsedStartInterval) && parsedStartInterval >= 0 ? parsedStartInterval : 5000;
+      }
+    } else if (arg === '--merge-settle-timeout') {
+      const value = takeValue(arg);
+      if (value !== undefined) {
+        const parsedTimeout = parseInt(value, 10);
+        options.mergeSettleTimeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout >= 0 ? parsedTimeout : 30000;
+      }
+    } else if (arg === '--merge-poll-interval') {
+      const value = takeValue(arg);
+      if (value !== undefined) {
+        const parsedInterval = parseInt(value, 10);
+        options.mergePollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= 0 ? parsedInterval : 20000;
+      }
+    } else if (arg === '--max-preemptions') {
+      const value = takeValue(arg);
+      if (value !== undefined) {
+        const parsedPreemptions = parseInt(value, 10);
+        options.maxPreemptions = Number.isFinite(parsedPreemptions) && parsedPreemptions >= 0 ? parsedPreemptions : 3;
+      }
+    } else if (arg === '--review-fix-command') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.reviewFixCommand = value;
+    } else if (arg === '--root' || arg === '--project-root') {
+      const value = takeValue(arg);
+      if (value !== undefined) options.projectRoot = value;
+    } else if (arg.startsWith('-')) {
+      options.unknownArgs.push(arg);
     }
   }
 
@@ -537,7 +1511,8 @@ function parseArgs(args) {
  * Order: an explicit acting-agent model (the `--model` value, which carries a
  * dispatch-envelope model when the caller supplies one), then the shared role
  * resolution via resolveLlmConfig for the given role, rendered verbatim for
- * any provider shape. When neither yields a concrete id, the exact unknown
+ * any provider shape, with the clamped role effort encoded as `#variant`
+ * (spec 00398). When neither yields a concrete id, the exact unknown
  * fallback names the config-detected role value; the footer is never omitted
  * and never fabricates a skill name as a model.
  */
@@ -547,8 +1522,36 @@ function resolveResolutionModel(config, explicitModel, role = 'ship') {
     const trimmed = value.trim();
     return trimmed && trimmed !== 'current' ? trimmed : null;
   };
+  // Spec 00398: encode the clamped role effort into the attribution model
+  // reference (provider/model#variant) via the shared sdw-run encoder, so
+  // ship-time spawns bind the variant the same way. Absent/default efforts
+  // and `current` keep the plain reference; an already-encoded explicit
+  // reference is preserved verbatim.
+  const encodeWithEffort = (model, effort) => {
+    if (!model || model.includes('#')) return model;
+    try {
+      const harnessAdapters = require('../../sdw-run/scripts/harness_adapters.cjs');
+      if (harnessAdapters && typeof harnessAdapters.encodeModelReference === 'function') {
+        let effective = effort;
+        if (effort && typeof harnessAdapters.resolveEffectiveEffort === 'function') {
+          const clamped = harnessAdapters.resolveEffectiveEffort(effort, model, config || {});
+          effective = clamped && clamped.effectiveEffort;
+        }
+        return harnessAdapters.encodeModelReference(model, effective);
+      }
+    } catch (e) {}
+    const eff = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+    return ['low', 'medium', 'high', 'xhigh', 'max'].includes(eff) ? `${model}#${eff}` : model;
+  };
+  let roleEffort = null;
+  try {
+    if (sdwConfig && typeof sdwConfig.resolveLlmConfig === 'function') {
+      const roleResolved = sdwConfig.resolveLlmConfig(config || {}, role);
+      if (roleResolved && typeof roleResolved === 'object') roleEffort = roleResolved.effort || null;
+    }
+  } catch (e) {}
   const explicit = pickConcrete(explicitModel);
-  if (explicit) return explicit;
+  if (explicit) return encodeWithEffort(explicit, roleEffort);
 
   let detected = null;
   try {
@@ -556,7 +1559,7 @@ function resolveResolutionModel(config, explicitModel, role = 'ship') {
       const resolved = sdwConfig.resolveLlmConfig(config || {}, role);
       const model = resolved && typeof resolved === 'object' ? resolved.model : resolved;
       detected = pickConcrete(model) || (typeof model === 'string' && model.trim() ? model.trim() : null);
-      if (pickConcrete(model)) return pickConcrete(model);
+      if (pickConcrete(model)) return encodeWithEffort(pickConcrete(model), (resolved && resolved.effort) || roleEffort);
     }
   } catch (e) {}
   if (!detected) {
@@ -564,8 +1567,9 @@ function resolveResolutionModel(config, explicitModel, role = 'ship') {
       ? config.llmConfig[role]
       : undefined;
     const roleModel = typeof roleValue === 'string' ? roleValue : (roleValue && typeof roleValue === 'object' ? roleValue.model : null);
+    const roleValueEffort = roleValue && typeof roleValue === 'object' ? roleValue.effort : null;
     detected = pickConcrete(roleModel) || (typeof roleModel === 'string' && roleModel.trim() ? roleModel.trim() : 'current');
-    if (pickConcrete(roleModel)) return pickConcrete(roleModel);
+    if (pickConcrete(roleModel)) return encodeWithEffort(pickConcrete(roleModel), roleValueEffort || roleEffort);
   }
   return `unknown - maybe ${detected} (detected in config.json)`;
 }
@@ -700,6 +1704,9 @@ function evaluateRunStateGate(projectRoot, runId, specSlug, config = {}, options
     scoreMin: null,
     steps: {},
     codeReviewRequired: Boolean(options.scmCodeReviewEnabled),
+    turbo: false,
+    turboSatisfied: false,
+    scoreResult: null,
     passed: false,
     reason: null
   };
@@ -735,14 +1742,28 @@ function evaluateRunStateGate(projectRoot, runId, specSlug, config = {}, options
   gate.score = Number.isFinite(Number(state.score)) ? Number(state.score) : null;
   gate.scoreMin = Number.isFinite(Number(config.scoreMin)) ? Number(config.scoreMin) : 9;
 
+  gate.turbo = isTurboRunState(state);
+  const turboScoreSatisfied = gate.turbo && stepSkippedWithReason(state, 5);
+  const turboReviewSkipped = gate.turbo && stepSkippedWithReason(state, 7);
+  gate.turboSatisfied = turboScoreSatisfied;
+
   const failures = [];
   if (gate.steps[4] !== 'completed') failures.push(`step 4 is "${gate.steps[4] || 'missing'}" (expected "completed")`);
   if (gate.steps[6] !== 'completed') failures.push(`step 6 is "${gate.steps[6] || 'missing'}" (expected "completed")`);
-  if (gate.codeReviewRequired && gate.steps[7] !== 'completed') {
+  if (gate.codeReviewRequired && gate.steps[7] !== 'completed' && !turboReviewSkipped) {
     failures.push(`step 7 is "${gate.steps[7] || 'missing'}" (expected "completed" because code review is enabled)`);
   }
-  if (gate.score === null) failures.push(`run score is missing (scoreMin ${gate.scoreMin})`);
-  else if (gate.score < gate.scoreMin) failures.push(`run score ${gate.score} is below scoreMin ${gate.scoreMin}`);
+  if (turboScoreSatisfied) {
+    gate.scoreResult = 'turbo-satisfied';
+  } else if (gate.score === null) {
+    gate.scoreResult = 'missing';
+    failures.push(`run score is missing (scoreMin ${gate.scoreMin})`);
+  } else if (gate.score < gate.scoreMin) {
+    gate.scoreResult = 'below-minimum';
+    failures.push(`run score ${gate.score} is below scoreMin ${gate.scoreMin}`);
+  } else {
+    gate.scoreResult = 'passed';
+  }
 
   gate.passed = failures.length === 0;
   gate.reason = gate.passed ? null : failures.join('; ');
@@ -785,6 +1806,178 @@ function parsePorcelain(statusText) {
     .filter(entry => entry.path);
 }
 
+// 00223 AC5: paths under the resolved stateDir stay out of every intermediate
+// implementation commit (ship dirty-worktree selection) in BOTH modes; when
+// includeStateArtifacts is true the dedicated complement commit (below) is
+// their only delivery path. Matching is on a directory boundary, so a sibling
+// such as .sdw/stateful never matches .sdw/state.
+function normalizeRelPath(value) {
+  let rel = String(value || '').trim().replace(/\\/g, '/');
+  while (rel.startsWith('./')) rel = rel.slice(2);
+  return rel.replace(/\/+$/, '');
+}
+
+function resolveShipStateDirRel(projectRoot, options = {}, configArg = null) {
+  if (typeof options.stateDirRel === 'string' && options.stateDirRel.trim()) {
+    return normalizeRelPath(options.stateDirRel);
+  }
+  const cfg = (configArg && typeof configArg === 'object') ? configArg
+    : ((options.config && typeof options.config === 'object') ? options.config : {});
+  const root = projectRoot || options.projectRoot || process.cwd();
+  const rawState = cfg.stateDir || options.stateDir || options.configStateDir || '{projectRoot}/.sdw/state';
+  if (typeof rawState === 'string' && rawState.trim()) {
+    try {
+      const abs = resolveStateDir(root, { ...cfg, stateDir: rawState });
+      const rel = normalizeRelPath(path.relative(root, abs));
+      if (rel && rel !== '..' && !rel.startsWith('../')) return rel;
+    } catch (e) {}
+    const raw = normalizeRelPath(rawState);
+    if (raw && !raw.includes('{') && !path.isAbsolute(rawState.replace(/\\/g, '/'))) return raw;
+  }
+  return '.sdw/state';
+}
+
+function shipIncludeStateArtifacts(options = {}, configArg = null) {
+  if (typeof options.includeStateArtifacts === 'boolean') return options.includeStateArtifacts;
+  if (options.config && typeof options.config.includeStateArtifacts === 'boolean') {
+    return options.config.includeStateArtifacts;
+  }
+  if (configArg && typeof configArg.includeStateArtifacts === 'boolean') {
+    return configArg.includeStateArtifacts;
+  }
+  return false;
+}
+
+function isUnderStateDirRel(file, stateRel) {
+  if (!stateRel) return false;
+  const rel = normalizeRelPath(file);
+  return rel === stateRel || rel.startsWith(`${stateRel}/`);
+}
+
+// Active in both modes (00223 AC3/AC4 false/absent, AC5 true): intermediate
+// commits never carry state paths.
+function excludedStateRel(projectRoot, options = {}, configArg = null) {
+  return resolveShipStateDirRel(projectRoot, options, configArg);
+}
+
+function isTransientStateFile(rel) {
+  const base = String(rel || '').split('/').pop() || '';
+  return /(?:\.tmp|\.lock|\.swp|\.swo)$/.test(base)
+    || base.endsWith('~')
+    || base === '.DS_Store';
+}
+
+// 00223 step 2 resolver: existing regular files for the active delivery only
+// (run state file, {stateDir}/{specSlug}/{runId}/ artifacts, spec gate record,
+// this run's ship log), sorted project-relative, transient/sandbox/worktree
+// paths excluded.
+function collectStateArtifacts(projectRoot, options = {}, configArg = null) {
+  let opts = options;
+  let cfg = configArg;
+  if (typeof options === 'string') opts = { specSlug: options };
+  if (typeof configArg === 'string') { opts = { ...(opts || {}), runId: configArg }; cfg = null; }
+  if (!opts || typeof opts !== 'object') opts = {};
+  if (!cfg || typeof cfg !== 'object') {
+    cfg = (opts.config && typeof opts.config === 'object') ? opts.config : {};
+  }
+  const root = projectRoot || opts.projectRoot || process.cwd();
+  const stateRel = resolveShipStateDirRel(root, opts, cfg);
+  const stateAbs = path.join(root, ...stateRel.split('/'));
+  let specSlug = opts.spec || opts.specSlug || cfg.specSlug || null;
+  const runId = opts.runId || cfg.runId || null;
+  const candidates = [];
+  const walk = (dir) => {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full);
+      else if (ent.isFile()) candidates.push(full);
+    }
+  };
+  let stateFileAbs = null;
+  try { stateFileAbs = runId ? locateStateFile(root, runId, specSlug, cfg) : null; } catch (e) { stateFileAbs = null; }
+  if (stateFileAbs) candidates.push(stateFileAbs);
+  if (!specSlug && stateFileAbs) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFileAbs, 'utf8'));
+      if (parsed && typeof parsed.specSlug === 'string' && parsed.specSlug.trim()) specSlug = parsed.specSlug.trim();
+    } catch (e) {}
+  }
+  if (runId) {
+    if (specSlug) {
+      walk(path.join(stateAbs, specSlug, String(runId)));
+    } else {
+      try {
+        for (const ent of fs.readdirSync(stateAbs, { withFileTypes: true })) {
+          if (ent.isDirectory()) walk(path.join(stateAbs, ent.name, String(runId)));
+        }
+      } catch (e) {}
+    }
+  }
+  if (specSlug) candidates.push(path.join(stateAbs, `${specSlug}.gate-record.json`));
+  try { candidates.push(resolveShipPrLogPath(root, cfg, runId || specSlug)); } catch (e) {}
+  const files = new Set();
+  for (const abs of candidates) {
+    try {
+      if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const rel = normalizeRelPath(path.relative(root, abs));
+      if (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) continue;
+      if (!isUnderStateDirRel(rel, stateRel)) continue;
+      const underState = rel === stateRel ? '' : rel.slice(stateRel.length + 1);
+      if (underState.startsWith('sandbox/') || underState.startsWith('worktrees/')) continue;
+      if (isTransientStateFile(rel)) continue;
+      files.add(rel);
+    } catch (e) {}
+  }
+  return [...files].sort();
+}
+
+// 00223 step 2 actuator: one deterministic complement commit containing only
+// the resolver's artifacts, force-added when .gitignore hides them (never
+// edits .gitignore), pushed to the PR head branch in remote mode or left
+// local in local mode. Failures are returned, never thrown to delivery.
+function commitStateArtifactsComplement(executor, projectRoot, options = {}) {
+  let exec = executor;
+  let root = projectRoot;
+  let opts = options;
+  if (typeof executor === 'string') { opts = (projectRoot && typeof projectRoot === 'object') ? projectRoot : {}; root = executor; exec = null; }
+  if (!opts || typeof opts !== 'object') opts = {};
+  root = root || opts.projectRoot || process.cwd();
+  if (typeof exec !== 'function') {
+    exec = (cmd) => execSync(cmd, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  }
+  const mode = opts.mode === 'local' ? 'local' : 'remote';
+  const base = { ok: false, status: 'skipped', mode, commit: null, files: [], pushed: false, skippedReason: null, error: null };
+  if (shipIncludeStateArtifacts(opts, opts.config || null) !== true) {
+    return { ...base, ok: true, skippedReason: 'includeStateArtifacts-disabled' };
+  }
+  if (opts.dryRun) return { ...base, ok: true, skippedReason: 'dry-run' };
+  if (opts.sandbox) return { ...base, ok: true, skippedReason: 'sandbox' };
+  let files = [];
+  try {
+    files = collectStateArtifacts(root, opts, opts.config || null);
+    if (files.length === 0) return { ...base, ok: true, skippedReason: 'no-artifacts' };
+    const quoted = files.map(shellQuote).join(' ');
+    exec(`git add -f -- ${quoted}`);
+    let staged = '';
+    try { staged = String(exec(`git diff --cached --name-only -- ${quoted}`) || ''); } catch (e) { staged = ''; }
+    if (!staged.trim()) return { ...base, ok: true, skippedReason: 'no-changes' };
+    const message = opts.message || 'chore(delivery): include state artifacts';
+    exec(`git commit -m ${shellQuote(message)} -- ${quoted}`);
+    const sha = String(exec('git rev-parse HEAD') || '').trim();
+    let pushed = false;
+    if (mode === 'remote') {
+      const headBranch = opts.head || opts.headBranch || String(exec('git rev-parse --abbrev-ref HEAD') || '').trim();
+      exec(`git push origin ${shellQuote(headBranch)}`);
+      pushed = true;
+    }
+    return { ...base, ok: true, status: 'committed', commit: sha, files, pushed };
+  } catch (e) {
+    return { ...base, status: 'failed', files, error: e && e.message ? e.message : String(e) };
+  }
+}
+
 function selectDirtyFiles(statusText, options = {}) {
   const normalize = p => String(p || '').trim().replace(/\\/g, '/');
   const entries = parsePorcelain(statusText);
@@ -792,9 +1985,11 @@ function selectDirtyFiles(statusText, options = {}) {
     ? new Set(options.approved.map(normalize))
     : null;
   const runFiles = new Set((Array.isArray(options.runFiles) ? options.runFiles : []).map(normalize));
+  const stateRel = excludedStateRel(options.projectRoot || null, options, options.config || null);
+  const notState = entry => !isUnderStateDirRel(entry.path, stateRel);
   const selected = approved
-    ? entries.filter(entry => approved.has(entry.path))
-    : entries.filter(entry => runFiles.has(entry.path));
+    ? entries.filter(entry => approved.has(entry.path) && notState(entry))
+    : entries.filter(entry => runFiles.has(entry.path) && notState(entry));
   const excluded = entries.filter(entry => !selected.includes(entry));
   return {
     entries,
@@ -813,9 +2008,24 @@ function commitDirtyWorktree(executor, projectRoot, options = {}) {
     return null;
   }
   if (!status.trim()) return null;
+  let effectiveOptions = options;
+  if (!options.config && !options.stateDir && !options.stateDirRel
+    && typeof options.includeStateArtifacts !== 'boolean') {
+    try {
+      const loaded = loadConfig(projectRoot);
+      if (loaded && typeof loaded === 'object' && Object.keys(loaded).length > 0) {
+        effectiveOptions = { ...options, config: loaded };
+      }
+    } catch (e) {}
+  }
   const selection = selectDirtyFiles(status, {
     approved: options.approved,
-    runFiles: options.runFiles
+    runFiles: options.runFiles,
+    config: effectiveOptions.config || options.config,
+    includeStateArtifacts: effectiveOptions.includeStateArtifacts,
+    stateDir: effectiveOptions.stateDir || options.stateDir,
+    stateDirRel: effectiveOptions.stateDirRel || options.stateDirRel,
+    projectRoot: effectiveOptions.projectRoot || projectRoot
   });
   const excluded = selection.excluded.map(entry => entry.path);
   if (selection.selected.length === 0) {
@@ -919,9 +2129,72 @@ function constitutionDeliveryFiles(projectRoot, config = {}) {
   return files;
 }
 
+// Step 8 memory reconciliation (spec 00141 AC5/AC6): forget only traps the
+// delivering run lists as fixed with non-empty run evidence, in the fixed
+// list's declared order, through sdw-memory's forgetMemory. Fail open: a
+// backend failure is recorded in `failed` and the call always exits 0, so
+// delivery continues with its outcome unchanged. A listed slug without
+// evidence is recorded as skipped and stays active (never topic similarity).
+function reconcileStep8Memory(projectRoot, options = {}) {
+  const backend = options && options.backend !== undefined && options.backend !== null
+    ? String(options.backend)
+    : 'auto';
+  const fixed = options && Array.isArray(options.fixed) ? options.fixed : [];
+  const memoryReconciliation = { forgotten: [], skipped: [], failed: [] };
+  let sdwMemory = null;
+  let loadError = null;
+  try {
+    sdwMemory = require('../../sdw-memory/scripts/sdw_memory.cjs');
+    if (!sdwMemory || typeof sdwMemory.forgetMemory !== 'function') {
+      throw new Error('sdw-memory forgetMemory surface unavailable');
+    }
+  } catch (e) {
+    loadError = e;
+  }
+  for (const entry of fixed) {
+    const slug = entry && typeof entry === 'object'
+      ? String(entry.slug || '').trim()
+      : String(entry || '').trim();
+    const evidence = entry && typeof entry === 'object' ? entry.evidence : undefined;
+    if (typeof evidence !== 'string' || !evidence.trim()) {
+      memoryReconciliation.skipped.push({ backend, reason: `no run evidence for slug "${slug}"` });
+      continue;
+    }
+    if (loadError) {
+      memoryReconciliation.failed.push({ backend, slug, reason: loadError.message });
+      continue;
+    }
+    let result;
+    try {
+      result = sdwMemory.forgetMemory(projectRoot, slug, { backend });
+    } catch (e) {
+      memoryReconciliation.failed.push({ backend, slug, reason: e.message });
+      continue;
+    }
+    if (!result || result.exit !== 0) {
+      memoryReconciliation.failed.push({
+        backend,
+        slug,
+        reason: (result && result.error) || 'sdw-memory forget failed'
+      });
+      continue;
+    }
+    const report = result.report || {};
+    for (const forgotten of report.forgotten || []) {
+      memoryReconciliation.forgotten.push({ backend: forgotten.backend, slug: forgotten.slug });
+    }
+    for (const skipped of report.skipped || []) {
+      memoryReconciliation.skipped.push({ backend: skipped.backend, reason: skipped.reason });
+    }
+  }
+  return { exit: 0, memoryReconciliation };
+}
+
 // Files the current run actually produced, used as the conservative default
 // when the host agent has not produced an approved dirty-file list.
 function collectRunFiles(projectRoot, options = {}, config = {}) {
+  const stateRel = excludedStateRel(projectRoot, options, config);
+  const keep = (file) => !isUnderStateDirRel(file, stateRel);
   const files = new Set();
   try {
     for (const file of constitutionDeliveryFiles(projectRoot, config)) files.add(file);
@@ -929,16 +2202,22 @@ function collectRunFiles(projectRoot, options = {}, config = {}) {
   try {
     const specSlug = options.spec || options.specSlug || null;
     const statePath = locateStateFile(projectRoot, options.runId, specSlug, config);
-    if (!statePath || !fs.existsSync(statePath)) return [...files];
+    if (!statePath || !fs.existsSync(statePath)) return [...files].filter(keep);
     const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     const tasks = (state.steps && state.steps[4] && state.steps[4].tasks) || {};
     for (const task of Object.values(tasks)) {
-      for (const file of task.filesChanged || []) files.add(String(file).replace(/\\/g, '/'));
+      for (const file of task.filesChanged || []) {
+        const rel = String(file).replace(/\\/g, '/');
+        if (keep(rel)) files.add(rel);
+      }
     }
-    if (state.specPath) files.add(String(state.specPath).replace(/\\/g, '/'));
-    return [...files];
+    if (state.specPath) {
+      const rel = String(state.specPath).replace(/\\/g, '/');
+      if (keep(rel)) files.add(rel);
+    }
+    return [...files].filter(keep);
   } catch (e) {
-    return [...files];
+    return [...files].filter(keep);
   }
 }
 
@@ -1217,8 +2496,10 @@ async function runShipPr(options = {}, customExecutor = null) {
   const branchFiles = listBranchFiles(executor, base, head);
   const title = buildPrTitle({ explicit: options.title, specSlug, specTitle, head, base, commits: branchCommits });
   const body = buildPrBody({
-    explicit: options.body, specSlug, specTitle, head, base,
-    commits: branchCommits, files: branchFiles, config, issueLink
+    explicit: options.body, projectRoot, specSlug, specTitle, head, base,
+    commits: branchCommits, files: branchFiles, config, issueLink,
+    runId: options.runId,
+    turbo: readRunTurboFlag(projectRoot, options.runId, specSlug, config)
   });
 
   const pushDelivery = options.push || Boolean(config.pushDelivery);
@@ -1237,12 +2518,16 @@ async function runShipPr(options = {}, customExecutor = null) {
     pushed: false,
     prePrPassed: false,
     prePrBoard: [],
+    testGateReuse: null,
     prepareDiscovery: null,
     prepareObligations: [],
     prepareAck: null,
     runStateGate: null,
+    securityGate: null,
+    conformanceDisposition: null,
     closingReference: null,
     pullRequest: null,
+    artifactCommit: null,
     // Spec 024 AC26: when merge is requested, an audit record exists from the
     // start, so a delivery that fails before the merge step still explains why
     // no merge happened.
@@ -1266,8 +2551,255 @@ async function runShipPr(options = {}, customExecutor = null) {
     error: null
   };
 
-  const log = options.json ? console.error : console.log;
-  const warn = options.json ? console.error : console.warn;
+  const baseLog = options.json ? console.error : console.log;
+  const baseWarn = options.json ? console.error : console.warn;
+
+  const identity = options.runId ? String(options.runId).trim()
+    : (specSlug ? String(specSlug).trim() : null);
+  const logFilePath = (!dryRun && identity)
+    ? resolveShipPrLogPath(projectRoot, config, identity)
+    : null;
+
+  function appendToLogFile(line) {
+    if (!logFilePath) return;
+    try {
+      fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+      fs.appendFileSync(logFilePath, String(line) + '\n', 'utf8');
+    } catch (e) {
+      // AC9: log write failures are swallowed; delivery continues.
+    }
+  }
+
+  function log(...args) {
+    const line = args.map((a) => (typeof a === 'string' ? a : (a == null ? '' : String(a)))).join(' ');
+    baseLog(...args);
+    appendToLogFile(line);
+  }
+  function warn(...args) {
+    const line = args.map((a) => (typeof a === 'string' ? a : (a == null ? '' : String(a)))).join(' ');
+    baseWarn(...args);
+    appendToLogFile(line);
+  }
+
+  // Opening line naming the active pollable log path.
+  if (logFilePath) {
+    log(`[sdw-ship-pr] progress log: ${logFilePath}`);
+  }
+
+  function runLoggedExecutor(label, cmd, opts) {
+    const startedAt = Date.now();
+    try {
+      const result = executor(cmd, opts);
+      log(`[sdw-ship-pr] ${label} finished after ${Date.now() - startedAt}ms.`);
+      return result;
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      log(`[sdw-ship-pr] ${label} failed after ${Date.now() - startedAt}ms: ${message}`);
+      throw err;
+    }
+  }
+
+  // Step 5 state persistence is shared by the normal delivery tail and the
+  // spec 00180 already-merged early exit, so both write the same Step 8 shape.
+  const persistShipState = () => {
+    if (options.runId && !dryRun) {
+      const stateFilePath = locateStateFile(projectRoot, options.runId, specSlug, config);
+      if (stateFilePath && fs.existsSync(stateFilePath)) {
+        try {
+          const stateData = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+          if (!stateData.steps) stateData.steps = {};
+
+          const hasActivePr = Boolean(report.pullRequest && (report.pullRequest.url || report.pullRequest.number));
+          const isStepCompleted = report.success
+            || (hasActivePr && (report.shipStatus === 'review_pending' || report.shipStatus === 'awaiting_merge'));
+          const existingStep8 = stateData.steps[8] || {};
+          const nowIso = new Date().toISOString();
+          stateData.steps[8] = {
+            step: 8,
+            name: 'pr_preparation',
+            status: isStepCompleted ? 'completed' : 'failed',
+            // Spec 00453 AC1: preserve the Step 8 start recorded by sdw-run
+            // (in_progress) instead of dropping it so the datasheet row can
+            // render a real started time and duration after completion.
+            startedAt: existingStep8.startedAt !== undefined ? existingStep8.startedAt : null,
+            timestamp: nowIso,
+            completedAt: isStepCompleted ? nowIso : (existingStep8.completedAt || null),
+            artifact: existingStep8.artifact !== undefined ? existingStep8.artifact : null,
+            output: {
+              ...(existingStep8.output || {}),
+              pullRequest: report.pullRequest,
+              shipStatus: report.shipStatus,
+              nonBlocking: Boolean(report.nonBlocking),
+              adaptedActivePr: Boolean(report.adaptedActivePr),
+              pushedBranch: report.pushed ? head : null,
+              merge: report.merge || null,
+              artifactCommit: report.artifactCommit || null,
+              issueClosure: report.issueClosure || null,
+              branchingSync: report.branchingSync || null,
+              reviewConvergence: report.reviewConvergence
+            }
+          };
+
+          // Spec 00436 AC2: persisting the final Step 8 state advances
+          // `updatedAt` to the persisted completion time, so downstream
+          // readers never observe the stale failed-attempt timestamp.
+          stateData.updatedAt = nowIso;
+          stateData.pullRequest = report.pullRequest;
+          stateData.shipStatus = report.shipStatus;
+          // Mirror steps[8].output.merge at top level (same `|| null` shape):
+          // sdw-batch reconciliation reads state.merge.ok, so a steps-only
+          // observed merge left the top level stale ok:false after a direct
+          // invocation. Unconditional assignment also clears a stale refusal
+          // when this invocation records no merge.
+          stateData.merge = report.merge || null;
+          if (report.branchingSync) stateData.branchingSync = report.branchingSync;
+          if (report.merge && report.merge.ok === true) {
+            stateData.status = 'completed';
+            // CR-001 (round 4): a successful ship/merge supersedes earlier
+            // Step 8 ship failures (tagged or pre-tag untagged), so status
+            // no longer advertises the stale gate error. Preserve warnings
+            // and the untagged 'git push failed:' advisory from sdw-run.
+            if (Array.isArray(stateData.errors)) {
+              stateData.errors = stateData.errors.filter((e) => {
+                if (!e) return false;
+                if (e.warning || Number(e.step) !== 8) return true;
+                return typeof e.error === 'string' && e.error.startsWith('git push failed:');
+              });
+            }
+            if (config && config.retro && config.retro.enabled) {
+              try {
+                let retroModule = null;
+                try {
+                  retroModule = require(path.join(projectRoot, 'skills', 'sdw-retro', 'scripts', 'retro.cjs'));
+                } catch {
+                  try {
+                    retroModule = require(path.join(projectRoot, '.agents', 'skills', 'sdw-retro', 'scripts', 'retro.cjs'));
+                  } catch {
+                    retroModule = require('../../sdw-retro/scripts/retro.cjs');
+                  }
+                }
+                if (retroModule && typeof retroModule.runRetro === 'function') {
+                  const retroRes = retroModule.runRetro({
+                    root: projectRoot,
+                    runId: options.runId,
+                    json: true
+                  });
+                  stateData.retro = {
+                    status: 'completed',
+                    reportJson: retroRes.outputs ? retroRes.outputs.json : null,
+                    reportMd: retroRes.outputs ? retroRes.outputs.markdown : null
+                  };
+                }
+              } catch (retroErr) {
+                stateData.retro = {
+                  status: 'failed',
+                  error: retroErr.message
+                };
+              }
+            }
+          }
+          fs.writeFileSync(stateFilePath, JSON.stringify(stateData, null, 2), 'utf8');
+          log(`[sdw-ship-pr] Updated run state at ${stateFilePath}`);
+        } catch (saveErr) {
+          warn(`[sdw-ship-pr] Warning: Could not update state file: ${saveErr.message}`);
+        }
+      }
+    }
+  };
+
+  // Spec 00436 AC3: the body assembled at ship start can carry a superseded
+  // failed Step 8 datasheet (buildPrBody renders before persistShipState
+  // writes the final completion). After final persistence, replace the
+  // datasheet section in the existing PR body with the final-state one, so
+  // a retry renders completed Step 8 exactly once. Fail-open: a refresh
+  // failure warns and never changes the delivery result.
+  // Spec 00436 AC3: track the last body this run published (creation body,
+  // or the reuse update when it replaced rather than appended), so the
+  // refresh below can fall back to it when a body read-back returns a
+  // stale pre-ship body without the generated sections.
+  let lastPublishedBody = null;
+  let lastPublishedComplete = false;
+  const refreshRunDatasheetAfterPersist = async () => {
+    try {
+      if (!options.runId || dryRun || options.body) return;
+      if (scmProviderName === 'none' || !scmContract) return;
+      const prNumber = report.pullRequest && report.pullRequest.number;
+      if (prNumber === null || prNumber === undefined || String(prNumber).trim() === '') return;
+      const stateFilePath = locateStateFile(projectRoot, options.runId, specSlug, config);
+      if (!stateFilePath || !fs.existsSync(stateFilePath)) return;
+      const finalState = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+      const turboFlag = readRunTurboFlag(projectRoot, options.runId, specSlug, config);
+      const datasheetLines = buildRunDatasheetLines({
+        projectRoot, specSlug, runId: options.runId, config, turbo: turboFlag, state: finalState
+      });
+      if (datasheetLines.length === 0) return;
+      const provider = scmContract.createScmProvider(scmProviderName, { executor });
+      if (!provider || typeof provider.updatePullRequest !== 'function') return;
+      const datasheetText = datasheetLines.join('\n').trim();
+      const existingBody = readPullRequestBody(scmProviderName, prNumber, executor);
+      // A read-back without the generated sections is stale (this run's
+      // reuse update already merged the foreign content into the body it
+      // published); refresh from that published body instead of losing
+      // the generated sections.
+      let baseBody = existingBody;
+      if (lastPublishedComplete && lastPublishedBody && lastPublishedBody.includes('## Commits')
+        && (existingBody === null || !existingBody.includes('## Commits'))) {
+        baseBody = lastPublishedBody;
+      }
+      let refreshedBody;
+      if (baseBody !== null) {
+        const cleaned = stripClosingKeywordLines(stripRunDatasheetSections(baseBody));
+        const commitsHeading = cleaned.match(/\n## Commits\b/);
+        if (commitsHeading && typeof commitsHeading.index === 'number') {
+          refreshedBody = `${cleaned.slice(0, commitsHeading.index).trimEnd()}\n\n${datasheetText}\n\n${cleaned.slice(commitsHeading.index + 1)}`;
+        } else {
+          refreshedBody = cleaned ? `${cleaned}\n\n${datasheetText}` : datasheetText;
+        }
+        const closingKeyword = issueLink.present ? issueLink.keyword : null;
+        refreshedBody = appendClosingKeyword(refreshedBody, closingKeyword);
+      } else {
+        refreshedBody = buildPrBody({
+          projectRoot, specSlug, specTitle, head, base,
+          commits: branchCommits, files: branchFiles, config, issueLink,
+          runId: options.runId, turbo: turboFlag, runState: finalState
+        });
+      }
+      refreshedBody = redactSensitiveText(refreshedBody);
+      if (baseBody !== null && refreshedBody === baseBody) return;
+      await provider.updatePullRequest({ prNumber, body: refreshedBody, appendBody: false, dryRun });
+      log(`[sdw-ship-pr] Refreshed run datasheet on PR #${prNumber} with final Step 8 state.`);
+    } catch (refreshErr) {
+      warn(`[sdw-ship-pr] Warning: Could not refresh run datasheet on pull request: ${refreshErr.message}`);
+    }
+  };
+
+  // 00223 step 4: dedicated state-artifact complement, after PR creation or
+  // reuse and before review convergence (local-only fallback when no PR
+  // exists). Non-blocking: failures record artifactCommit.ok:false and the
+  // delivery result is unchanged.
+  const recordStateArtifactsComplement = (mode) => {
+    if (shipIncludeStateArtifacts(options, config) !== true) return;
+    try {
+      report.artifactCommit = commitStateArtifactsComplement(executor, projectRoot, {
+        config,
+        includeStateArtifacts: true,
+        runId: options.runId,
+        spec: specSlug,
+        specSlug,
+        head,
+        mode,
+        dryRun,
+        sandbox: Boolean(options.sandbox)
+      });
+    } catch (e) {
+      report.artifactCommit = { ok: false, status: 'failed', mode, commit: null, files: [], pushed: false, skippedReason: null, error: e && e.message ? e.message : String(e) };
+    }
+    if (report.artifactCommit && report.artifactCommit.ok === false) {
+      warn(`[sdw-ship-pr] State-artifact complement commit failed (recorded, delivery unchanged): ${report.artifactCommit.error || 'unknown error'}`);
+    } else if (report.artifactCommit && report.artifactCommit.status === 'committed') {
+      log(`[sdw-ship-pr] Committed ${report.artifactCommit.files.length} state artifact(s) as ${report.artifactCommit.commit}${report.artifactCommit.pushed ? ' and pushed to the pull request head branch' : ' locally'} before review convergence.`);
+    }
+  };
 
   // AC7: dry-run prints the assembled body, closing keyword included, and the
   // simulated PR path issues no create or edit command.
@@ -1277,6 +2809,110 @@ async function runShipPr(options = {}, customExecutor = null) {
   }
 
   try {
+    // Spec 00180 AC1/AC3: observe existing PR state (all states) before the
+    // pre-PR gates. A MERGED PR for this head into base means delivery already
+    // landed: report it and exit 0 instead of failing in createPullRequest on
+    // a branch that has no new commits. OPEN/CLOSED-unmerged and no-PR paths
+    // keep the existing gates and create/reuse flow unchanged.
+    // Spec 00193: an OPEN PR for the same head/base outranks a historical MERGED
+    // row, and a MERGED row only describes the current delivery while its head
+    // oid still equals HEAD.
+    if (scmProviderName !== 'none' && scmContract) {
+      let observationProvider = null;
+      try {
+        observationProvider = scmContract.createScmProvider(scmProviderName, { executor });
+      } catch (observationErr) {
+        observationProvider = null;
+      }
+
+      // Read the active PR first: spec 00193 AC1 gives it precedence over any
+      // historical merged observation for the same head/base pair.
+      let activePr = null;
+      if (observationProvider && typeof observationProvider.findActivePullRequest === 'function') {
+        try {
+          activePr = await observationProvider.findActivePullRequest({ head, base });
+        } catch (activeErr) {
+          // A failed active read is treated as no active observation; the
+          // existing fail-closed gates decide, matching today's posture.
+          activePr = null;
+        }
+      }
+
+      let mergedPr = null;
+      if (observationProvider && typeof observationProvider.findMergedPullRequest === 'function') {
+        try {
+          mergedPr = await observationProvider.findMergedPullRequest({ head, base });
+        } catch (observationErr) {
+          // A failed read is not a false MERGED observation; the existing path runs.
+          mergedPr = null;
+        }
+      }
+
+      if (mergedPr && !activePr) {
+        let canExitMerged = true;
+        let headMismatch = false;
+
+        // Spec 00193 AC2/AC3: when the merged row carries a head oid, only
+        // report it as delivered while that oid still equals current HEAD.
+        // Providers whose rows lack headRefOid (ADO, older mocks) keep the
+        // spec 00180 early exit.
+        const mergedHeadOid = mergedPr.headRefOid;
+        if (mergedHeadOid) {
+          let currentHead = null;
+          try {
+            currentHead = String(executor('git rev-parse HEAD') || '').trim();
+          } catch (headErr) {
+            currentHead = null;
+          }
+          if (!currentHead || currentHead !== String(mergedHeadOid).trim()) {
+            canExitMerged = false;
+            headMismatch = true;
+            log(`[sdw-ship-pr] Pull request #${mergedPr.number} is MERGED but its head ${mergedHeadOid} differs from current HEAD (${currentHead || 'unresolved'}); continuing with the pre-PR gates.`);
+          }
+        }
+
+        if (canExitMerged && options.runId && !dryRun) {
+          // A missing run state still fails closed through the existing gate.
+          try {
+            const statePath = locateStateFile(projectRoot, options.runId, specSlug, config);
+            canExitMerged = Boolean(statePath && fs.existsSync(statePath));
+          } catch (stateErr) {
+            canExitMerged = false;
+          }
+        }
+        if (canExitMerged) {
+          report.pullRequest = {
+            number: mergedPr.number,
+            url: mergedPr.url || null,
+            head: mergedPr.head || head,
+            base: mergedPr.base || base,
+            title: mergedPr.title || '',
+            reused: true,
+            dryRun: Boolean(dryRun),
+            merged: true,
+            state: 'MERGED',
+            mergedAt: mergedPr.mergedAt || null
+          };
+          report.mergedPrObserved = true;
+          if (shipIncludeStateArtifacts(options, config) === true) {
+            report.artifactCommit = { ok: true, status: 'skipped', mode: 'remote', commit: null, files: [], pushed: false, skippedReason: 'already-merged', error: null };
+          }
+          report.shipStatus = 'delivered';
+          report.success = true;
+          report.nonBlocking = false;
+          report.adaptedActivePr = false;
+          log(`[sdw-ship-pr] Pull request #${mergedPr.number} is already MERGED (${mergedPr.url || 'no url'}); reporting it without pre-PR gates or createPullRequest.`);
+          persistShipState();
+          return report;
+        }
+        if (!headMismatch) {
+          log(`[sdw-ship-pr] Pull request #${mergedPr.number} is MERGED, but run state for "${options.runId}" is missing; continuing with the fail-closed pre-PR gates.`);
+        }
+      } else if (activePr) {
+        log(`[sdw-ship-pr] Active pull request #${activePr.number} exists for ${head} -> ${base}; converging the open PR instead of reporting a historical MERGED delivery.`);
+      }
+    }
+
     // Step 1: Pre-PR Verification Gates
     log('[sdw-ship-pr] Evaluating pre-PR requirements...');
 
@@ -1359,17 +2995,146 @@ async function runShipPr(options = {}, customExecutor = null) {
       boardRow('tests', 'skipped', 'enableTestingFeatures is false');
     } else if (!config.runAllTests) {
       boardRow('tests', 'skipped', 'runAllTests is false');
+    } else if (options.skipTests) {
+      // Spec 00152 AC4: sdw-run's internal Step 8 branch already ran the
+      // full suite (fixer hooks cannot cross into this child process), so
+      // the delegated ship gate must not run it a second time.
+      log('[sdw-ship-pr] runAllTests test gate skipped: already run by sdw-run Step 8 internal gate.');
+      boardRow('tests', 'skipped', 'full test gate already run by sdw-run Step 8 internal gate');
     } else if (dryRun) {
       log('[sdw-ship-pr] (dry-run) runAllTests not executed.');
       boardRow('tests', 'skipped', 'dry-run: tests were not executed');
     } else {
-      const testCmd = (config.verification && config.verification.testCommand) || 'npm test';
-      log(`[sdw-ship-pr] Running runAllTests (${testCmd})...`);
-      try {
-        executor(testCmd, { timeout: verificationTimeoutMs });
-        boardRow('tests', 'pass', `${testCmd} exited 0`);
-      } catch (testErr) {
-        failGate('tests', `runAllTests failed: ${testErr.message}`);
+      // Spec 00178 AC3/AC4/AC5/AC6/AC8: evaluate the Step 4 gate record for
+      // this spec (delegated with --run-id or standalone with --spec). Any
+      // missing/corrupt/stale/non-passing record reruns the local test suite.
+      let currentHash = null;
+      let reuse = { reuse: false, reason: 'not-evaluated' };
+      if (!specSlug) {
+        reuse = { reuse: false, reason: 'no-spec-slug' };
+      } else if (!gateRecord) {
+        reuse = { reuse: false, reason: 'gate-record-unavailable' };
+      } else {
+        try {
+          currentHash = gateRecord.computeTreeHash(projectRoot);
+          const recorded = gateRecord.readGateRecord(projectRoot, specSlug);
+          reuse = recorded.ok
+            ? gateRecord.shouldReuseTestGate(recorded.record, currentHash, specSlug)
+            : { reuse: false, reason: recorded.reason };
+        } catch (e) {
+          reuse = { reuse: false, reason: `gate-record-error: ${e.message}` };
+        }
+      }
+      report.testGateReuse = { ...reuse, treeHash: currentHash, specSlug: specSlug || null };
+      if (reuse.reuse) {
+        const evidence = `Step 4 test gate passed on identical tree hash ${currentHash}`;
+        log(`[sdw-ship-pr] ${evidence}; skipping local test-suite rerun.`);
+        boardRow('tests', 'skipped', evidence);
+      } else {
+        const testCmd = (config.verification && config.verification.testCommand) || 'npm test';
+        log(`[sdw-ship-pr] Running runAllTests test gate (${testCmd}); expected duration up to ${verificationTimeoutMs}ms (timeout budget); gate record: ${reuse.reason}.`);
+        try {
+          runLoggedExecutor('runAllTests test gate', testCmd, { timeout: verificationTimeoutMs, maxBuffer: 64 * 1024 * 1024 });
+          boardRow('tests', 'pass', `${testCmd} exited 0`);
+        } catch (testErr) {
+          failGate('tests', `runAllTests failed: ${testErr.message}`);
+        }
+      }
+    }
+
+    // Spec 00407 AC6/AC7: beside the product test gate, run the active
+    // spec's conformance tests, then fail closed while any conformance file
+    // remains undisposed under tests/conformance/{specSlug}/. Rows are
+    // emitted only for a spec-scoped ship; dry-run reports both skipped.
+    if (specSlug) {
+      let confFiles = [];
+      if (dryRun) {
+        log('[sdw-ship-pr] (dry-run) conformance tests not executed.');
+        boardRow('conformance', 'skipped', 'dry-run: conformance tests were not executed');
+      } else if (config.enableTestingFeatures === false) {
+        boardRow('conformance', 'skipped', 'enableTestingFeatures is false');
+      } else if (!conformanceTests || typeof conformanceTests.discoverConformanceTests !== 'function') {
+        failGate('conformance', 'conformance tests failed: conformance_tests.cjs is unavailable');
+      } else {
+        try {
+          const patterns = config.implementation && Array.isArray(config.implementation.testPatterns)
+            ? config.implementation.testPatterns
+            : undefined;
+          confFiles = conformanceTests.discoverConformanceTests(projectRoot, specSlug, patterns);
+        } catch (confErr) {
+          failGate('conformance', `conformance tests failed: ${confErr.message}`);
+        }
+        if (confFiles.length === 0 && !gateFailures.some((m) => m.startsWith('conformance tests failed'))) {
+          boardRow('conformance', 'skipped', `no conformance tests under tests/conformance/${specSlug}/`);
+        } else if (confFiles.length > 0) {
+          let confCommand = '';
+          try {
+            confCommand = conformanceTests.resolveConformanceCommand(config.verification, confFiles);
+          } catch (confErr) {
+            failGate('conformance', `conformance tests failed: ${confErr.message}`);
+          }
+          if (confCommand) {
+            log(`[sdw-ship-pr] Running conformance tests for "${specSlug}" (${confCommand})...`);
+            const confEnv = { ...process.env };
+            delete confEnv.NODE_TEST_CONTEXT;
+            const confResult = spawnSync(confCommand, {
+              cwd: projectRoot,
+              env: confEnv,
+              shell: true,
+              encoding: 'utf8',
+              timeout: verificationTimeoutMs,
+              maxBuffer: 64 * 1024 * 1024
+            });
+            if (confResult.error) {
+              failGate('conformance', `conformance tests failed (${confFiles.join(', ')}): ${confResult.error.message}`);
+            } else if (confResult.status !== 0) {
+              failGate('conformance', `conformance tests failed with exit code ${confResult.status === null ? 'null' : confResult.status} (${confFiles.join(', ')})`);
+            } else {
+              boardRow('conformance', 'pass', `conformance tests passed (${confFiles.join(', ')})`);
+            }
+          }
+        }
+      }
+
+      if (dryRun) {
+        log('[sdw-ship-pr] (dry-run) conformance disposition not evaluated.');
+        boardRow('conformance-disposition', 'skipped', 'dry-run: conformance disposition was not evaluated');
+      } else {
+        try {
+          const disposition = evaluateConformanceDisposition(projectRoot, config, specSlug);
+          const problems = [
+            ...disposition.errors,
+            ...disposition.undisposed.map((file) => `undisposed conformance test remains: ${file}`)
+          ];
+          report.conformanceDisposition = {
+            specSlug,
+            promoted: disposition.promoted,
+            retired: disposition.retired,
+            undisposed: disposition.undisposed,
+            recordPath: disposition.recordRel
+          };
+          if (problems.length > 0) {
+            failGate('conformance-disposition', `conformance disposition incomplete: ${problems.join('; ')}`);
+          } else {
+            if (disposition.record !== null || disposition.promoted.length > 0 || disposition.retired.length > 0) {
+              writeConformanceDispositionRecord(
+                disposition.recordPath, specSlug, disposition.promoted, disposition.retired
+              );
+            }
+            const parts = [];
+            if (disposition.promoted.length > 0) parts.push(`promoted: ${disposition.promoted.join(', ')}`);
+            if (disposition.retired.length > 0) parts.push(`retired: ${disposition.retired.join(', ')}`);
+            boardRow(
+              'conformance-disposition',
+              'pass',
+              parts.length > 0
+                ? `all conformance tests dispositioned (${parts.join('; ')})`
+                : `no conformance tests remain under tests/conformance/${specSlug}/`
+            );
+          }
+        } catch (dispErr) {
+          failGate('conformance-disposition', `conformance disposition failed: ${dispErr.message}`);
+        }
       }
     }
 
@@ -1391,21 +3156,36 @@ async function runShipPr(options = {}, customExecutor = null) {
           throw new Error('Security checks enabled but the sdw-security-checks scanner is unavailable.');
         }
 
-        // Scan the worktree: pre-PR changes are not staged yet.
-        const scanResult = securityScanner.scan({ root: projectRoot, staged: false });
+        // Scan branch range + commit metadata + branch name + PR title/body
+        // (spec 00385): this board gate runs before push and before PR
+        // create/update, so a leak planted in an existing branch commit
+        // blocks publishing. Falls back to worktree+metadata when the
+        // base/head refs are not both resolvable locally.
+        const scanResult = runShipSecurityGate({
+          projectRoot, config, options, executor, head, base,
+          prTitle: options.title || title,
+          prBody: options.body || body
+        });
+        report.securityGate = {
+          visibility: scanResult.visibility || 'private',
+          mode: scanResult.mode || 'worktree',
+          exitCode: scanResult.exitCode,
+          findings: (scanResult.findings || []).map(f => ({ file: f.file, line: f.line, type: f.type, severity: f.severity }))
+        };
         if (scanResult.exitCode !== 0) {
-          throw new Error(`Security checks failed: ${scanResult.message || 'blocking findings detected'}`);
+          throw new Error(`Security checks failed: ${redactSensitiveText(scanResult.message || 'blocking findings detected')}`);
         }
-        boardRow('security', 'pass', 'sdw-security-checks found no blocking leak');
+        boardRow('security', 'pass', `sdw-security-checks found no blocking leak (${scanResult.mode || 'worktree'}, repository visibility: ${scanResult.visibility || 'private'})`);
       } catch (securityErr) {
         failGate('security', securityErr.message);
       }
     }
 
-    // Constitution hook (spec 00089 AC2): while disabled the row is skipped
-    // and nothing is written. The row is emitted when the effective config
-    // carries a constitution section (loadConfig always resolves one), so a
-    // failure is recorded without blocking delivery.
+    // Constitution hook (spec 00089 AC2, spec 00504 AC5/AC6): while disabled
+    // the row is skipped and nothing is written. The row is emitted when the
+    // effective config carries a constitution section (loadConfig always
+    // resolves one); a failure of update, build-site, or check fails closed
+    // via failGate so push/PR creation is blocked.
     if (config && Object.prototype.hasOwnProperty.call(config, 'constitution')) {
       const constitutionEnabled = Boolean(config.constitution && config.constitution.enabled === true);
       if (!constitutionEnabled) {
@@ -1423,17 +3203,24 @@ async function runShipPr(options = {}, customExecutor = null) {
           ];
           const projectScript = candidates.find((candidate) => fs.existsSync(candidate));
           if (!projectScript) throw new Error('sdw-project script not found');
+          const outputOf = (res) => [res.stderr, res.stdout].filter(Boolean).map((text) => text.trim()).filter(Boolean).join('\n');
+          const throwWithOutput = (label, res) => {
+            const output = outputOf(res);
+            throw new Error(`${label} failed with exit code ${res.status}${output ? `: ${output}` : ''}`);
+          };
           const res = spawnSync(process.execPath, [projectScript, 'update', '--spec', specSlug, '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
-          if (res.status !== 0) throw new Error(`sdw-project update failed with exit code ${res.status}`);
+          if (res.status !== 0) throwWithOutput('sdw-project update', res);
           // Keep the generated constitution page in the same delivery commit.
           const siteScript = path.join(projectRoot, 'scripts', 'build-site.cjs');
           if (fs.existsSync(siteScript)) {
             const site = spawnSync(process.execPath, [siteScript, '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
-            if (site.status !== 0) throw new Error(`build-site regeneration failed with exit code ${site.status}`);
+            if (site.status !== 0) throwWithOutput('build-site regeneration', site);
           }
+          const checkRes = spawnSync(process.execPath, [projectScript, 'check', '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
+          if (checkRes.status !== 0) throwWithOutput('sdw-project check', checkRes);
           boardRow('constitution', 'pass', `sdw-project update --spec ${specSlug} exited 0`);
         } catch (constitutionErr) {
-          boardRow('constitution', 'fail', `constitution update failed: ${constitutionErr.message}`);
+          failGate('constitution', `constitution gate failed: ${constitutionErr.message}`);
         }
       }
     }
@@ -1451,8 +3238,13 @@ async function runShipPr(options = {}, customExecutor = null) {
       report.runStateGate = runStateGate;
       if (runStateGate.passed) {
         const stepsLabel = runStateGate.codeReviewRequired ? 'step 4, step 6 and step 7' : 'step 4 and step 6';
-        log(`[sdw-ship-pr] Run-state gate passed: ${stepsLabel} completed, score ${runStateGate.score} >= scoreMin ${runStateGate.scoreMin}.`);
-        boardRow('runState', 'pass', `${stepsLabel} completed; score ${runStateGate.score} >= scoreMin ${runStateGate.scoreMin}`);
+        if (runStateGate.turboSatisfied) {
+          log('[sdw-ship-pr] Run-state gate passed: step 4 and step 6 completed; score check turbo-satisfied (Step 5 skipped: turbo).');
+          boardRow('runState', 'pass', 'step 4 and step 6 completed; score check turbo-satisfied (Step 5 skipped: turbo)');
+        } else {
+          log(`[sdw-ship-pr] Run-state gate passed: ${stepsLabel} completed, score ${runStateGate.score} >= scoreMin ${runStateGate.scoreMin}.`);
+          boardRow('runState', 'pass', `${stepsLabel} completed; score ${runStateGate.score} >= scoreMin ${runStateGate.scoreMin}`);
+        }
       } else {
         warn(`[sdw-ship-pr] Run-state gate failed: ${runStateGate.reason}.`);
         failGate('runState', `run-state gate failed for "${options.runId}": ${runStateGate.reason}`);
@@ -1572,6 +3364,9 @@ async function runShipPr(options = {}, customExecutor = null) {
           const dirtyCommit = commitDirtyWorktree(executor, projectRoot, {
             approved: effectiveApproved,
             runFiles,
+            config,
+            includeStateArtifacts: config.includeStateArtifacts,
+            projectRoot,
             message: options.dirtyCommitMessage || config.dirtyCommitMessage
           });
           if (dirtyCommit) {
@@ -1597,11 +3392,81 @@ async function runShipPr(options = {}, customExecutor = null) {
       }
     }
 
+    // Spec 00132: bounded waits emit progress lines so a healthy wait is
+    // distinguishable from a hang. Shared by the convergence poll sleeps,
+    // the confirmation settle, the native check watch heartbeat, and the
+    // merge settle poll. The summary reuses the last check snapshot already
+    // fetched by the caller (no extra provider poll): awaitChecksToStart,
+    // each convergence round, the confirmation snapshot, and each merge
+    // settle poll refresh it from their own status reads.
+    let lastChecksSnapshot = [];
+    const FAILED_CHECK_STATES = new Set(['fail', 'failure', 'failed', 'action_required', 'rejected', 'broken', 'timed_out', 'startup_failure']);
+    const SUPERSEDED_CHECK_STATES = new Set(['cancelled', 'cancel']);
+    const PENDING_CHECK_STATES = new Set(['pending', 'in_progress', 'queued', 'waiting', 'running']);
+    const stateOf = c => String(c.state || '').toLowerCase();
+    const bucketOf = c => String(c.bucket || '').toLowerCase();
+    const isFailedCheck = c => !isSupersededCheck(c) && (FAILED_CHECK_STATES.has(stateOf(c)) || FAILED_CHECK_STATES.has(bucketOf(c)));
+    const isSupersededCheck = c => SUPERSEDED_CHECK_STATES.has(stateOf(c)) || SUPERSEDED_CHECK_STATES.has(bucketOf(c));
+    // Only known terminal pass states classify as passed (spec 00099);
+    // an unknown/non-terminal state stays pending, never passed.
+    const PASSED_CHECK_STATES = new Set(['pass', 'passed', 'success', 'successful', 'succeeded', 'neutral', 'skipped', 'skipping', 'approved', 'notapplicable']);
+    const checkClassOf = c => {
+      if (!c || typeof c !== 'object') return 'pending';
+      const bucket = bucketOf(c);
+      // AC1 explicit gh buckets first: cancel is terminal-superseded,
+      // fail is terminal-failed, pass/skipping are terminal-passed, and
+      // pending (or any non-terminal legacy state) stays pending.
+      if (isSupersededCheck(c)) return 'superseded';
+      if (bucket === 'fail' || FAILED_CHECK_STATES.has(stateOf(c))) return 'failed';
+      if (GH_PASS_BUCKETS.has(bucket) || PASSED_CHECK_STATES.has(stateOf(c)) || PASSED_CHECK_STATES.has(bucket)) return 'passed';
+      return 'pending';
+    };
+    const isTerminalCheck = c => Boolean(c && typeof c === 'object'
+      && (GH_TERMINAL_BUCKETS.has(bucketOf(c)) || checkClassOf(c) !== 'pending'));
+    // Spec 00137 AC2/AC3: a provider-flagged malformed/empty rollup carries
+    // its raw output and stderr; an empty-but-valid snapshot has no flag.
+    const rollupFailureOf = (status) => {
+      if (!status || typeof status !== 'object') return null;
+      if (status.rollupMalformed) return String(status.rollupError || 'Malformed or empty check rollup');
+      if (status.rollupError) return String(status.rollupError);
+      return null;
+    };
+    const rollupRawOf = (status) => (status && typeof status === 'object' ? String(status.rawOutput || status.raw || '') : '');
+    const rollupStderrOf = (status) => (status && typeof status === 'object' ? String(status.stderr || '') : '');
+    const summarizeChecks = (checks) => {
+      if (!Array.isArray(checks) || checks.length === 0) return 'no checks reported yet';
+      let passed = 0;
+      let failed = 0;
+      let pending = 0;
+      for (const check of checks) {
+        const cls = check ? checkClassOf(check) : 'pending';
+        if (cls === 'passed') passed += 1;
+        else if (cls === 'failed') failed += 1;
+        else pending += 1;
+      }
+      return `${checks.length} checks (pass: ${passed}, pending: ${pending}, fail: ${failed})`;
+    };
+    const sleepWithProgress = async (sleepMs, startedAt = Date.now(), cadenceMs = Math.max(1000, Number(options.pollIntervalMs) || 20000), label = 'Waiting for checks') => {
+      if (!(sleepMs > 0)) return;
+      const cadence = Math.max(1, cadenceMs);
+      const logProgress = () => log(`[sdw-ship-pr] ${label}: elapsed ${Date.now() - startedAt}ms; ${summarizeChecks(lastChecksSnapshot)} (poll interval ${cadence}ms).`);
+      // Entry heartbeat: the wait is visible from its start, not only its end.
+      logProgress();
+      let remainingMs = sleepMs;
+      while (remainingMs > 0) {
+        const chunkMs = Math.min(remainingMs, cadence);
+        await new Promise(r => setTimeout(r, chunkMs));
+        remainingMs -= chunkMs;
+        logProgress();
+      }
+    };
+
     // Step 3: Pull Request Creation / Idempotent Reuse
     if (scmProviderName === 'none') {
       log('[sdw-ship-pr] scmProvider is set to "none". Skipping remote pull request creation.');
       report.shipStatus = 'delivered_local';
       report.success = true;
+      recordStateArtifactsComplement('local');
     } else {
       if (!scmContract) {
         throw new Error('SCM provider contract module is unavailable.');
@@ -1634,8 +3499,13 @@ async function runShipPr(options = {}, customExecutor = null) {
       };
 
       log(`[sdw-ship-pr] Pull request ${prResult.reused ? 'reused' : 'created'}: ${prResult.url || '(dry-run simulated)'}`);
+      lastPublishedBody = body;
+      lastPublishedComplete = !prResult.reused;
 
-      // When an active PR is open/reused, complement the PR and update description if relevant
+      // When an active PR is reused, rebuild the body from the current head so
+      // later pushes are reflected instead of leaving the creation-time prose
+      // frozen. Spec 00179 AC2/AC3: keep ## Summary/## Delivery summary and the
+      // closing keyword while replacing the stale summary content.
       if (prResult.reused && prResult.number && typeof provider.updatePullRequest === 'function') {
         const headCommit = safeGit(executor, 'git rev-parse --short HEAD').trim() || 'HEAD';
         const latestList = branchCommits.slice(0, 5).map((c) => `- \`${c.short}\` ${c.subject}`).join('\n');
@@ -1643,32 +3513,46 @@ async function runShipPr(options = {}, customExecutor = null) {
           `### Amending Delivery${specSlug && specSlug !== 'unspecified' ? `: ${specSlug}` : ''}`,
           `- Commit: \`${headCommit}\``,
           `- HEAD: \`${headCommit}\``,
-          `- Timestamp: ${new Date().toISOString()}`,
           `- Commits in range \`${base}..${head}\`: ${branchCommits.length}`,
           `- Files changed: ${branchFiles.length}`,
           latestList ? `#### Latest commits\n${latestList}` : null
         ].filter(Boolean).join('\n');
-        const amendment = options.body || amendmentNote || body;
         const closingKeyword = issueLink.present ? issueLink.keyword : null;
-        let newBodyContent = amendment;
-        let appendBody = true;
-        if (closingKeyword) {
-          // AC6: the body carries the closing keyword exactly once. Read the
-          // reused body, drop any previous closing line, and rewrite in one write.
-          const existingBody = readPullRequestBody(scmProviderName, prResult.number, executor);
-          if (existingBody !== null) {
-            const combined = [existingBody, amendment].filter((part) => String(part || '').trim()).join('\n\n---\n\n');
-            newBodyContent = appendClosingKeyword(combined, closingKeyword);
-            appendBody = false;
-          } else {
-            // The existing body could not be read; append the amendment with the
-            // keyword rather than overwrite content this run did not see.
-            newBodyContent = appendClosingKeyword(amendment, closingKeyword);
-          }
+        const existingBody = readPullRequestBody(scmProviderName, prResult.number, executor);
+        // `body` was assembled from the current head commits at the start of
+        // this ship; strip its keyword so the combined body carries it once.
+        const currentBody = stripClosingKeywordLines(options.body || body);
+        const parts = [currentBody];
+        if (existingBody !== null) {
+          const strippedExisting = stripClosingKeywordLines(existingBody);
+          // Replace, never accumulate: drop segments that are previous
+          // ship-generated bodies (## Summary) or superseded amendment notes,
+          // and keep only foreign existing content (for example a body written
+          // outside ship-pr) plus the amendment describing the current head.
+          // Ship-generated bodies carry no internal separator, so the join
+          // separator delimits whole prior bodies.
+          const preservedSegments = String(strippedExisting || '')
+            .split('\n\n---\n\n')
+            .map((segment) => stripRunDatasheetSections(segment.trim()).trim())
+            .filter((segment) => segment
+              && segment !== currentBody.trim()
+              && !segment.startsWith('## Summary')
+              && !(segment.startsWith('### Amending Delivery') && !segment.includes(`- Commit: \`${headCommit}\``)));
+          if (preservedSegments.length > 0) parts.push(preservedSegments.join('\n\n---\n\n'));
         }
-        if (newBodyContent || (!options.title && title)) {
+        // Guard on the amendment's own commit line, not a bare hash substring:
+        // the head hash also appears in the ## Commits list of every body.
+        if (!options.body && amendmentNote && !(existingBody && existingBody.includes(`- Commit: \`${headCommit}\``))) parts.push(amendmentNote);
+        let newBodyContent = parts.filter((part) => String(part || '').trim()).join('\n\n---\n\n');
+        if (closingKeyword) newBodyContent = appendClosingKeyword(newBodyContent, closingKeyword);
+        newBodyContent = redactSensitiveText(newBodyContent);
+        // When the live body could not be read, let the provider append our
+        // regenerated content to it rather than overwrite unseen content.
+        const appendBody = existingBody === null;
+        const unchangedBody = existingBody !== null && newBodyContent === existingBody;
+        if ((newBodyContent && !unchangedBody) || (!options.title && title)) {
           try {
-            log(`[sdw-ship-pr] Notice: Amending an active pull request while review/approval is pending is not a recommended practice, but adapting as a non-blocking operation: complementing PR #${prResult.number} description with amending delivery...`);
+            log(`[sdw-ship-pr] Notice: Amending an active pull request while review/approval is pending is not a recommended practice, but adapting as a non-blocking operation: updating PR #${prResult.number} description with the current head summary...`);
             await provider.updatePullRequest({
               prNumber: prResult.number,
               title: options.title ? undefined : title,
@@ -1676,12 +3560,16 @@ async function runShipPr(options = {}, customExecutor = null) {
               appendBody,
               dryRun
             });
+            lastPublishedBody = newBodyContent;
+            lastPublishedComplete = !appendBody;
             log(`[sdw-ship-pr] Successfully updated PR description for PR #${prResult.number}.`);
           } catch (editErr) {
             warn(`[sdw-ship-pr] Warning: Could not update description for active PR #${prResult.number}: ${editErr.message}`);
           }
         }
       }
+
+      recordStateArtifactsComplement('remote');
 
       // Step 4: Post-PR Review Convergence
       if (scmCodeReviewEnabled) {
@@ -1692,6 +3580,11 @@ async function runShipPr(options = {}, customExecutor = null) {
           : Math.max(0, Number(options.pollIntervalMs) || 0);
         // Native SCM wait first: a provider that supports watch blocks until the
         // checks settle, so no shell timer is needed. Otherwise interval polling.
+        // Spec 00132: announce the watch budget before the support probe (itself
+        // a `gh run watch` call) and before any blocking watch.
+        if (pollIntervalMs > 0 && !dryRun && options.nativeWatch !== false && prResult.number) {
+          log(`[sdw-ship-pr] Native check watch budget: if supported, watching until checks settle (refresh every ${Math.max(1, Math.ceil(pollIntervalMs / 1000) || 10)}s); otherwise the bounded poll interval (${pollIntervalMs}ms) applies.`);
+        }
         const nativeWatch = pollIntervalMs > 0
           && !dryRun
           && options.nativeWatch !== false
@@ -1710,20 +3603,73 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (previous && (previous.detected || !record.detected)) return;
           report.reviewConvergence.checksStart = record;
         };
+        // Spec 00137 AC2/AC5: empty/malformed rollups get a bounded number of
+        // retries (checks-start timeout in awaitChecksToStart, this poll cap
+        // on direct round reads), then the wait terminates with a loud error
+        // carrying the raw output and stderr instead of looping as pending.
+        const MAX_MALFORMED_ROLLUP_POLLS = 3;
+        let rollupFailure = null;
+        let lastRollupError = null;
+        let lastRollupRawOutput = '';
+        let lastRollupStderr = '';
+        let consecutiveMalformedPolls = 0;
+        const setRollupFailure = (message) => {
+          if (!rollupFailure) rollupFailure = message;
+          report.reviewConvergence.rollupError = rollupFailure;
+          report.reviewConvergence.rollupMalformed = true;
+          report.reviewConvergence.rawOutput = lastRollupRawOutput || null;
+          report.reviewConvergence.stderr = lastRollupStderr || null;
+          return rollupFailure;
+        };
+        const noteRollupSnapshot = (status) => {
+          if (status && Array.isArray(status.checks)) lastChecksSnapshot = status.checks;
+          const failure = rollupFailureOf(status);
+          if (failure) {
+            consecutiveMalformedPolls += 1;
+            lastRollupError = failure;
+            lastRollupRawOutput = rollupRawOf(status);
+            lastRollupStderr = rollupStderrOf(status);
+            return failure;
+          }
+          if (status && Array.isArray(status.checks) && status.checks.length > 0) consecutiveMalformedPolls = 0;
+          return null;
+        };
+        const boundedRollupError = (attempts, waitedMs) => setRollupFailure(
+          `Malformed or empty check rollup after ${attempts} poll attempt(s) over ${waitedMs}ms (bounded retries exhausted): ${lastRollupError || 'empty check rollup: no checks reported'}; raw output: ${lastRollupRawOutput || '<empty>'}; stderr: ${lastRollupStderr || '<none>'}`
+        );
+        // Spec 00132 progress helpers (sleepWithProgress, summarizeChecks,
+        // lastChecksSnapshot) are defined once above Step 3 so the merge
+        // settle poll reuses the same sleep.
         const awaitChecksToStart = async () => {
+          if (rollupFailure) return;
           if (dryRun || pollIntervalMs <= 0 || checksStartTimeoutMs <= 0 || !prResult.number) return;
           const startedAt = Date.now();
           let polls = 0;
           while (true) {
             polls += 1;
             let observed = 0;
+            let pollFailure = null;
             try {
               const snapshot = await provider.checkPrStatus(prResult.number);
-              observed = snapshot && Array.isArray(snapshot.checks) ? snapshot.checks.length : 0;
+              pollFailure = noteRollupSnapshot(snapshot);
+              observed = !pollFailure && snapshot && Array.isArray(snapshot.checks) ? snapshot.checks.length : 0;
+              if (!pollFailure && observed === 0 && snapshot) {
+                lastRollupRawOutput = rollupRawOf(snapshot);
+                lastRollupStderr = rollupStderrOf(snapshot);
+              }
             } catch (e) {
+              // AC3: a thrown rollup poll keeps its raw output and stderr.
               observed = 0;
+              pollFailure = String((e && e.message) || e);
+              consecutiveMalformedPolls += 1;
+              lastRollupError = pollFailure;
+              lastRollupRawOutput = String((e && e.rawOutput) || '');
+              lastRollupStderr = String((e && e.stderr) || (e && e.message) || '');
             }
             const waitedMs = Date.now() - startedAt;
+            // Segmented progress per bounded poll attempt (00132 shape):
+            // attempt count, elapsed time, and the current check summary.
+            log(`[sdw-ship-pr] Waiting for checks to start: elapsed ${waitedMs}ms; attempt ${polls}; ${pollFailure ? 'malformed/empty check rollup' : summarizeChecks(lastChecksSnapshot)} (checks-start timeout ${checksStartTimeoutMs}ms).`);
             if (observed > 0) {
               recordChecksStart({ detected: true, waitedMs, polls });
               if (waitedMs >= 1000) {
@@ -1733,7 +3679,12 @@ async function runShipPr(options = {}, customExecutor = null) {
             }
             if (waitedMs + checksStartIntervalMs > checksStartTimeoutMs) {
               recordChecksStart({ detected: false, waitedMs, polls });
-              warn(`[sdw-ship-pr] No check run started within ${checksStartTimeoutMs}ms; continuing with ${nativeWatch ? 'the native check watch' : 'the poll interval'}.`);
+              // AC2/AC5: an empty or malformed rollup on every bounded poll
+              // terminates the wait with this loud error (raw output and
+              // stderr attached) instead of handing off to an unbounded
+              // native/poll loop that can never see a terminal bucket.
+              const message = boundedRollupError(polls, waitedMs);
+              warn(`[sdw-ship-pr] ${message}`);
               return;
             }
             await new Promise(r => setTimeout(r, checksStartIntervalMs));
@@ -1741,25 +3692,106 @@ async function runShipPr(options = {}, customExecutor = null) {
         };
         const waitForNextRound = async () => {
           await awaitChecksToStart();
+          // AC2/AC5: the bounded checks-start wait already exhausted its
+          // retries on an empty/malformed rollup; do not enter the native
+          // watch or poll sleep that would loop on the same broken data.
+          if (rollupFailure) return;
           if (nativeWatch && prResult.number) {
             try {
               const seconds = Math.max(1, Math.ceil(pollIntervalMs / 1000) || 10);
-              log(`[sdw-ship-pr] Waiting with native check watch (${scmProviderName} PR #${prResult.number}).`);
-              const watchedRaw = await provider.watchPrChecks(prResult.number, { intervalSeconds: seconds });
+              log(`[sdw-ship-pr] Waiting with native check watch (${scmProviderName} PR #${prResult.number}). Expected wait budget: watching until checks settle, refreshed every ${seconds}s.`);
+              // The production executor is execSync, which blocks the event
+              // loop for the whole watch, so a setInterval heartbeat can
+              // never tick during it. Segment the watch instead: each chunk
+              // is bounded to one poll cadence via the provider timeout,
+              // and elapsed+summary progress is logged (with a refreshed
+              // check snapshot) between chunks, where the event loop is
+              // free again. A chunk that only timed out continues; a chunk
+              // that actually completes ends the wait with the semantics
+              // below (success returns, any other outcome falls back).
+              const watchStartedAt = Date.now();
+              const logWatchProgress = () => log(`[sdw-ship-pr] Waiting for checks: elapsed ${Date.now() - watchStartedAt}ms; ${summarizeChecks(lastChecksSnapshot)} (native check watch, PR #${prResult.number}; poll interval ${pollIntervalMs}ms).`);
+              logWatchProgress();
+              const segmentMs = Math.max(1000, pollIntervalMs);
+              const nativeWatchBudgetMs = 600000;
+              const maxSegments = Math.max(1, Math.ceil(nativeWatchBudgetMs / segmentMs));
+              const isTimeoutText = (value) => /timed?\s*out|ETIMEDOUT/i.test(String(value || ''));
+              const isTimeoutEntry = (entry) => Boolean(entry && !entry.ok && isTimeoutText(entry.reason));
+              const isTimeoutError = (err) => Boolean(err && (err.code === 'ETIMEDOUT' || (err.killed && err.signal === 'SIGTERM') || isTimeoutText(err.message) || isTimeoutText(err.code)));
+              const refreshSnapshotAndLog = async (attempts = 1) => {
+                try {
+                  const snapshot = await provider.checkPrStatus(prResult.number);
+                  const failure = noteRollupSnapshot(snapshot);
+                  if (failure) {
+                    // AC2: a malformed rollup after an earlier good poll is
+                    // an error state, never silently resumed as pending.
+                    boundedRollupError(attempts, Date.now() - watchStartedAt);
+                  }
+                } catch (e) {
+                  if (e && /malformed or empty/i.test(e.message || '')) {
+                    lastRollupError = e.message;
+                    lastRollupRawOutput = String(e.rawOutput || '');
+                    lastRollupStderr = String(e.stderr || e.message || '');
+                    boundedRollupError(attempts, Date.now() - watchStartedAt);
+                  }
+                  // Otherwise keep the last snapshot; the progress line still logs.
+                }
+                logWatchProgress();
+              };
               let watched = [];
-              try { watched = JSON.parse(String(watchedRaw || '[]')); } catch (e) { watched = []; }
-              if (Array.isArray(watched) && watched.length > 0 && watched.every(w => w && w.ok)) return;
+              let completed = false;
+              for (let segment = 0; segment < maxSegments; segment++) {
+                let watchedRaw;
+                try {
+                  watchedRaw = await provider.watchPrChecks(prResult.number, { intervalSeconds: seconds, timeoutMs: segmentMs });
+                } catch (segmentErr) {
+                  if (isTimeoutError(segmentErr) && segment + 1 < maxSegments) {
+                    await refreshSnapshotAndLog(segment + 1);
+                    if (rollupFailure) break;
+                    continue;
+                  }
+                  throw segmentErr;
+                }
+                try { watched = JSON.parse(String(watchedRaw || '[]')); } catch (e) { watched = []; }
+                if (Array.isArray(watched) && watched.length > 0 && watched.every(w => w && w.ok)) {
+                  completed = true;
+                  break;
+                }
+                // Segment killed by its timeout (every failure entry is a
+                // timeout): refresh the snapshot, log progress, watch again.
+                const segmentTimedOut = Array.isArray(watched) && watched.length > 0
+                  && watched.some(isTimeoutEntry)
+                  && watched.every(w => (w && w.ok) || isTimeoutEntry(w));
+                if (segmentTimedOut && segment + 1 < maxSegments) {
+                  await refreshSnapshotAndLog(segment + 1);
+                  if (rollupFailure) break;
+                  continue;
+                }
+                break;
+              }
+              if (rollupFailure) return;
+              if (completed) return;
               // No run was watched successfully (for example every watch
-              // failed instantly): fall through to the poll interval so the
-              // round still waits instead of burning the iteration budget.
+              // failed instantly, or the segmented budget ran out): fall
+              // through to the poll interval so the round still waits
+              // instead of burning the iteration budget.
               warn('[sdw-ship-pr] Native check watch reported no successful run watch; falling back to the poll interval.');
             } catch (watchErr) {
+              if (watchErr && (watchErr.rollupMalformed || /malformed or empty/i.test(watchErr.message || ''))) {
+                // AC2/AC3: a malformed rollup terminates the wait loudly with
+                // the raw output and stderr attached, not a poll fallback.
+                lastRollupError = watchErr.message;
+                lastRollupRawOutput = String(watchErr.rawOutput || '');
+                lastRollupStderr = String(watchErr.stderr || watchErr.message || '');
+                warn(`[sdw-ship-pr] ${boundedRollupError(consecutiveMalformedPolls || 1, pollIntervalMs)}`);
+                return;
+              }
               // The watch can end early (no checks registered yet, runner errors).
               // Fall through to the interval fallback so the settle period is kept.
               warn(`[sdw-ship-pr] Native check watch ended (${watchErr.message}); falling back to the poll interval.`);
             }
           }
-          if (pollIntervalMs > 0) await new Promise(r => setTimeout(r, pollIntervalMs));
+          if (pollIntervalMs > 0) await sleepWithProgress(pollIntervalMs);
         };
         // Confirmation settle (spec 00099, CR-001): a native watch returns
         // immediately for already-finished runs, so waitForNextRound alone
@@ -1771,24 +3803,124 @@ async function runShipPr(options = {}, customExecutor = null) {
           const settleMs = Math.max(pollIntervalMs, 1000);
           const startedAt = Date.now();
           await waitForNextRound();
+          if (rollupFailure) return;
           const elapsedMs = Date.now() - startedAt;
           if (elapsedMs < settleMs) {
-            await new Promise(r => setTimeout(r, settleMs - elapsedMs));
+            await sleepWithProgress(settleMs - elapsedMs, startedAt);
           }
         };
         const confirmConverged = async () => {
           await waitForConfirmationSettle();
+          if (rollupFailure) {
+            return { confirmedStatus: null, confirmedThreads: await provider.listReviewThreads(prResult.number), converged: false };
+          }
           const confirmedStatus = await provider.checkPrStatus(prResult.number);
+          noteRollupSnapshot(confirmedStatus);
+          const confirmedFailure = rollupFailureOf(confirmedStatus);
           const confirmedThreads = await provider.listReviewThreads(prResult.number);
           report.reviewConvergence.activeThreads = confirmedThreads.activeCount;
           return {
             confirmedStatus,
             confirmedThreads,
-            converged: Boolean(confirmedStatus && confirmedStatus.allPassed && confirmedThreads.activeCount === 0)
+            converged: Boolean(!confirmedFailure && confirmedStatus && confirmedStatus.allPassed && confirmedThreads.activeCount === 0)
           };
         };
         const reviewFixCommand = options.reviewFixCommand || config.reviewFixCommand || null;
         const testCommand = (config.verification && config.verification.testCommand) || 'npm test';
+        const resolveReviewFixTestCommand = (beforeSet) => {
+          const verification = (config && config.verification) || {};
+          const affectedCommand = typeof verification.affectedTestCommand === 'string' && verification.affectedTestCommand.trim().length > 0
+            ? verification.affectedTestCommand
+            : null;
+          const fullResult = (fallbackReason, selected, total, selectorMs) => ({
+            command: testCommand,
+            manifest: {
+              scope: verification.testScope === undefined || verification.testScope === null ? 'affected' : verification.testScope,
+              fallbackReason,
+              selected: Array.isArray(selected) ? selected : [],
+              total: typeof total === 'number' ? total : 0,
+              selectorMs: typeof selectorMs === 'number' ? selectorMs : 0
+            }
+          });
+          if (!affectedCommand) return fullResult('no-affected-command', [], 0, 0);
+          const scope = verification.testScope === undefined || verification.testScope === null ? 'affected' : verification.testScope;
+          if (scope !== 'affected') return fullResult('full-mode', [], 0, 0);
+          const selectorStart = Date.now();
+          let changed = [];
+          if (beforeSet === null || beforeSet === undefined) {
+            // Unknown fix baseline (the beforeSet capture failed): fail
+            // closed to the full suite rather than diffing against nothing.
+            log(`[sdw-ship-pr] Review-fix test scope fallback: selector-error; running full test command.`);
+            return fullResult('selector-error', [], 0, Date.now() - selectorStart);
+          }
+          try {
+            const afterSet = listChangedPaths(executor, { throwOnError: true });
+            changed = [...afterSet].filter(file => !(beforeSet && beforeSet.has(file)));
+          } catch (e) {
+            log(`[sdw-ship-pr] Review-fix test scope fallback: selector-error; running full test command.`);
+            const failed = fullResult('selector-error', [], 0, Date.now() - selectorStart);
+            return failed;
+          }
+          let selector = null;
+          try { selector = require('../../sdw-run/scripts/test_selection.cjs'); } catch (e) { selector = null; }
+          if (!selector || typeof selector.selectAffectedTests !== 'function') {
+            log(`[sdw-ship-pr] Review-fix test scope fallback: selector-error; running full test command.`);
+            return fullResult('selector-error', [], 0, Date.now() - selectorStart);
+          }
+          let selection = null;
+          try {
+            selection = selector.selectAffectedTests({
+              root: projectRoot,
+              changed,
+              testPatterns: config.implementation && config.implementation.testPatterns,
+              maxImportDepth: 1
+            });
+          } catch (e) {
+            log(`[sdw-ship-pr] Review-fix test scope fallback: selector-error; running full test command.`);
+            return fullResult('selector-error', [], 0, Date.now() - selectorStart);
+          }
+          const selected = Array.isArray(selection && selection.selected) ? selection.selected : [];
+          const total = selection && typeof selection.total === 'number' ? selection.total : 0;
+          if (selection && selection.mode === 'affected') {
+            if (selected.length === 0 && changed.length > 0) {
+              log(`[sdw-ship-pr] Review-fix test scope fallback: empty-selection; running full test command.`);
+              return fullResult('empty-selection', [], total, Date.now() - selectorStart);
+            }
+            return {
+              command: affectedCommand.replace(/\{files\}/g, selected.map(s => shellQuote(s.file)).join(' ')),
+              manifest: { scope, fallbackReason: null, selected, total, selectorMs: Date.now() - selectorStart }
+            };
+          }
+          if (selection && selection.fallbackReason) {
+            log(`[sdw-ship-pr] Review-fix test scope fallback: ${selection.fallbackReason}; running full test command.`);
+          }
+          return fullResult(
+            (selection && selection.fallbackReason) || 'selector-error',
+            selected,
+            total,
+            Date.now() - selectorStart
+          );
+        };
+        const recordReviewTestSelection = (resolved, durationMs) => {
+          const manifest = resolved && typeof resolved === 'object' && resolved.manifest
+            ? resolved.manifest
+            : null;
+          if (!manifest) return;
+          report.reviewConvergence.testSelection = {
+            scope: manifest.scope,
+            fallbackReason: manifest.fallbackReason,
+            selected: manifest.selected,
+            total: manifest.total,
+            selectorMs: manifest.selectorMs,
+            durationMs: typeof durationMs === 'number' ? durationMs : null,
+            command: resolved.command
+          };
+        };
+        const reviewTestCommandOf = (resolved) => (
+          resolved && typeof resolved === 'object' && typeof resolved.command === 'string'
+            ? resolved.command
+            : String(resolved)
+        );
         const runReviewSecurityGate = () => {
           if (!config.securityChecksEnabled || dryRun) return;
           let securityScanner = null;
@@ -1800,7 +3932,7 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (!securityScanner || typeof securityScanner.scan !== 'function') {
             throw new Error('Security checks enabled but the sdw-security-checks scanner is unavailable.');
           }
-          const scanResult = securityScanner.scan({ root: projectRoot, staged: false });
+          const scanResult = securityScanner.scan({ root: projectRoot, staged: false, excludeStateDir: true });
           if (scanResult.exitCode !== 0) {
             throw new Error(`Security checks failed on review fix: ${scanResult.message || 'blocking findings detected'}`);
           }
@@ -1812,22 +3944,8 @@ async function runShipPr(options = {}, customExecutor = null) {
         // superseded run (cancelled by a newer push) is recognized as preemption,
         // not failure. A preempted round grants the replacement run a fresh
         // convergence window instead of burning the iteration budget.
-        const FAILED_CHECK_STATES = new Set(['fail', 'failure', 'failed', 'action_required', 'rejected', 'broken', 'timed_out', 'startup_failure']);
-        const SUPERSEDED_CHECK_STATES = new Set(['cancelled', 'cancel']);
-        const PENDING_CHECK_STATES = new Set(['pending', 'in_progress', 'queued', 'waiting', 'running']);
-        const stateOf = c => String(c.state || '').toLowerCase();
-        const bucketOf = c => String(c.bucket || '').toLowerCase();
-        const isFailedCheck = c => !isSupersededCheck(c) && (FAILED_CHECK_STATES.has(stateOf(c)) || FAILED_CHECK_STATES.has(bucketOf(c)));
-        const isSupersededCheck = c => SUPERSEDED_CHECK_STATES.has(stateOf(c)) || SUPERSEDED_CHECK_STATES.has(bucketOf(c));
-        // Only known terminal pass states classify as passed (spec 00099);
-        // an unknown/non-terminal state stays pending, never passed.
-        const PASSED_CHECK_STATES = new Set(['pass', 'passed', 'success', 'successful', 'succeeded', 'neutral', 'skipped', 'skipping', 'approved', 'notapplicable']);
-        const checkClassOf = c => {
-          if (isFailedCheck(c)) return 'failed';
-          if (isSupersededCheck(c)) return 'superseded';
-          if (PASSED_CHECK_STATES.has(stateOf(c)) || PASSED_CHECK_STATES.has(bucketOf(c))) return 'passed';
-          return 'pending';
-        };
+        // Check-state classification (FAILED/PASSED/etc. sets, checkClassOf)
+        // is defined once above Step 3 and shared with summarizeChecks.
         const maxPreemptions = Number.isFinite(Number(options.maxPreemptions ?? config.maxPreemptions))
           ? Math.max(0, Number(options.maxPreemptions ?? config.maxPreemptions))
           : 3;
@@ -1837,6 +3955,7 @@ async function runShipPr(options = {}, customExecutor = null) {
         report.reviewConvergence.supersededChecks = [];
 
         while (round < maxRounds && !converged) {
+          if (rollupFailure) break;
           round++;
           report.reviewConvergence.rounds = round;
           log(`[sdw-ship-pr] Convergence round ${round}/${maxRounds}...`);
@@ -1851,11 +3970,21 @@ async function runShipPr(options = {}, customExecutor = null) {
 
           // Check CI and policies
           let status = await provider.checkPrStatus(prResult.number);
+          const roundRollupFailure = noteRollupSnapshot(status);
+          if (roundRollupFailure) {
+            warn(`[sdw-ship-pr] Malformed or empty check rollup (attempt ${consecutiveMalformedPolls}/${MAX_MALFORMED_ROLLUP_POLLS}): ${roundRollupFailure}; raw output: ${lastRollupRawOutput || '<empty>'}; stderr: ${lastRollupStderr || '<none>'}`);
+            if (consecutiveMalformedPolls >= MAX_MALFORMED_ROLLUP_POLLS) {
+              boundedRollupError(consecutiveMalformedPolls, 0);
+              break;
+            }
+            await waitForNextRound();
+            continue;
+          }
           let reviewThreads = await provider.listReviewThreads(prResult.number);
 
           report.reviewConvergence.activeThreads = reviewThreads.activeCount;
 
-          if (status.allPassed && reviewThreads.activeCount === 0) {
+          if (!roundRollupFailure && status.allPassed && reviewThreads.activeCount === 0) {
             // Spec 00099: an all-pass snapshot can predate a check that is
             // not associated with the PR head yet (a fast check passes while
             // a slower Actions run has not appeared). Confirm stability
@@ -1875,6 +4004,12 @@ async function runShipPr(options = {}, customExecutor = null) {
             warn('[sdw-ship-pr] Confirmation snapshot did not pass (late-associated or non-terminal checks); continuing convergence rounds.');
             status = confirmation.confirmedStatus;
             reviewThreads = confirmation.confirmedThreads;
+            if (rollupFailure) break;
+            if (rollupFailureOf(status)) {
+              if (consecutiveMalformedPolls >= MAX_MALFORMED_ROLLUP_POLLS) { boundedRollupError(consecutiveMalformedPolls, 0); break; }
+              await waitForNextRound();
+              continue;
+            }
           }
 
           const activeList = reviewThreads.threads.filter(t => !t.isResolved);
@@ -1928,9 +4063,19 @@ async function runShipPr(options = {}, customExecutor = null) {
           if (failingChecks.length > 0 && activeList.length === 0) {
             if (reviewFixCommand) {
               log(`[sdw-ship-pr] ${failingChecks.length} failing check(s); applying reviewFixCommand...`);
-              const beforeCheckFix = listChangedPaths(executor);
-              executor(reviewFixCommand);
-              if (config.runAllTests && config.enableTestingFeatures !== false) executor(testCommand);
+              let beforeCheckFix = null;
+              try {
+                beforeCheckFix = listChangedPaths(executor, { throwOnError: true });
+              } catch (e) {
+                log('[sdw-ship-pr] Review-fix baseline capture failed; failing closed to the full test command (selector-error).');
+              }
+              runLoggedExecutor('reviewFixCommand', reviewFixCommand);
+              if (config.runAllTests && config.enableTestingFeatures !== false) {
+                const checkFixSelection = resolveReviewFixTestCommand(beforeCheckFix);
+                const checkFixStarted = Date.now();
+                runLoggedExecutor('review-fix test command', reviewTestCommandOf(checkFixSelection), { maxBuffer: 64 * 1024 * 1024 });
+                recordReviewTestSelection(checkFixSelection, Date.now() - checkFixStarted);
+              }
               runReviewSecurityGate();
               const changed = stageChangedSince(executor, beforeCheckFix, projectRoot);
               if (changed.length > 0) {
@@ -2005,12 +4150,20 @@ async function runShipPr(options = {}, customExecutor = null) {
               canResolve = true;
             } else if (effectiveFixCommand) {
               log(`[sdw-ship-pr] Applying review fixes via review fix command: ${effectiveFixCommand}`);
-              const beforeReviewFix = listChangedPaths(executor);
-              executor(effectiveFixCommand);
+              let beforeReviewFix = null;
+              try {
+                beforeReviewFix = listChangedPaths(executor, { throwOnError: true });
+              } catch (e) {
+                log('[sdw-ship-pr] Review-fix baseline capture failed; failing closed to the full test command (selector-error).');
+              }
+              runLoggedExecutor('review fix command', effectiveFixCommand);
 
               if (config.runAllTests && config.enableTestingFeatures !== false) {
-                log(`[sdw-ship-pr] Verifying review fixes with test command: ${testCommand}`);
-                executor(testCommand);
+                const reviewTestSelection = resolveReviewFixTestCommand(beforeReviewFix);
+                log(`[sdw-ship-pr] Verifying review fixes with test command: ${reviewTestCommandOf(reviewTestSelection)}`);
+                const reviewTestStarted = Date.now();
+                runLoggedExecutor('review-fix test command', reviewTestCommandOf(reviewTestSelection), { maxBuffer: 64 * 1024 * 1024 });
+                recordReviewTestSelection(reviewTestSelection, Date.now() - reviewTestStarted);
               }
 
               runReviewSecurityGate();
@@ -2119,9 +4272,10 @@ async function runShipPr(options = {}, customExecutor = null) {
             // Re-evaluate checks and review threads after the resolution pass. The pre-fix status
             // snapshot is stale once a commit is pushed.
             const updatedStatus = await provider.checkPrStatus(prResult.number);
+            noteRollupSnapshot(updatedStatus);
             const updatedThreads = await provider.listReviewThreads(prResult.number);
             report.reviewConvergence.activeThreads = updatedThreads.activeCount;
-            if (updatedStatus.allPassed && updatedThreads.activeCount === 0) {
+            if (!rollupFailureOf(updatedStatus) && updatedStatus.allPassed && updatedThreads.activeCount === 0) {
               // Same confirmation gate as the primary path (CR-001): this
               // snapshot can also predate a late-associated check.
               const confirmation = await confirmConverged();
@@ -2151,8 +4305,19 @@ async function runShipPr(options = {}, customExecutor = null) {
           const residualChecks = Array.isArray(report.reviewConvergence.failingChecks)
             ? report.reviewConvergence.failingChecks.length
             : 0;
-          report.blocking = residualThreads > 0 || residualChecks > 0;
-          if (report.blocking) {
+          // AC2/AC5: a bounded-retry rollup failure (or a malformed rollup
+          // seen when the round bound ended the wait first) is the loud
+          // terminal error, with raw output and stderr preserved.
+          const finalRollupError = rollupFailure
+            || (lastRollupError && consecutiveMalformedPolls > 0
+              ? `Malformed or empty check rollup after ${consecutiveMalformedPolls} poll attempt(s) (bounded retries exhausted): ${lastRollupError}; raw output: ${lastRollupRawOutput || '<empty>'}; stderr: ${lastRollupStderr || '<none>'}`
+              : null);
+          if (finalRollupError) setRollupFailure(finalRollupError);
+          report.blocking = Boolean(finalRollupError) || residualThreads > 0 || residualChecks > 0;
+          if (finalRollupError) {
+            report.error = finalRollupError;
+            log(`[sdw-ship-pr] ${report.error}`);
+          } else if (report.blocking) {
             report.error = `Pull request did not converge: ${residualChecks} failing check(s), ${residualThreads} active thread(s) remain`;
             log(`[sdw-ship-pr] ${report.error}.`);
           } else if (hasActivePr) {
@@ -2225,22 +4390,80 @@ async function runShipPr(options = {}, customExecutor = null) {
           };
           let settled = false;
           const settleStartedAt = Date.now();
+          // Spec 00137 AC2/AC4: the merge settle poll is bounded by the same
+          // retry cap and timeout, emitting segmented progress per poll; a
+          // malformed rollup terminates it loudly and never reaches merge.
+          const MAX_MERGE_MALFORMED_POLLS = 3;
+          let mergeRollupError = null;
+          let mergeMalformedPolls = 0;
+          let mergeLastFailure = null;
+          let mergeLastRaw = '';
+          let mergeLastStderr = '';
+          // Latched at settle entry (convergence snapshot) and on any non-empty
+          // settle poll: an empty poll must not erase the evidence that real
+          // checks were observed, or the latching empty-rollup failure below
+          // would reset after a single poll.
+          let mergeSawChecks = Array.isArray(lastChecksSnapshot) && lastChecksSnapshot.length > 0;
           while (true) {
             let status = null;
+            let thrownFailure = null;
             try {
               status = await mergeProvider.checkPrStatus(mergePrNumber);
             } catch (statusErr) {
               status = null;
+              if (statusErr && /malformed or empty/i.test(statusErr.message || '')) {
+                thrownFailure = statusErr.message;
+                mergeLastRaw = String(statusErr.rawOutput || '');
+                mergeLastStderr = String(statusErr.stderr || statusErr.message || '');
+              }
             }
-            if (checksTerminal(status)) {
-              settled = true;
-              break;
+            if (status && Array.isArray(status.checks)) lastChecksSnapshot = status.checks;
+            if (status && Array.isArray(status.checks) && status.checks.length > 0) mergeSawChecks = true;
+            const hadChecksBeforePoll = mergeSawChecks;
+            // 00137 review: on GitHub, an empty rollup after convergence already
+            // observed real checks is anomalous (checks vanishing mid-settle), so
+            // count it as a rollup failure under the same bounded cap instead of
+            // vacuously settling. A genuinely checkless PR (snapshot always
+            // empty) and ADO zero-policy sets (CR-201) keep the vacuous settle.
+            const emptyAfterChecks = isGitHubProvider && hadChecksBeforePoll && status
+              && Array.isArray(status.checks) && status.checks.length === 0
+              ? 'empty check rollup: no checks reported after checks were observed'
+              : null;
+            const failure = thrownFailure || rollupFailureOf(status) || emptyAfterChecks;
+            if (failure) {
+              mergeMalformedPolls += 1;
+              mergeLastFailure = failure;
+              if (!thrownFailure) {
+                mergeLastRaw = rollupRawOf(status);
+                mergeLastStderr = rollupStderrOf(status);
+              }
+              log(`[sdw-ship-pr] Waiting for merge checks: elapsed ${Date.now() - settleStartedAt}ms; attempt ${mergeMalformedPolls}; malformed/empty check rollup (merge settle timeout ${mergeSettleTimeoutMs}ms).`);
+              if (mergeMalformedPolls >= MAX_MERGE_MALFORMED_POLLS) {
+                mergeRollupError = `Malformed or empty check rollup after ${mergeMalformedPolls} poll attempt(s) (bounded retries exhausted): ${mergeLastFailure}; raw output: ${mergeLastRaw || '<empty>'}; stderr: ${mergeLastStderr || '<none>'}`;
+                break;
+              }
+            } else {
+              mergeMalformedPolls = 0;
+              if (checksTerminal(status)) {
+                settled = true;
+                break;
+              }
             }
             if (Date.now() - settleStartedAt + mergePollIntervalMs > mergeSettleTimeoutMs) break;
-            await new Promise(r => setTimeout(r, mergePollIntervalMs));
+            await sleepWithProgress(mergePollIntervalMs, settleStartedAt, mergePollIntervalMs, 'Waiting for merge checks');
           }
-          report.merge.settled = settled;
-          if (!settled && !isGitHubProvider) {
+          if (!mergeRollupError && mergeMalformedPolls > 0 && mergeLastFailure) {
+            mergeRollupError = `Malformed or empty check rollup after ${mergeMalformedPolls} poll attempt(s) (bounded retries exhausted): ${mergeLastFailure}; raw output: ${mergeLastRaw || '<empty>'}; stderr: ${mergeLastStderr || '<none>'}`;
+          }
+          report.merge.settled = settled && !mergeRollupError;
+          if (mergeRollupError) {
+            report.merge.attempted = false;
+            report.merge.ok = false;
+            report.merge.status = 'awaiting_merge';
+            report.merge.error = mergeRollupError;
+            report.merge.rollupError = mergeRollupError;
+            warn(`[sdw-ship-pr] Merge for PR #${mergePrNumber} is awaiting_merge: ${mergeRollupError}`);
+          } else if (!settled && !isGitHubProvider) {
             // No auto-merge equivalent to queue behind unsettled checks: never
             // issue a plain complete while required checks are still running.
             report.merge.attempted = false;
@@ -2411,101 +4634,11 @@ async function runShipPr(options = {}, customExecutor = null) {
       });
     }
 
-    // Step 5: State Persistence (never in dry-run: AC13 forbids writing run state)
-    if (options.runId && !dryRun) {
-      const stateFilePath = locateStateFile(projectRoot, options.runId, specSlug, config);
-      if (stateFilePath && fs.existsSync(stateFilePath)) {
-        try {
-          const stateData = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
-          if (!stateData.steps) stateData.steps = {};
-          
-          const hasActivePr = Boolean(report.pullRequest && (report.pullRequest.url || report.pullRequest.number));
-          const isStepCompleted = report.success
-            || (hasActivePr && (report.shipStatus === 'review_pending' || report.shipStatus === 'awaiting_merge'));
-          const existingStep8 = stateData.steps[8] || {};
-          const nowIso = new Date().toISOString();
-          stateData.steps[8] = {
-            step: 8,
-            name: 'pr_preparation',
-            status: isStepCompleted ? 'completed' : 'failed',
-            timestamp: nowIso,
-            completedAt: isStepCompleted ? nowIso : (existingStep8.completedAt || null),
-            artifact: existingStep8.artifact !== undefined ? existingStep8.artifact : null,
-            output: {
-              ...(existingStep8.output || {}),
-              pullRequest: report.pullRequest,
-              shipStatus: report.shipStatus,
-              nonBlocking: Boolean(report.nonBlocking),
-              adaptedActivePr: Boolean(report.adaptedActivePr),
-              pushedBranch: report.pushed ? head : null,
-              merge: report.merge || null,
-              issueClosure: report.issueClosure || null,
-              branchingSync: report.branchingSync || null,
-              reviewConvergence: report.reviewConvergence
-            }
-          };
-
-          stateData.pullRequest = report.pullRequest;
-          stateData.shipStatus = report.shipStatus;
-          // Mirror steps[8].output.merge at top level (same `|| null` shape):
-          // sdw-batch reconciliation reads state.merge.ok, so a steps-only
-          // observed merge left the top level stale ok:false after a direct
-          // invocation. Unconditional assignment also clears a stale refusal
-          // when this invocation records no merge.
-          stateData.merge = report.merge || null;
-          if (report.branchingSync) stateData.branchingSync = report.branchingSync;
-          if (report.merge && report.merge.ok === true) {
-            stateData.status = 'completed';
-            // CR-001 (round 4): a successful ship/merge supersedes earlier
-            // Step 8 ship failures (tagged or pre-tag untagged), so status
-            // no longer advertises the stale gate error. Preserve warnings
-            // and the untagged 'git push failed:' advisory from sdw-run.
-            if (Array.isArray(stateData.errors)) {
-              stateData.errors = stateData.errors.filter((e) => {
-                if (!e) return false;
-                if (e.warning || Number(e.step) !== 8) return true;
-                return typeof e.error === 'string' && e.error.startsWith('git push failed:');
-              });
-            }
-            if (config && config.retro && config.retro.enabled) {
-              try {
-                let retroModule = null;
-                try {
-                  retroModule = require(path.join(projectRoot, 'skills', 'sdw-retro', 'scripts', 'retro.cjs'));
-                } catch {
-                  try {
-                    retroModule = require(path.join(projectRoot, '.agents', 'skills', 'sdw-retro', 'scripts', 'retro.cjs'));
-                  } catch {
-                    retroModule = require('../../sdw-retro/scripts/retro.cjs');
-                  }
-                }
-                if (retroModule && typeof retroModule.runRetro === 'function') {
-                  const retroRes = retroModule.runRetro({
-                    root: projectRoot,
-                    runId: options.runId,
-                    json: true
-                  });
-                  stateData.retro = {
-                    status: 'completed',
-                    reportJson: retroRes.outputs ? retroRes.outputs.json : null,
-                    reportMd: retroRes.outputs ? retroRes.outputs.markdown : null
-                  };
-                }
-              } catch (retroErr) {
-                stateData.retro = {
-                  status: 'failed',
-                  error: retroErr.message
-                };
-              }
-            }
-          }
-          fs.writeFileSync(stateFilePath, JSON.stringify(stateData, null, 2), 'utf8');
-          log(`[sdw-ship-pr] Updated run state at ${stateFilePath}`);
-        } catch (saveErr) {
-          warn(`[sdw-ship-pr] Warning: Could not update state file: ${saveErr.message}`);
-        }
-      }
-    }
+    // Step 5: State Persistence (never in dry-run: AC13 forbids writing run state).
+    persistShipState();
+    // Spec 00436 AC3: refresh the PR datasheet from the final persisted
+    // state so a reused PR never keeps a superseded failed Step 8 row.
+    await refreshRunDatasheetAfterPersist();
 
     return report;
   } catch (err) {
@@ -2515,11 +4648,14 @@ async function runShipPr(options = {}, customExecutor = null) {
     // Expose the partial report (including the merge audit record) to callers.
     err.report = report;
 
+    const errTs = new Date().toISOString();
+    let stateBatchId = null;
     if (options.runId && !dryRun) {
       const stateFilePath = locateStateFile(projectRoot, options.runId, specSlug, config);
       if (stateFilePath && fs.existsSync(stateFilePath)) {
         try {
           const stateData = JSON.parse(fs.readFileSync(stateFilePath, 'utf8'));
+          stateBatchId = stateData.batchId || null;
           if (!stateData.errors) stateData.errors = [];
           stateData.status = 'failed';
           stateData.steps = stateData.steps || {};
@@ -2532,7 +4668,7 @@ async function runShipPr(options = {}, customExecutor = null) {
           };
           stateData.errors.push({
             step: 8,
-            timestamp: new Date().toISOString(),
+            timestamp: errTs,
             error: err.message,
             stepFailure: true
           });
@@ -2540,6 +4676,19 @@ async function runShipPr(options = {}, customExecutor = null) {
         } catch (e) {}
       }
     }
+    emitMonitorErrorEvent({
+      skill: 'sdw-ship-pr',
+      eventType: 'step_failure',
+      severity: 'error',
+      category: 'step_failure',
+      runId: options && options.runId ? options.runId : null,
+      batchId: stateBatchId,
+      specSlug: specSlug || null,
+      step: 8,
+      timestamp: errTs,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'shipPr', dryRun: Boolean(dryRun) }
+    }, { root: projectRoot, stateDir: resolveStateDir(projectRoot, config) });
 
     throw err;
   }
@@ -2685,7 +4834,12 @@ function cmdDirtyPlan(options = {}) {
     status = '';
   }
   const runFiles = collectRunFiles(projectRoot, options, config);
-  const selection = selectDirtyFiles(status, { runFiles });
+  const selection = selectDirtyFiles(status, {
+    runFiles,
+    config,
+    includeStateArtifacts: config.includeStateArtifacts,
+    projectRoot
+  });
   let statePath = null;
   try {
     statePath = locateStateFile(projectRoot, options.runId, options.spec || options.specSlug, config);
@@ -2711,6 +4865,19 @@ if (require.main === module) {
   const args = process.argv.slice(2);
   const options = parseArgs(args);
 
+  // Help and argument errors are decided here, before any subcommand or
+  // runShipPr() dispatch, so neither path can mutate git, run state, gates,
+  // or the SCM provider.
+  if (options.help) {
+    process.stdout.write(`${formatUsage()}\n`);
+    process.exit(0);
+  }
+  if (Array.isArray(options.unknownArgs) && options.unknownArgs.length > 0) {
+    process.stderr.write(`[sdw-ship-pr] Error: unknown or invalid argument: ${options.unknownArgs[0]}\n`);
+    process.stderr.write(`[sdw-ship-pr] Run with --help to see the supported subcommands and options.\n`);
+    process.exit(1);
+  }
+
   if (options.subcommand === 'dirty-plan') {
     process.stdout.write(JSON.stringify(cmdDirtyPlan(options), null, 2) + '\n');
     process.exit(0);
@@ -2730,9 +4897,10 @@ if (require.main === module) {
   runnerPromise
     .then(result => {
       const hasActivePr = Boolean(result && result.pullRequest && (result.pullRequest.url || result.pullRequest.number));
-      const ok = options.subcommand === 'check-status'
+      const rollupFailed = Boolean(result && result.reviewConvergence && result.reviewConvergence.rollupError);
+      const ok = (options.subcommand === 'check-status'
         ? Boolean(result && result.allPassed === true)
-        : Boolean(result && (result.success !== false || (hasActivePr && result.shipStatus === 'review_pending')) && result.resolved !== false);
+        : Boolean(result && (result.success !== false || (hasActivePr && result.shipStatus === 'review_pending')) && result.resolved !== false)) && !rollupFailed;
       if (options.subcommand === 'list-threads') {
         // The full-thread report can be large; exit from the write callback so a
         // piped stdout is flushed before the process ends.
@@ -2780,9 +4948,11 @@ if (require.main === module) {
 module.exports = {
   runShipPr,
   parseArgs,
+  formatUsage,
   resolveResolutionModel,
   loadConfig,
   locateStateFile,
+  resolveShipPrLogPath,
   resolvePrePrDiscovery,
   discoverPrepareObligations,
   evaluateRunStateGate,
@@ -2793,11 +4963,21 @@ module.exports = {
   listBranchCommits,
   listBranchFiles,
   getSpecTitle,
+  readSpecDeliverySummary,
   resolveIssueLink,
   stripClosingKeywordLines,
   appendClosingKeyword,
   buildPrTitle,
   buildPrBody,
+  buildRunDatasheetLines,
+  stripRunDatasheetSections,
+  redactSensitiveText,
+  resolveRepoVisibility,
+  runShipSecurityGate,
+  loadSecurityScanner,
+  isTurboRunState,
+  stepSkippedWithReason,
+  TURBO_DISCLOSURE,
   buildDefaultFixerCommand,
   syncWorkBranchAfterMerge,
   cleanupFeatureBranchAfterMerge,
@@ -2806,6 +4986,14 @@ module.exports = {
   selectDirtyFiles,
   commitDirtyWorktree,
   collectRunFiles,
+  collectStateArtifacts,
+  commitStateArtifactsComplement,
   constitutionDeliveryFiles,
-  cmdDirtyPlan
+  reconcileStep8Memory,
+  cmdDirtyPlan,
+  GH_CHECK_BUCKETS,
+  GH_PASS_BUCKETS,
+  GH_FAIL_BUCKETS,
+  GH_PENDING_BUCKETS,
+  GH_TERMINAL_BUCKETS
 };

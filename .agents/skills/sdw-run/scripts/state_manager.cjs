@@ -1,13 +1,103 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
+let emitMonitorErrorEvent = () => false;
+try {
+  const _errorEmitter = require('../../sdw-monitor/scripts/error_event_emitter.cjs');
+  if (_errorEmitter && typeof _errorEmitter.emitErrorEvent === 'function') {
+    emitMonitorErrorEvent = _errorEmitter.emitErrorEvent;
+  }
+} catch {}
+
 function normalizePath(p) {
-  return p.replace(/\\/g, '/');
+  return String(p || '').replace(/\\/g, '/');
 }
 
-function resolveStateDir(targetRoot) {
+function getHomeDir() {
+  try { return os.homedir() || ''; } catch (e) { return ''; }
+}
+
+function isUnderHomeDir(value) {
+  const home = getHomeDir();
+  if (!home || value == null) return false;
+  const abs = normalizePath(path.resolve(String(value)));
+  const homeNorm = normalizePath(path.resolve(home));
+  const lowerAbs = abs.toLowerCase();
+  const lowerHome = homeNorm.toLowerCase();
+  return lowerAbs === lowerHome || lowerAbs.startsWith(lowerHome + '/');
+}
+
+function redactStateText(text, targetRoot) {
+  let out = String(text == null ? '' : text);
+  const root = targetRoot ? normalizePath(path.resolve(targetRoot)) : '';
+  // Only developer-machine roots (under the current user's home) are
+  // tokenized. Project roots outside home (e.g. /tmp test roots) keep their
+  // absolute anchored paths, which existing contracts (submit commands,
+  // retroCommand, state.projectRoot) rely on verbatim.
+  const underHome = Boolean(root && isUnderHomeDir(root));
+  if (underHome) {
+    out = out.split(root + '/').join('{projectRoot}/').split(root).join('{projectRoot}');
+  }
+  try {
+    const scanner = require('../../sdw-security-checks/scripts/sdw_security_checks.cjs');
+    if (underHome && scanner && typeof scanner.redactText === 'function') {
+      out = scanner.redactText(out);
+    } else if (scanner && Array.isArray(scanner.SECRET_PATTERNS)) {
+      // Non-home roots keep absolute anchored paths and command strings
+      // verbatim (existing state contracts); only credential-shaped values
+      // are redacted, never home paths/emails in anchored commands.
+      for (const pat of scanner.SECRET_PATTERNS) {
+        out = out.replace(new RegExp(pat.regex.source, 'g'), '[REDACTED]');
+      }
+    }
+  } catch (e) {
+    if (underHome) {
+      out = out
+        .replace(/(?<![A-Za-z0-9/._-])\/(?:home|Users)\/[A-Za-z0-9._-]+(?:\/[^\s'"]*)?/g, '[REDACTED]')
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED]');
+    }
+  }
+  return out;
+}
+
+function toPortablePath(value, targetRoot) {
+  if (value == null) return value;
+  const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
+  const text = String(value);
+  if (text === '{projectRoot}' || text.startsWith('{projectRoot}/')) return normalizePath(text);
+  if (path.isAbsolute(text) || /^[A-Za-z]:[\\/]/.test(text)) {
+    const abs = path.resolve(text);
+    // Non-home roots (e.g. /tmp test projects) keep absolute anchored paths.
+    if (!isUnderHomeDir(root)) return normalizePath(abs);
+    const rel = normalizePath(path.relative(root, abs));
+    if (rel && rel !== '..' && !rel.startsWith('../')) return rel;
+    if (!rel) return '{projectRoot}';
+    return redactStateText(text, root);
+  }
+  return normalizePath(text);
+}
+
+function sanitizeForPersist(value, targetRoot) {
+  if (typeof value === 'string') {
+    // Path-like values become project-relative or {projectRoot} tokens;
+    // other strings still get shared secret/privacy redaction.
+    const looksPath = value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value) || value.includes('/.sdw/');
+    const normalized = looksPath ? toPortablePath(value, targetRoot) : value;
+    return redactStateText(normalized, targetRoot);
+  }
+  if (Array.isArray(value)) return value.map(item => sanitizeForPersist(item, targetRoot));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = sanitizeForPersist(v, targetRoot);
+    return out;
+  }
+  return value;
+}
+
+function resolveStateDirPath(targetRoot) {
   const root = targetRoot ? path.resolve(targetRoot) : process.cwd();
   let stateDir = path.join(root, '.sdw', 'state');
   try {
@@ -27,6 +117,11 @@ function resolveStateDir(targetRoot) {
       } catch (err) {}
     }
   }
+  return stateDir;
+}
+
+function resolveStateDir(targetRoot) {
+  const stateDir = resolveStateDirPath(targetRoot);
   if (!fs.existsSync(stateDir)) {
     fs.mkdirSync(stateDir, { recursive: true });
   }
@@ -56,9 +151,26 @@ function getArtifactsRelDir(targetRoot, specSlug, runId) {
   return normalizePath(path.relative(root, absDir));
 }
 
+// Spec 00162 AC5: state.dag snapshots the resolved DAG thresholds at
+// creation (the state.mode / state.verification precedent). A partial or
+// absent dag object keeps the exact 5 / 5 / 3 sibling defaults instead of
+// erasing them, and the input object is never mutated.
+const DEFAULT_DAG_THRESHOLDS = { maxUnits: 5, maxAcsPerUnit: 5, maxFilesPerUnit: 3 };
+
+function resolveDagSnapshot(dag) {
+  const source = dag && typeof dag === 'object' && !Array.isArray(dag) ? dag : {};
+  const resolved = {};
+  for (const key of Object.keys(DEFAULT_DAG_THRESHOLDS)) {
+    resolved[key] = Number.isInteger(source[key]) && source[key] > 0
+      ? source[key]
+      : DEFAULT_DAG_THRESHOLDS[key];
+  }
+  return resolved;
+}
+
 function createRunState(options) {
   const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
-  const specPath = options.specPath ? normalizePath(path.resolve(targetRoot, options.specPath)) : null;
+  const specPath = options.specPath ? toPortablePath(path.resolve(targetRoot, options.specPath), targetRoot) : null;
   const specSlug = options.slug || (specPath ? path.basename(specPath, path.extname(specPath)).replace(/^step-\d+-/, '') : 'spec');
   const runId = options.runId || generateRunId(specSlug);
   const stateFilePath = getStateFilePath(targetRoot, runId);
@@ -83,7 +195,7 @@ function createRunState(options) {
     runId,
     specSlug,
     specPath,
-    projectRoot: normalizePath(targetRoot),
+    projectRoot: isUnderHomeDir(targetRoot) ? '{projectRoot}' : normalizePath(targetRoot),
     status: 'in_progress', // 'in_progress' | 'paused' | 'completed' | 'failed'
     currentStep: 1,
     totalSteps: 8,
@@ -91,6 +203,18 @@ function createRunState(options) {
     updatedAt: new Date().toISOString(),
     baseCommit: options.baseCommit || null,
     refineMode: Boolean(options.refineMode),
+    mode: options.mode === 'turbo' ? 'turbo' : 'full',
+    turboForced: Boolean(options.turboForced),
+    turboAuto: Boolean(options.turboAuto),
+    turboFallback: null,
+    verification: {
+      testScope: options.verification && typeof options.verification.testScope === 'string' && options.verification.testScope.length > 0
+        ? options.verification.testScope
+        : 'affected',
+      affectedTestCommandPresent: Boolean(options.verification && options.verification.affectedTestCommandPresent),
+      fullTests: Boolean(options.verification && options.verification.fullTests)
+    },
+    dag: resolveDagSnapshot(options.dag),
     deliveryCommitCreated: null,
     branch: options.branch || null,
     baseBranch: options.baseBranch || null,
@@ -98,6 +222,7 @@ function createRunState(options) {
     branching: options.branching || null,
     branchingSync: options.branchingSync || null,
     worktrees: [],
+    worktreePolicy: null,
     worktreeSkipReason: null,
     runtimeOverrides: options.runtimeOverrides || null,
     scm: options.scm || {
@@ -115,12 +240,12 @@ function createRunState(options) {
     scoreIteration: 0,
     reviewIteration: 0,
     dagTasks: [],
-    artifactsDir: options.artifactsDir || artifactsRelDir,
+    artifactsDir: options.artifactsDir ? toPortablePath(options.artifactsDir, targetRoot) : artifactsRelDir,
     steps: {
       1: { name: 'derivation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       2: { name: 'refinement', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       3: { name: 'dag_generation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
-      4: { name: 'implementation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null, tasks: {}, gates: {}, dispatch: { activeTaskId: null, sequence: 0, dispatchedAt: null, abandonments: [] } },
+      4: { name: 'implementation', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null, tasks: {}, gates: {}, dispatch: { activeTaskId: null, activeTaskIds: [], sequence: 0, dispatchedAt: null, abandonments: [] } },
       5: { name: 'scoring', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       6: { name: 'delivery_commit', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
       7: { name: 'code_review', status: 'pending', startedAt: null, completedAt: null, output: null, artifact: null },
@@ -128,7 +253,7 @@ function createRunState(options) {
     },
     errors: []
   };
-  fs.writeFileSync(stateFilePath, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(stateFilePath, JSON.stringify(sanitizeForPersist(state, targetRoot), null, 2) + '\n', 'utf8');
   return state;
 }
 
@@ -163,7 +288,7 @@ function findLatestRunState(targetRoot) {
 function saveRunState(targetRoot, state) {
   const stateFilePath = getStateFilePath(targetRoot, state.runId);
   state.updatedAt = new Date().toISOString();
-  fs.writeFileSync(stateFilePath, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(stateFilePath, JSON.stringify(sanitizeForPersist(state, targetRoot), null, 2) + '\n', 'utf8');
   return state;
 }
 
@@ -180,11 +305,27 @@ function getResumptionStep(state) {
 function recordError(targetRoot, runId, stepNum, errorMessage) {
   const state = loadRunState(targetRoot, runId);
   const now = new Date().toISOString();
-  state.errors.push({ step: stepNum, timestamp: now, error: String(errorMessage), stepFailure: true });
+  const msg = String(errorMessage);
+  state.errors = state.errors || [];
+  state.errors.push({ step: stepNum, timestamp: now, error: msg, stepFailure: true });
+  emitMonitorErrorEvent({
+    skill: 'sdw-run',
+    eventType: 'step_failure',
+    severity: 'error',
+    category: 'step_failure',
+    runId,
+    batchId: state.batchId || null,
+    specSlug: state.specSlug || null,
+    branch: state.branch || null,
+    step: stepNum,
+    timestamp: now,
+    message: msg,
+    context: { source: 'recordError' }
+  }, { root: targetRoot, stateDir: resolveStateDirPath(targetRoot) });
   state.status = 'failed';
   if (state.steps[stepNum]) {
     state.steps[stepNum].status = 'failed';
-    state.steps[stepNum].error = String(errorMessage);
+    state.steps[stepNum].error = msg;
   }
   return saveRunState(targetRoot, state);
 }
@@ -192,8 +333,23 @@ function recordError(targetRoot, runId, stepNum, errorMessage) {
 function recordWarning(targetRoot, runId, stepNum, warningMessage) {
   const state = loadRunState(targetRoot, runId);
   const now = new Date().toISOString();
+  const msg = String(warningMessage);
   state.errors = state.errors || [];
-  state.errors.push({ step: stepNum, timestamp: now, error: String(warningMessage), warning: true });
+  state.errors.push({ step: stepNum, timestamp: now, error: msg, warning: true });
+  emitMonitorErrorEvent({
+    skill: 'sdw-run',
+    eventType: 'warning',
+    severity: 'warning',
+    category: 'warning',
+    runId,
+    batchId: state.batchId || null,
+    specSlug: state.specSlug || null,
+    branch: state.branch || null,
+    step: stepNum,
+    timestamp: now,
+    message: msg,
+    context: { source: 'recordWarning' }
+  }, { root: targetRoot, stateDir: resolveStateDirPath(targetRoot) });
   return saveRunState(targetRoot, state);
 }
 
@@ -211,7 +367,7 @@ function recordStepArtifact(targetRoot, runId, stepNum, artifactRelPath) {
 // superseded errors (and stale step errors) for completed/skipped steps.
 // Warning entries are history and are preserved. Returns true when the
 // state is terminal-completed (whether or not anything changed).
-function reconcileCompletedState(state) {
+function reconcileCompletedState(state, targetRoot) {
   if (!state || !state.steps) return false;
   const totalSteps = state.totalSteps || 8;
   for (let s = 1; s <= totalSteps; s++) {
@@ -237,22 +393,46 @@ function reconcileCompletedState(state) {
   const step8 = state.steps[8];
   const step8MergeOk = Boolean(step8 && step8.output && step8.output.merge && step8.output.merge.ok === true);
   if (Array.isArray(state.errors)) {
-    state.errors = state.errors.filter((entry) => {
-      if (!entry || entry.warning) return true;
-      const stepObj = state.steps[entry.step];
-      if (!stepObj || (stepObj.status !== 'completed' && stepObj.status !== 'skipped')) return true;
-      if (entry.stepFailure) {
-        const completedAt = stepObj.completedAt || stepObj.timestamp;
-        return !(entry.timestamp && completedAt
-          && String(entry.timestamp) <= String(completedAt));
+    const effectiveRoot = targetRoot || (state.projectRoot && state.projectRoot !== '{projectRoot}' ? state.projectRoot : undefined);
+    const rootOpt = effectiveRoot ? { root: effectiveRoot, stateDir: resolveStateDirPath(effectiveRoot) } : undefined;
+    const kept = [];
+    for (const entry of state.errors) {
+      let keep = true;
+      if (entry && !entry.warning) {
+        const stepObj = state.steps[entry.step];
+        if (stepObj && (stepObj.status === 'completed' || stepObj.status === 'skipped')) {
+          if (entry.stepFailure) {
+            const completedAt = stepObj.completedAt || stepObj.timestamp;
+            keep = !(entry.timestamp && completedAt
+              && String(entry.timestamp) <= String(completedAt));
+          } else if (superseded.has(String(entry.error))) {
+            keep = false;
+          } else if (step8MergeOk && Number(entry.step) === 8
+            && !(typeof entry.error === 'string' && entry.error.startsWith('git push failed:'))) {
+            keep = false;
+          }
+        }
       }
-      if (superseded.has(String(entry.error))) return false;
-      if (step8MergeOk && Number(entry.step) === 8
-        && !(typeof entry.error === 'string' && entry.error.startsWith('git push failed:'))) {
-        return false;
+      if (keep) {
+        kept.push(entry);
+      } else {
+        emitMonitorErrorEvent({
+          skill: 'sdw-run',
+          eventType: entry.warning ? 'warning' : 'step_failure',
+          severity: entry.warning ? 'warning' : 'error',
+          category: entry.warning ? 'warning' : 'step_failure',
+          runId: state.runId || null,
+          batchId: state.batchId || null,
+          specSlug: state.specSlug || null,
+          branch: state.branch || null,
+          step: entry.step !== undefined ? entry.step : null,
+          timestamp: entry.timestamp || undefined,
+          message: String(entry.error || ''),
+          context: { superseded: true, source: 'reconcileCompletedState' }
+        }, rootOpt);
       }
-      return true;
-    });
+    }
+    state.errors = kept;
   }
   return true;
 }
@@ -267,6 +447,11 @@ function updateStepState(targetRoot, runId, stepNum, status, outputData, error, 
   const stepObj = state.steps[stepNum];
   stepObj.status = status;
   if (status === 'in_progress' && !stepObj.startedAt) {
+    stepObj.startedAt = now;
+  }
+  // 00445 AC2: a skip transition is the step's start when no earlier
+  // start was recorded, so skipped steps never render `-`/`n/a`.
+  if (status === 'skipped' && !stepObj.startedAt) {
     stepObj.startedAt = now;
   }
   if (status === 'completed' || status === 'skipped') {
@@ -298,7 +483,23 @@ function updateStepState(targetRoot, runId, stepNum, status, outputData, error, 
 
   if (error) {
     stepObj.error = error;
-    state.errors.push({ step: stepNum, timestamp: now, error: String(error), stepFailure: true });
+    const msg = String(error);
+    state.errors = state.errors || [];
+    state.errors.push({ step: stepNum, timestamp: now, error: msg, stepFailure: true });
+    emitMonitorErrorEvent({
+      skill: 'sdw-run',
+      eventType: 'step_failure',
+      severity: 'error',
+      category: 'step_failure',
+      runId,
+      batchId: state.batchId || null,
+      specSlug: state.specSlug || null,
+      branch: state.branch || null,
+      step: stepNum,
+      timestamp: now,
+      message: msg,
+      context: { source: 'updateStepState' }
+    }, { root: targetRoot, stateDir: resolveStateDirPath(targetRoot) });
     state.status = 'failed';
   } else {
     // A step that now completes supersedes only the error pinned on it
@@ -306,20 +507,43 @@ function updateStepState(targetRoot, runId, stepNum, status, outputData, error, 
     // (e.g. a failed git push after Step 8) are not superseded and stay.
     if ((status === 'completed' || status === 'skipped') && Array.isArray(state.errors)) {
       const supersededError = stepObj.error ? String(stepObj.error) : null;
-      state.errors = state.errors.filter((entry) => {
-        if (!entry || entry.warning || entry.step !== stepNum) return true;
-        if (entry.stepFailure) {
-          const completedAt = stepObj.completedAt || stepObj.timestamp;
-          return !(entry.timestamp && completedAt
-            && String(entry.timestamp) <= String(completedAt));
+      const kept = [];
+      for (const entry of state.errors) {
+        let keep = true;
+        if (entry && !entry.warning && entry.step === stepNum) {
+          if (entry.stepFailure) {
+            const completedAt = stepObj.completedAt || stepObj.timestamp;
+            keep = !(entry.timestamp && completedAt
+              && String(entry.timestamp) <= String(completedAt));
+          } else if (supersededError !== null && String(entry.error) === supersededError) {
+            keep = false;
+          }
         }
-        return supersededError === null || String(entry.error) !== supersededError;
-      });
+        if (keep) {
+          kept.push(entry);
+        } else {
+          emitMonitorErrorEvent({
+            skill: 'sdw-run',
+            eventType: entry.warning ? 'warning' : 'step_failure',
+            severity: entry.warning ? 'warning' : 'error',
+            category: entry.warning ? 'warning' : 'step_failure',
+            runId: state.runId || runId,
+            batchId: state.batchId || null,
+            specSlug: state.specSlug || null,
+            branch: state.branch || null,
+            step: entry.step !== undefined ? entry.step : stepNum,
+            timestamp: entry.timestamp || undefined,
+            message: String(entry.error || ''),
+            context: { superseded: true, source: 'updateStepState' }
+          }, { root: targetRoot, stateDir: resolveStateDirPath(targetRoot) });
+        }
+      }
+      state.errors = kept;
     }
     if ((status === 'completed' || status === 'skipped') && stepObj.error) {
       delete stepObj.error;
     }
-    reconcileCompletedState(state);
+    reconcileCompletedState(state, targetRoot);
   }
 
   state.currentStep = stepNum;
@@ -348,6 +572,10 @@ function updateGateState(targetRoot, runId, gateName, gateState) {
 
 module.exports = {
   normalizePath,
+  isUnderHomeDir,
+  toPortablePath,
+  redactStateText,
+  sanitizeForPersist,
   resolveStateDir,
   resolveArtifactsDir,
   getArtifactsRelDir,

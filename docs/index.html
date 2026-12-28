@@ -33,7 +33,7 @@
   <h1>Agentic <span>Code Reviewers</span></h1>
   <p>A portable, multi-agent code review runner for Pull Requests. The LLM execution layer is pluggable (<strong>Cursor SDK</strong>, <strong>OpenCode</strong>, or <strong>OpenCode v2</strong>); the review-only agent posts surgical thread suggestions directly to your PR on GitHub or Azure DevOps.</p>
   <div class="badges">
-    <span class="badge">16 skills</span>
+    <span class="badge">20 skills</span>
     <span class="badge">Node.js 22.13+</span>
     <span class="badge">GitHub & ADO</span>
     <span class="badge">MIT License</span>
@@ -200,7 +200,7 @@ CURSOR_API_KEY="your_api_key"</code></pre>
       </div>
       <div class="skill-card" data-path=".agents/skills/sdw-project/SKILL.md">
         <div class="name">sdw-project</div>
-        <div class="desc">Maintain the optional auto-generated Product Constitution, a current-state rollup derived only from implemented specifications.</div>
+        <div class="desc">Maintain the optional Product Constitution, a current-state rollup whose area bodies are agent-authored and whose bookkeeping, layout, markers, ledger, and drift checks are script-owned.</div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
           <a class="view-skill" href="#" data-path=".agents/skills/sdw-project/SKILL.md">View skill</a>
           <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
@@ -259,6 +259,45 @@ CURSOR_API_KEY="your_api_key"</code></pre>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
           <a class="view-skill" href="#" data-path=".agents/skills/ws-memo/SKILL.md">View skill</a>
           <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v0.38.1</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <!-- Category: General Utilities -->
+  <div class="layer">
+    <h3>General Utilities <span class="count">(4)</span></h3>
+    <p class="layer-desc" style="color:var(--text-muted);font-size:0.875rem;margin-bottom:16px;">Additional installed skills not classified above.</p>
+    <div class="skill-grid">
+      <div class="skill-card" data-path=".agents/skills/sdw-monitor/SKILL.md">
+        <div class="name">sdw-monitor</div>
+        <div class="desc">Read-only monitor for active sdw-run and sdw-batch sessions, git state, sandboxes, and heuristic host processes.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-monitor/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-verify/SKILL.md">
+        <div class="name">sdw-verify</div>
+        <div class="desc">Manual ad-hoc adversarial verification of a specification against the current branch with explicit plan approval and optional follow-up routing.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-verify/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-watch-verify/SKILL.md">
+        <div class="name">sdw-watch-verify</div>
+        <div class="desc">Watch an active sdw-batch/sdw-run session read-only in parallel, run isolated /tmp sdw-verify adversarial probes on each merged PR, and file follow-up GitHub issues (manual approval by default, or --auto).</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-watch-verify/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
+      <div class="skill-card" data-path=".agents/skills/sdw-yolo/SKILL.md">
+        <div class="name">sdw-yolo</div>
+        <div class="desc">Opt-in workflow-skip fast path that shows a plan, discloses skipped SDW steps, and waits for explicit confirmation before executing.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-yolo/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
         </div>
       </div>
     </div>
