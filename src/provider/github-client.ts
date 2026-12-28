@@ -58,6 +58,19 @@ interface PrCommentsPageResponse {
   };
 }
 
+/**
+ * GitHub rejects inline review comments whose line is outside the PR diff
+ * hunk with 422 `pull_request_review_thread.line: could not be resolved`.
+ * Only that specific validation failure is eligible for the PR-level fallback.
+ */
+export function isGithubOutOfDiffLineError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes('422') &&
+    (message.includes('could not be resolved') || message.includes('pull_request_review_thread.line'))
+  );
+}
+
 /** `GITHUB_TOKEN` em Actions costuma falhar em `resolveReviewThread` mesmo com `pull-requests: write`. */
 export function isGithubIntegrationAccessError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);

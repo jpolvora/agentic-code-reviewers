@@ -60,11 +60,13 @@ Para detalhes arquiteturais e teóricos profundos, consulte a pasta [`docs/`](do
 *   **📦 Execução Remota via cURL:** Permite rodar o reviewer remotamente baixando apenas o script `run.sh` da branch `release`, dispensando o clone completo do repositório ou a presença de dependências de desenvolvimento.
 *   **🔄 Auto-Fix e ciclo self-healing (GitHub):** Modo `--auto-fix` (ou workflow [`auto-fix.yml`](.github/workflows/auto-fix.yml)) lê threads ativas do bot, aplica correções cirúrgicas via subagentes (`skills/AUTO_FIX.md`), commit (`fix(#N): auto-fix issues from review threads [threadId, ...]`), **build de validação**, resolução de threads, push na branch da PR, e **publica sumário detalhado** (arquivos alterados, threads resolvidas com links) no PR — re-disparando code review. Proteções: build pós-commit, resolução parcial por linha alterada, `MAX_ROUNDS`, concurrency por PR, falha explícita se todos os engines falharem. Requer PAT com push (`AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN`). Detalhes: [`docs/auto-fix.md`](docs/auto-fix.md).
 *   **📏 Limiar de publicação (`score_min`) end-to-end:** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` / `--score-min` (precedência CLI > env > default **6**) controla quais achados viram threads — injetado no prompt, gate TypeScript (`isPublishableReview`) e Safe Outputs (`severity-score`). Mesmo valor para `cursor-sdk`, `opencode` e `opencode-v2`.
+*   **📍 Achados fora do diff (GitHub):** se a linha apontada estiver fora do hunk da PR, o GitHub rejeita a thread inline com `422` — o runner publica o achado como comentário na conversa da PR (marcador `agentic-code-reviewers:out-of-diff`) em vez de falhar a execução, e deduplica esse achado em runs seguintes. Detalhes: [`docs/flow-analysis.md`](docs/flow-analysis.md).
 *   **🤖 Spec-Driven Workflow (`.agents/skills/` + `.sdw/`):** Skills SDW versionadas neste repositório para especificação, desenvolvimento e entrega autônoma:
     *   **`sdw-rules` / `sdw-router`** — Regras obrigatórias e roteamento de intenção entre todas as skills SDW (autoload).
     *   **`sdw-spec` / `sdw-run` / `sdw-batch`** — Especificações EARS, pipeline de entrega de uma spec e filas de múltiplas specs.
     *   **`sdw-code-review` / `sdw-fixer` / `sdw-ship-pr`** — Revisão profunda, correção cirúrgica e publicação de PR com convergência de threads.
     *   **`sdw-config` / `sdw-doctor` / `sdw-security-checks` / `sdw-memory` / `sdw-retro` / `sdw-changelog`** — Configuração, saúde da instalação, segredos, memória, retrospectiva e changelog.
+    *   **`sdw-monitor` / `sdw-verify` / `sdw-watch-verify` / `sdw-yolo`** — Monitoramento somente leitura de runs, verificação adversarial, probes em PRs mergeadas e modo rápido com confirmação explícita.
 
 ---
 

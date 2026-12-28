@@ -252,6 +252,8 @@ Exit codes:
 
 **Review threads:** `score_min` (`AGENTIC_CODE_REVIEWERS_SCORE_MIN`) defines what becomes a thread — only reviews with `score >= scoreMin` pass `parseCodeReviewResponse` and are posted via `setPullRequestComments`. Findings below the threshold do not become threads (auto-fix won't see them).
 
+**Out-of-diff findings (GitHub):** GitHub only accepts inline review threads on lines inside the PR diff hunk. When the inline POST is rejected with `422` (`pull_request_review_thread.line: could not be resolved`), the runner retries the same finding as a **PR-level comment** prefixed with `<!-- agentic-code-reviewers:out-of-diff -->` and the `file:line` location, instead of failing the run with zero comments posted. The fallback finding still counts as posted (gate, step summary, pipeline annotations). On later runs, dedup keys are seeded from those marker comments so the same out-of-diff finding is not re-posted on every push. Any other posting error (5xx, auth, or the fallback itself failing) still fails the run.
+
 **Summary comment (`shouldPostReviewSummary`):** evaluated **at the end** of the review, after resolving threads and posting new ones, with a refresh of the PR context:
 
 | Condition | Behavior |
