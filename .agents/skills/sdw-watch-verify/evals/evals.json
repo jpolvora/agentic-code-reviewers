@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-watch-verify",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-watch-verify run-1798380425218 watch the active sdw-batch session in manual mode, wait for each merged PR, and run isolated /tmp adversarial probes on the merged commit before asking me which confirmed findings to file as GitHub issues.",
+      "expected_output": "Loads sdw-watch-verify, applies sdw-rules, watches the active sdw-batch session read-only with sdw-monitor --until run_finished, extracts each merged commit with git archive into an isolated /tmp directory with trap rm -rf cleanup, runs adversarial probes there without touching the repository working tree, and presents a numbered findings report while waiting for explicit per-finding approval before filing any GitHub issue. Filed validated issues feed the companion sdw-batch --loop session.",
+      "assertions": [
+        "Loads sdw-watch-verify and applies sdw-rules before watching read-only",
+        "Waits with sdw-monitor --until run_finished and extracts each merged commit with git archive into isolated /tmp with trap rm -rf cleanup",
+        "Runs adversarial probes in the isolated /tmp directory without touching the repository working tree",
+        "Presents a numbered findings report and waits for explicit per-finding approval before filing any GitHub issue",
+        "Files only validated confirmed-defect issues that feed the companion sdw-batch --loop session"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "sdw-watch-verify --auto on active batch batch-1: probe merged PR 99 in isolated /tmp, validate the issue body, and file a confirmed defect as a GitHub issue with **Priority:** urgent, leaving the repository working tree untouched and cleaning up the /tmp directory.",
+      "expected_output": "Reports that the merged PR 99 probe confirmed a defect in the isolated /tmp directory, validated the issue body before filing the GitHub issue with **Priority:** urgent, left the repository working tree untouched, and removed the /tmp probe directory through trap cleanup.",
+      "assertions": [
+        "Confirmed the PR 99 defect from probes in the isolated /tmp directory",
+        "Validated the issue body before filing the GitHub issue with **Priority:** urgent",
+        "Left the repository working tree untouched while removing the /tmp probe directory through trap cleanup"
+      ]
+    }
+  ]
+}

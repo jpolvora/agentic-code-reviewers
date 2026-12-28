@@ -11,6 +11,8 @@ import { reviewDedupKey } from '../src/ado/utils.js';
 import {
   commentBodyHasResolutionReply,
   LEGACY_RESOLUTION_MARKER,
+  OUT_OF_DIFF_FALLBACK_MARKER,
+  parseOutOfDiffFallbackLocation,
   RESOLUTION_MARKER,
 } from '../src/git/markers.js';
 import type { ActiveThreadInfo, CodeReviewItem, ResolvedThreadItem } from '../src/ado/types.js';
@@ -281,5 +283,175 @@ describe('GithubProvider — postPrComment', () => {
     assert.equal(ok, false);
     assert.equal(logCalls.length, 1);
     assert.match(logCalls[0], /failed/);
+  });
+});
+
+describe('GithubProvider — setPullRequestComments out-of-diff fallback', () => {
+  const outOfDiffReview = validReview({
+    fileName: 'src/foo.ts',
+    lineNumber: 207,
+    severity: 'warning',
+    score: 8,
+    comment: 'Neighboring unchanged line carries the bug.',
+  });
+  const outOfDiffError = () =>
+    new Error(
+      'GitHub REST POST https://api.github.com/repos/test-org/test-repo/pulls/18/comments failed: 422 ' +
+        '{"message":"Validation Failed","errors":[{"resource":"PullRequestReviewComment","code":"custom","field":"pull_request_review_thread.line","message":"could not be resolved"}],"status":"422"}',
+    );
+
+  async function makeProvider(restPost: (path: string, body: unknown) => Promise<unknown>) {
+    const provider = new GithubProvider();
+    await provider.initialize(
+      {
+        organization: 'test-org',
+        repositoryName: 'test-repo',
+        pullRequestId: 18,
+        scoreMin: 6,
+        adoAccessToken: 'fake-token',
+      } as any,
+      { info: mock.fn(), error: mock.fn(), warn: mock.fn(), section: mock.fn() } as any,
+    );
+    (provider as any).headRefOid = 'abc123';
+    (provider as any).client.restPost = restPost;
+    return provider;
+  }
+
+  it('falls back to a PR comment when GitHub rejects the line as outside the diff (422)', async () => {
+    const posts: { path: string; body: any }[] = [];
+    const logs: string[] = [];
+    const provider = await makeProvider(async (path: string, body: unknown) => {
+      posts.push({ path, body });
+      if (path.includes('/pulls/')) throw outOfDiffError();
+      return { id: 999 };
+    });
+
+    const posted = await provider.setPullRequestComments(
+      BOT,
+      JSON.stringify({ reviews: [outOfDiffReview] }),
+      new Map(),
+      (msg) => logs.push(msg),
+    );
+
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].botCommentId, 999);
+    assert.equal(posted[0].review.fileName, 'src/foo.ts');
+    assert.deepEqual(
+      posts.map((p) => p.path),
+      [
+        '/repos/test-org/test-repo/pulls/18/comments',
+        '/repos/test-org/test-repo/issues/18/comments',
+      ],
+    );
+    assert.match(posts[1].body.body, new RegExp(OUT_OF_DIFF_FALLBACK_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.match(posts[1].body.body, /`src\/foo\.ts:207`/);
+    assert.match(posts[1].body.body, /Neighboring unchanged line carries the bug\./);
+    assert.match(posts[1].body.body, /WARNING/);
+    assert.match(logs.join('\n'), /outside PR diff/);
+    assert.match(logs.join('\n'), /PR comment instead/);
+  });
+
+  it('still fails the run for non-422 posting errors without attempting the fallback', async () => {
+    const posts: string[] = [];
+    const provider = await makeProvider(async (path: string) => {
+      posts.push(path);
+      throw new Error('GitHub REST POST https://api.github.com/repos/test-org/test-repo/pulls/18/comments failed: 500 {"message":"Internal Server Error"}');
+    });
+
+    await assert.rejects(
+      provider.setPullRequestComments(
+        BOT,
+        JSON.stringify({ reviews: [outOfDiffReview] }),
+        new Map(),
+        () => {},
+      ),
+      /Falha ao publicar 1 review\(s\):\nsrc\/foo\.ts:207 — .*500/,
+    );
+    assert.equal(posts.length, 1);
+    assert.match(posts[0], /\/pulls\/18\/comments/);
+  });
+
+  it('fails with both errors when the PR-comment fallback also fails', async () => {
+    const provider = await makeProvider(async (path: string) => {
+      if (path.includes('/pulls/')) throw outOfDiffError();
+      throw new Error('GitHub REST POST https://api.github.com/repos/test-org/test-repo/issues/18/comments failed: 403 {"message":"Forbidden"}');
+    });
+
+    await assert.rejects(
+      provider.setPullRequestComments(
+        BOT,
+        JSON.stringify({ reviews: [outOfDiffReview] }),
+        new Map(),
+        () => {},
+      ),
+      (error: Error) => {
+        assert.match(error.message, /Falha ao publicar 1 review\(s\)/);
+        assert.match(error.message, /could not be resolved/);
+        assert.match(error.message, /PR-comment fallback: .*403/);
+        return true;
+      },
+    );
+  });
+
+  it('posts inline normally when the line is inside the diff', async () => {
+    const posts: { path: string; body: any }[] = [];
+    const provider = await makeProvider(async (path: string, body: unknown) => {
+      posts.push({ path, body });
+      return { id: 123 };
+    });
+
+    const posted = await provider.setPullRequestComments(
+      BOT,
+      JSON.stringify({ reviews: [outOfDiffReview] }),
+      new Map(),
+      () => {},
+    );
+
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].botCommentId, 123);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.line, 207);
+    assert.equal(posts[0].body.path, 'src/foo.ts');
+  });
+});
+
+describe('Out-of-diff fallback marker — parsing and dedup seeding', () => {
+  it('parses file and line from a fallback comment body', () => {
+    const body = [
+      BOT,
+      '',
+      OUT_OF_DIFF_FALLBACK_MARKER,
+      '',
+      '> **Out-of-diff finding:** `src/foo.ts:207` — outside the PR diff.',
+    ].join('\n');
+    assert.deepEqual(parseOutOfDiffFallbackLocation(body), {
+      filePath: 'src/foo.ts',
+      lineNumber: 207,
+    });
+    assert.equal(parseOutOfDiffFallbackLocation(`${BOT}\nplain comment`), null);
+    assert.equal(parseOutOfDiffFallbackLocation(`${OUT_OF_DIFF_FALLBACK_MARKER}\nno location here`), null);
+  });
+
+  it('seeds existingKeys from fallback PR comments so the finding is not re-posted', async () => {
+    const provider = new GithubProvider();
+    await provider.initialize(
+      { organization: 'test-org', repositoryName: 'test-repo', pullRequestId: 18, adoAccessToken: 'fake-token' } as any,
+      { info: mock.fn(), error: mock.fn(), warn: mock.fn(), section: mock.fn() } as any,
+    );
+    const fallbackBody = [
+      BOT,
+      '',
+      OUT_OF_DIFF_FALLBACK_MARKER,
+      '',
+      '> **Out-of-diff finding:** `src/foo.ts:207` — posted as PR comment.',
+    ].join('\n');
+    (provider as any).client.fetchPullRequestContextData = async () => ({
+      headRefOid: 'abc123',
+      reviewThreads: [],
+      prComments: [{ databaseId: 999, body: fallbackBody, author: { login: 'bot' } }],
+    });
+
+    const context = await provider.getPullRequestReviewContext(BOT, () => {});
+    assert.equal(context.existingKeys.get(reviewDedupKey('src/foo.ts', 207)), true);
   });
 });

@@ -36,6 +36,18 @@ function resolvePaths(projectRoot) {
   };
 }
 
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value == null ? '' : value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && first === last) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function parseFrontmatter(content) {
   const match = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
   if (!match) return {};
@@ -43,7 +55,7 @@ function parseFrontmatter(content) {
   for (const line of match[1].split('\n')) {
     const item = line.match(/^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/);
     if (item) {
-      let val = item[2].trim().replace(/^['"]|['"]$/g, '');
+      let val = stripMatchingSurroundingQuotes(item[2]);
       if (val === 'null') val = null;
       values[item[1]] = val;
     }
@@ -53,12 +65,127 @@ function parseFrontmatter(content) {
 
 // Versioned spec filenames: `00036-slug.md` (v00, the untouched original)
 // or `00036-v01-slug.md`, `00036-v02-slug.md`, ... (later revisions).
-const SPEC_FILENAME_RE = /^(\d{5})(?:-v(\d{2}))?-(.+)\.md$/;
+// Prefixes are at least five digits and widen when a derived SCM provider id
+// needs more digits.
+const SPEC_FILENAME_RE = /^(\d{5,})(?:-v(\d{2}))?-(.+)\.md$/;
+
+function normalizeSpecSource(value) {
+  const raw = String(value == null ? '' : value).trim().toLowerCase();
+  if (!raw) return '';
+  if (raw === 'gh' || raw === 'github') return 'github';
+  if (raw === 'ado' || raw === 'az' || raw === 'azure-devops' || raw === 'azure_devops') return 'azure-devops';
+  return raw;
+}
+
+// Identity of a tracker-backed specification: (source, sourceIssue) with the
+// persisted provider id as fallback for older specs that predate sourceIssue.
+function scmIdentityFromFrontmatter(fm) {
+  if (!fm || typeof fm !== 'object') return null;
+  const source = normalizeSpecSource(fm.source);
+  if (!source || source === 'local') return null;
+  const hasSourceIssue = fm.sourceIssue !== undefined && fm.sourceIssue !== null && String(fm.sourceIssue).trim() !== '';
+  const rawIssue = hasSourceIssue ? fm.sourceIssue : fm.id;
+  if (rawIssue === undefined || rawIssue === null || String(rawIssue).trim() === '') return null;
+  return `${source}:${String(rawIssue).trim()}`;
+}
+
+class DuplicatePrefixCollisionError extends Error {
+  constructor(prefix, entries = []) {
+    const list = entries
+      .map((entry) => {
+        const file = entry && entry.file ? String(entry.file) : '';
+        const identity = entry && entry.identity ? ` [${entry.identity}]` : '';
+        return file ? `${file}${identity}` : String(entry || '');
+      })
+      .filter(Boolean)
+      .join(', ');
+    super(
+      `Duplicate specification prefix collision for prefix ${prefix}: ${list}. ` +
+      `Resolve the conflicting specification files before syncing or importing; ` +
+      `no registry rows were merged and no files were renamed.`
+    );
+    this.name = 'DuplicatePrefixCollisionError';
+    this.code = 'DUPLICATE_PREFIX_COLLISION';
+    this.prefix = String(prefix || '');
+    this.files = [...new Set(entries.map((entry) => entry && entry.file).filter(Boolean))];
+  }
+}
+
+function readSpecGroupSummaries(specsDir) {
+  if (!specsDir || !fs.existsSync(specsDir)) return [];
+  const files = fs.readdirSync(specsDir).filter((f) => parseSpecFilename(f));
+  const groups = new Map();
+  for (const file of files) {
+    const parsed = parseSpecFilename(file);
+    if (!parsed) continue;
+    const key = specGroupKey(parsed);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ file, parsed });
+  }
+  const summaries = [];
+  for (const [groupKey, members] of groups) {
+    members.sort((a, b) => a.parsed.version - b.parsed.version);
+    const latest = members[members.length - 1];
+    const fullPath = path.join(specsDir, latest.file);
+    let fm = {};
+    try {
+      fm = parseFrontmatter(fs.readFileSync(fullPath, 'utf8'));
+    } catch (e) {}
+    summaries.push({
+      groupKey,
+      prefix: latest.parsed.prefix,
+      slug: latest.parsed.slug,
+      file: latest.file,
+      fullPath,
+      identity: scmIdentityFromFrontmatter(fm),
+      source: normalizeSpecSource(fm.source) || 'local'
+    });
+  }
+  return summaries;
+}
+
+// Pre-existing duplicate-prefix collisions are reported per prefix: two
+// different SCM identities, or two different local specs, may never share a
+// prefix. A local spec and one SCM spec sharing a prefix stay distinct because
+// local identity is the slug while SCM identity is (source, sourceIssue).
+function findDuplicatePrefixCollisions(specsDir) {
+  const byPrefix = new Map();
+  for (const summary of readSpecGroupSummaries(specsDir)) {
+    if (!byPrefix.has(summary.prefix)) byPrefix.set(summary.prefix, []);
+    byPrefix.get(summary.prefix).push(summary);
+  }
+  const collisions = [];
+  for (const [prefix, summaries] of byPrefix.entries()) {
+    const scm = summaries.filter((s) => s.identity);
+    const scmIdentities = new Set(scm.map((s) => s.identity));
+    if (scmIdentities.size > 1) {
+      collisions.push({ prefix, entries: scm });
+      continue;
+    }
+    const locals = summaries.filter((s) => !s.identity);
+    if (locals.length > 1) {
+      collisions.push({ prefix, entries: locals });
+    }
+  }
+  return collisions;
+}
+
+function assertNoDuplicatePrefixCollisions(specsDir) {
+  const collisions = findDuplicatePrefixCollisions(specsDir);
+  if (collisions.length > 0) {
+    throw new DuplicatePrefixCollisionError(collisions[0].prefix, collisions[0].entries);
+  }
+}
 
 function parseSpecFilename(filename) {
   const base = String(filename || '').split('/').pop();
   const m = base.match(SPEC_FILENAME_RE);
   if (!m) return null;
+  // A `NNNNN-<slug>-report.md` delivery companion is not a specification:
+  // excluding the `-report` suffix here keeps every consumer of this parser
+  // (directory scan, group lookup, spec sync) from registering it as a spec
+  // or resolving a prefix key to the companion instead of the specification.
+  if (/-report$/.test(m[3])) return null;
   return {
     prefix: m[1],
     version: m[2] ? parseInt(m[2], 10) : 0,
@@ -252,11 +379,12 @@ function writeIndex(entries, options = {}) {
   // Spec 00071 AC5: preserve foreign trailing sections across rewrites.
   const trailing = readTrailingBlock(indexPath);
 
-  // Sort entries deterministically by prefix
+  // Sort entries deterministically by prefix, then slug for shared-prefix rows
   entries.sort((a, b) => {
     const numA = parseInt(a.prefix, 10) || 0;
     const numB = parseInt(b.prefix, 10) || 0;
-    return numA - numB;
+    if (numA !== numB) return numA - numB;
+    return String(a.slug || '').localeCompare(String(b.slug || ''));
   });
 
   let md = `# Specification Index\n\n`;
@@ -314,8 +442,11 @@ function scanSpecsDir(options = {}) {
     const content = fs.readFileSync(fullPath, 'utf8');
     const fm = parseFrontmatter(content);
     const prefix = latest.parsed ? latest.parsed.prefix
-      : (latest.file.match(/^(\d{5})-/) ? latest.file.match(/^(\d{5})-/)[1]
-        : (fm.slug && fm.slug.match(/^(\d{5})-/) ? fm.slug.match(/^(\d{5})-/)[1] : ''));
+      : (latest.file.match(/^(\d{5,})-/)
+        ? latest.file.match(/^(\d{5,})-/)[1]
+        : (fm.slug && fm.slug.match(/^(\d{5,})-/)
+          ? fm.slug.match(/^(\d{5,})-/)[1]
+          : ''));
     const slug = fm.slug || (latest.parsed ? latest.parsed.slug : path.basename(latest.file, '.md'));
     const title = fm.title || slug;
     const source = fm.source || 'local';
@@ -453,6 +584,23 @@ function priorityFromDisk(specsDir, slug, prefix) {
   }
 }
 
+function entryScmIdentity(entry, specsDir) {
+  if (!entry) return null;
+  if (entry.sourceIssue !== undefined && entry.sourceIssue !== null && String(entry.sourceIssue).trim() !== '') {
+    const identity = scmIdentityFromFrontmatter({ source: entry.source, sourceIssue: entry.sourceIssue, id: entry.id });
+    if (identity) return identity;
+  }
+  const group = findSpecGroupFiles(specsDir, entry.slug);
+  if (group && group.files.length > 0) {
+    try {
+      const fm = parseFrontmatter(fs.readFileSync(group.files[group.files.length - 1].fullPath, 'utf8'));
+      const identity = scmIdentityFromFrontmatter(fm);
+      if (identity) return identity;
+    } catch (e) {}
+  }
+  return null;
+}
+
 function registerSpec(meta, options = {}) {
   const { entries } = readIndex(options);
   const { specsDir } = resolvePaths(options.root);
@@ -462,9 +610,17 @@ function registerSpec(meta, options = {}) {
     ? normalizePriority(meta.priority)
     : priorityFromDisk(specsDir, meta.slug, meta.prefix);
   // Match by slug, by version-group (original + vNN revisions share one row
-  // that always points at the latest), or by numeric prefix.
+  // that always points at the latest), or by SCM identity (source,
+  // sourceIssue). A bare prefix is presentation only and never merges rows.
   const metaParsed = parseSpecFilename(`${meta.slug || ''}.md`);
   const metaKey = metaParsed ? specGroupKey(metaParsed) : null;
+  const metaSource = normalizeSpecSource(meta.source) || 'local';
+  const metaIssue = meta.sourceIssue !== undefined && meta.sourceIssue !== null && String(meta.sourceIssue).trim() !== ''
+    ? meta.sourceIssue
+    : meta.id;
+  const metaIdentity = metaSource !== 'local' && metaIssue !== undefined && metaIssue !== null && String(metaIssue).trim() !== ''
+    ? `${metaSource}:${String(metaIssue).trim()}`
+    : null;
   const existingIdx = entries.findIndex(e => {
     if (e.slug === meta.slug) return true;
     if (metaKey) {
@@ -475,7 +631,11 @@ function registerSpec(meta, options = {}) {
         if (fParsed && specGroupKey(fParsed) === metaKey) return true;
       }
     }
-    return Boolean(meta.prefix && e.prefix === meta.prefix);
+    if (metaIdentity) {
+      const existingIdentity = entryScmIdentity(e, specsDir);
+      if (existingIdentity && existingIdentity === metaIdentity) return true;
+    }
+    return false;
   });
 
   if (existingIdx >= 0) {
@@ -506,6 +666,13 @@ function registerSpec(meta, options = {}) {
 module.exports = {
   resolvePaths,
   parseFrontmatter,
+  parseTableRow,
+  normalizeSpecSource,
+  scmIdentityFromFrontmatter,
+  DuplicatePrefixCollisionError,
+  readSpecGroupSummaries,
+  findDuplicatePrefixCollisions,
+  assertNoDuplicatePrefixCollisions,
   parseSpecFilename,
   specGroupKey,
   versionedFilename,

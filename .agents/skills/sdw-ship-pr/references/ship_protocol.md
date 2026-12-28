@@ -14,21 +14,25 @@ Before publishing branches or creating remote pull requests, `sdw-ship-pr` evalu
 | `prePrDiscovery` | string | `block` | Prepare-obligation discovery mode: `block`, `warn`, or `off` (absent resolves to `block`) | Unacknowledged rows in `block` halt ship (exit 1) |
 | `prePrCommand` | string | null | Shell command to execute (e.g. `npm run lint` or custom verify script) | Non-zero exit code halts ship |
 | `requiredBuild` | boolean | false | If true, runs `npm run build` or project build command | Build failure halts ship |
-| `runAllTests` | boolean | false | If true, runs `npm test` or full test suite (skipped when `enableTestingFeatures` is false) | Test failure halts ship |
-| `enableTestingFeatures` | boolean | false | Global master toggle for testing features. When false, test gate is skipped on the pre-PR board with status 'skipped' and post-PR review fix loops skip test execution | N/A |
-| `securityChecksEnabled` | boolean | true | Delegates to `sdw-security-checks` over the worktree for credentials, private keys, or exposed tokens | Leak detection or scanner failure halts ship |
+| `runAllTests` | boolean | false | If true, the Step 8 ship gate runs `npm test` or the full test suite regardless of `verification.testScope` (during-run gates instead select the affected tests for the changed delta; `sdw-run --full-tests` forces full at Step 4 and locks into run state). Skipped when `enableTestingFeatures` is false | Test failure halts ship |
+| `enableTestingFeatures` | boolean | false | Global master toggle for testing features. When false, test gate is skipped on the pre-PR board with status 'skipped', during-run test gates keep the same skipped reason without invoking the affected selector, and post-PR review fix loops skip test execution | N/A |
+| `securityChecksEnabled` | boolean | false | Delegates to `sdw-security-checks` over the branch range, commit metadata, branch name, and PR title/body for credentials, private keys, machine details, PII, or exposed tokens; public repositories get stricter blocking without extra configuration | Leak detection or scanner failure halts ship before push and before PR create/update |
 | `reviewFixCommand` | string | null | Command that applies review-thread fixes before the convergence loop resolves threads | Unset: active threads are reported as `review_pending`, never auto-resolved without verified fix |
 
 ### 1.1 Run-State Evidence Gate (`--run-id`)
 
 When `--run-id` is supplied, `sdw-ship-pr` loads `.sdw/state/{runId}.state.json` (honoring the configured `stateDir`) and refuses the branch push and pull request creation unless:
 
-- Step 4 (`code_review`) is `completed`;
+- Step 4 (`code_review`) is `completed`; a failed fault-injection gate leaves Step 4 `failed` with `blockedGate: faultInjection`, so this existing Step 4 check refuses shipping;
 - Step 6 (`conformance_score`) is `completed`;
 - Step 7 (`delegated_review`) is `completed` when review runs for the ship (`scmCodeReviewEnabled` or `--poll-pr`, with an SCM provider other than `none`);
 - `state.score` is present and `>= scoreMin` (default `9`).
 
 A missing, unreadable, or malformed run state fails closed with exit code `1` before any push or pull request call. Without `--run-id`, the gate is not applicable and the board records `runState: skipped`; standalone shipping stays allowed.
+
+### 1.1.1 Step 4 Test-Gate Record (spec 00178)
+
+When `--spec <slug>` is supplied and the test gate is otherwise due, `sdw-ship-pr` reads `.sdw/state/{specSlug}.gate-record.json` (honoring the configured `stateDir`) and compares its recorded `treeHash` with a fresh hash of HEAD plus tracked, staged, and untracked non-ignored files (excluding `.sdw/state`, worktrees, sandbox, and `.git`). With `status: "passed"`, a matching version, gate, slug, and hash, the local test command is skipped, the `tests` board row records `skipped` with evidence naming the identical tree hash, and the decision is reported as `testGateReuse` in JSON output. This applies both to delegated runs (`--run-id`, where `--skip-tests` retains its existing meaning) and standalone runs without `--run-id`. A missing, unreadable, malformed, wrong-version, wrong-slug, non-passing, or hash-mismatched record reruns `verification.testCommand` fail-closed. CI workflows and checks are untouched and remain the independent final gate.
 
 ### 1.2 Prepare-Obligation Discovery and `--ack-prepare`
 
@@ -52,15 +56,17 @@ Every evaluated pre-PR check contributes one `prePrBoard` row, in evaluation ord
 |---|---|
 | `prePrCommand` | `prePrCommand` |
 | `build` | `requiredBuild` |
-| `tests` | `runAllTests` |
-| `security` | `securityChecksEnabled` scan of the worktree |
+| `tests` | `runAllTests` (the top-level product validation suite only; `tests/conformance/**` is excluded from product execution and product affected-test selection) |
+| `conformance` | the active spec's conformance tests under `tests/conformance/{specSlug}/`, executed via `verification.conformanceTestCommand` (default `node --test {files}`) through the shared `conformance_tests.cjs` module; only evaluated for a spec-scoped ship (`--spec` or `--run-id` resolved slug) |
+| `conformance-disposition` | disposition of every conformance file: promoted into top-level `tests/` (product suite) or retired (removed), recorded in `{stateDir}/{specSlug}.conformance-disposition.json`; only evaluated for a spec-scoped ship |
+| `security` | `securityChecksEnabled` gate over the branch range (`base..head` added lines across commits, including added-then-deleted paths), commit messages and author/committer metadata, the head branch name, and the PR title/body, run before push and before PR creation or update; repository visibility is resolved through the SCM provider (`gh repo view --json visibility,isPrivate`) and a public repository upgrades personal-identifier, absolute-path, and PII findings to blocking HIGH without separate consumer configuration. Findings expose only file, line, type, and severity, and generated PR bodies pass through the shared scanner redaction. When the base/head refs are not both resolvable locally the gate falls back to a worktree scan plus the same metadata/branch/PR inputs |
 | `runState` | the `--run-id` evidence gate |
 | `discovery` | the prepare-obligation scan and acknowledgement |
 | `closing-reference` | the tracker closing-reference gate (only when a supported tracker `source` is declared) |
 
 Each row carries `check`, `status` (`pass`, `warn`, `fail`, or `skipped`), and `evidence`. Checks disabled by configuration and paths not evaluated record `skipped` with the reason as evidence. All rows are evaluated before the refusal, so one run shows every unmet obligation; the JSON report carries the complete board, including on failure.
 
-Without `--json`, each row is logged and the board prints as a Markdown table before the push; with `--json`, the table is suppressed and stdout stays parseable JSON. `--dry-run` evaluates the read-only gates (`runState`, `discovery`, `closing-reference`), records the configured command gates as `skipped` for `dry-run`, and performs no push, no pull request creation, and no run-state write.
+Without `--json`, each row is logged and the board prints as a Markdown table before the push; with `--json`, the table is suppressed and stdout stays parseable JSON. `--dry-run` evaluates the read-only gates (`runState`, `discovery`, `closing-reference`), records the configured command gates (`tests`, `conformance`, `conformance-disposition`) as `skipped` for `dry-run`, and performs no push, no pull request creation, and no run-state write.
 
 ### 1.4 Closing-Reference Gate (`closing-reference`)
 
@@ -70,6 +76,16 @@ When the specification selected by `--spec` declares a supported tracker `source
 - The row records `fail` and refuses the push and pull request creation with exit code `1` when the tracker source resolves no closing reference; the report carries `issueLink.present: false` and `closingReference: { resolved: false, allowMissing: false, warning }`.
 - `--allow-missing-closing-reference` downgrades the row to `warn`, records `closingReference: { resolved: false, allowMissing: true, warning }`, and continues shipping. The unresolved reference stays visible in the JSON report and console warning.
 - A specification without a tracker source (or with an unsupported one), a missing specification, or an unreadable specification emits no row and never fails the ship.
+
+### 1.5 Conformance and Disposition Gates (`conformance`, `conformance-disposition`; spec 00407)
+
+Evaluated beside the product `tests` gate, in this order, before any push or pull request creation. Both rows are emitted only when the ship carries a spec slug (standalone `--spec` and delegated `--run-id` share the same evaluation); a ship without a slug emits no conformance rows.
+
+Suite classification (spec 00407): if a test would still be valid after rewriting the implementation without changing the external contract, it belongs in the top-level product validation suite (`tests/`); otherwise it is a change-scoped spec conformance test under `tests/conformance/{specSlug}/`. Specs declare durable regression tests in top-level `tests/` and conformance-only validation tests under `tests/conformance/{specSlug}/`; delivery dispositions every conformance file (promoted into top-level `tests/` or retired) before the Step 8 pre-PR gates pass, and the `conformance-disposition` row blocks the ship while any undisposed file remains.
+
+- `conformance` discovers `tests/conformance/{specSlug}/` through the shared `conformance_tests.cjs` module and runs the resolved conformance command (`verification.conformanceTestCommand`, default `node --test {files}`) as a real subprocess with `NODE_TEST_CONTEXT` removed. No files records `skipped`; a non-zero exit records `fail` and refuses. `enableTestingFeatures: false` records `skipped`.
+- `conformance-disposition` fails closed while any test file remains under `tests/conformance/{specSlug}/`, listing every undisposed project-relative path in the row evidence and in the refusal message; the files stay in place for retry. The disposition record `{stateDir}/{specSlug}.conformance-disposition.json` (resolved through the configured `stateDir`, versioned plain JSON `{ version, specSlug, promoted, retired }`) names promoted files (moved into top-level `tests/`, so the product test command executes them) and retired files (removed from the tree). A claimed promotion that is still in the conformance suite, is not a product test file, or is missing from the tree fails closed naming the file; a retired file that still exists also fails. On pass, the record is rewritten atomically (temp file plus rename) preserving the promoted/retired lists, so repeated ships are idempotent, and the report carries `conformanceDisposition: { specSlug, promoted, retired, undisposed, recordPath }` as delivery evidence. A legacy spec with no conformance directory and no record records non-failing rows and ships cleanly.
+- `--dry-run` reports both rows as `skipped` (`dry-run: ...`) without executing conformance tests, evaluating disposition, or writing the record.
 
 ---
 
@@ -96,6 +112,7 @@ When the specification selected by `--spec` declares a supported tracker `source
    - Reads `scmProvider` from `.sdw/config.json`.
    - If `none`: PR creation is skipped. Standalone delivery is marked complete locally.
    - If `github` or `ado`: SCM CLI capability (`gh` or `az`) is verified.
+   - **Already-Merged Observation (spec 00180):** Before the pre-PR gates run, the provider queries pull requests for the head into the base in all states (`gh pr list --state all` / `az repos pr list --status all`). When a MERGED PR exists for the exact head, ship-pr reports that PR's number and URL, records `mergedPrObserved: true`, and exits 0 without running gates or calling `createPullRequest`. With `--run-id`, the merged PR identity is persisted in Step 8 output on the normal delivery path. OPEN or CLOSED-unmerged PRs and branches with no PR keep the existing gates and create/reuse flow. A missing run state still fails closed through the run-state gate. Dry-run reports the merged PR without writing run state or mutating the remote.
 2. **Idempotent Reuse & Active PR Adaptation:**
    - Queries open pull requests matching head branch into base branch (`gh pr list --head ...` or `az repos pr list --source-branch ...`).
    - If an open PR already exists, reuses the existing PR number and URL without creating duplicates.
@@ -103,7 +120,7 @@ When the specification selected by `--spec` declares a supported tracker `source
    - **Non-blocking Adaptation:** While amending an active PR undergoing code review or awaiting approval is not a recommended practice, the system adapts as a non-blocking operation rather than halting or failing. If review convergence ends while checks or approvals are pending, it records `shipStatus: review_pending`, marks delivery completed in state, and exits 0 cleanly.
 3. **Creation Payload:**
    - `title`: Enriched by default from `git log {base}..{head}` and spec title (`feat({specSlug}): deliver {specTitle} ({n} commits)` or `feat({head}): {firstSubject} (+n more)`); explicit `--title` overrides.
-   - `body`: Markdown with `## Summary`, `## Commits` (sha/subject/author/date), `## Features` grouped (Features/Fixes/Other), `## Files changed` (`git diff --name-status`), and `## Verification` (gates from config). Explicit `--body` overrides; empty git context falls back to legacy one-liner.
+   - `body`: Markdown with `## Summary`, `## Delivery summary` (when derivable from the selected specification; see §3.1), `## Run datasheet` (when shipping a run; see §3.3), `## Commits` (sha/subject/author/date), `## Features` grouped (Features/Fixes/Other), `## Files changed` (`git diff --name-status`), and `## Verification` (gates from config). Explicit `--body` overrides; empty git context falls back to legacy one-liner.
 4. **Issue Linkage (spec 00051, spec 00080):**
    - Looks up `.sdw/specs/<specSlug>.md` from `--spec`; `id`, `source`, and the optional coordinates `sourceIssue`, `sourceRepo`, `sourceOrg`, `sourceProject`, and `sourceUrl` come from the frontmatter and are parsed with a regex, with no YAML dependency.
    - Provider mapping lives in one table: `github` → `Closes <sourceRepo>#<sourceIssue>` when `sourceRepo` is present, otherwise `Closes #<sourceIssue|id>`; `azure-devops` → `Fixes AB#<sourceIssue|id>`; `local`, `null`, and any other `source` emit nothing. `sourceOrg`, `sourceProject`, and `sourceUrl` are provenance only and never interpolated into the keyword.
@@ -113,6 +130,47 @@ When the specification selected by `--spec` declares a supported tracker `source
    - A missing or unreadable specification, or an unsupported provider, omits the keyword, records `issueLink.present: false`, and never fails the ship.
    - `--dry-run` prints the assembled body, keyword included, and issues no pull-request create or edit command.
    - `--json` reports `issueLink: { id, provider, keyword, present }` plus any declared coordinates on success and failure.
+
+### 3.1 Delivery Summary Section (Spec 00175)
+
+When `sdw-ship-pr` generates a pull-request body from `--spec` without an explicit `--body`, it renders a `## Delivery summary` section between `## Summary` and `## Commits`. The section is derived deterministically from the selected specification text:
+
+- **Goal:** the `### Goal` prose from the human area beneath the title, limited to the first two sentences.
+- **User-visible change:** up to five bullets from `### User-visible change`.
+- **Acceptance criteria:** the acceptance-criteria count with a compact list or contiguous range from `### Acceptance Criteria` (for example `6 (AC1-AC6)`).
+- **Tracker item:** the resolved tracker item id when the specification declares a supported `source` and issue id.
+- **Split provenance:** when a split child names its parent specification and delivered range in the human area beneath the title, the parent specification and parent acceptance-criteria range (for example `00888-normal-spec (delivered parent AC3-AC7)`).
+
+The rendered delivery summary is bounded to at most 12 lines and 800 characters; overflow is trimmed while the commit list remains complete. Absent or unreadable specifications and missing human-area sections are omitted without leaving an empty `## Delivery summary` heading, so the remaining generated body stays unchanged. When a caller supplies an explicit pull-request body, it is preserved verbatim apart from the resolved closing keyword and the turbo disclosure, and never gains a generated delivery summary.
+
+### 3.2 State Artifacts Complement and Review Scope (spec 00223)
+
+`sdw-ship-pr` reads `includeStateArtifacts` (default `false`) from `.sdw/config.json` itself; no orchestrator flag is passed. While the key is `false` or absent, paths under the resolved `stateDir` are excluded from delivery commits, ship dirty commits, and pull request branches exactly as before, and generated PR bodies carry no state-artifact note. When the key is `true`:
+
+- Intermediate implementation commits (run Steps 4, 6, and 7 and the ship dirty-worktree commit) still exclude state artifacts in both modes; state paths listed in an approved dirty-file list or run files are reported as excluded.
+- After PR creation or reuse and before review convergence and optional merge, `sdw-ship-pr` adds one dedicated complement commit containing only the active delivery's artifacts under the expanded configured `stateDir` (run state file, `{stateDir}/{specSlug}/{runId}/` artifacts, spec gate record, this run's ship log; transient, sandbox, worktree, and unrelated historical state files excluded), force-adding gitignored files without editing `.gitignore`, and pushes it to the open PR head branch. With no PR in a real run (`scmProvider: none` or push off) the same local-only fallback commit is created on the feature branch and not pushed. Dry-run, sandbox, already-merged, and no-artifact cases record a skip with a reason and write nothing extra; a failed complement commit or push records `artifactCommit.ok: false` in the report and `steps[8].output.artifactCommit` and leaves the delivery result unchanged. The commit is a snapshot at complement time; later state persistence is not re-committed, and reruns create no duplicate empty commit.
+- The generated PR body gains a `## State artifacts` section naming the resolved `stateDir`, stating those paths are workflow execution artifacts included only to save them, are data rather than implementation, and are excluded from code review. SDW-owned code-review (`getChangedFiles`), judge (`collectRawDiff`/`collectDiff`/`getTouchedFiles`), and fixer sibling sweeps exclude the resolved `stateDir` in both modes (literal `.sdw/state` fallback when no config is loadable; sibling names such as `.sdw/stateful` never match).
+- Consumer CI is not config-aware: the shipped `.github/workflows/agentic-code-review.yml` exclude is the literal default `.sdw/state/**`, so a consumer with a custom `stateDir` must set its review exclude pattern to the configured `stateDir` (`<stateDir>/**`) itself. Sandbox (`.sdw/sandbox/**`) and worktrees (`.sdw/worktrees/**`) remain excluded regardless of the key.
+
+### 3.3 Run Datasheet Section (Spec 00427)
+
+When `sdw-ship-pr` generates a pull-request body for a run (a `--run-id` is supplied) without an explicit `--body`, it renders a `## Run datasheet` section between `## Delivery summary` and `## Commits`. An explicit `--body` never gains a datasheet, and a standalone ship without a run id omits the section. The datasheet is informative only: generating or omitting it never changes PR gates, verdicts, merge decisions, or the existing generated sections, and rendering is fail-open (missing or malformed run state or batch manifest renders `n/a` or omits the optional value without throwing or blocking the ship, and a missing step timestamp never fabricates a duration).
+
+Fields, in render order:
+
+- **Spec file / spec slug:** the specification file name (basename of the run state's spec path, otherwise `<slug>.md`) and slug.
+- **Run id** and **total duration** (run-state `createdAt` to the latest of `updatedAt` and recorded step timestamps, so total duration is at least as long as the longest reported step span, otherwise `n/a`).
+- **Mode:** `full` or `turbo`, with `forced`/`auto`/`fallback` and step-3 guardrail details when recorded.
+- **Origin:** `batch-<id> item <n>/<total>` when a `batch-*.json` manifest in the configured `stateDir` has a queue item whose `runId` matches (1-based position); `second-pass` for refine-mode runs; `sandbox` when the run state records a sandbox; otherwise `standalone sdw-run`. Multiple recorded origins render together.
+- **Execution:** `sequential` or `parallel/worktree` (with a worktree count, never worktree paths), plus the worktree skip reason when recorded.
+- **Active profile** and **harness adapter** from config.
+- **Steps:** steps 1-8 in numeric order, each with name, status, duration and start/completion timestamps where available, and skip reason where recorded (for example `turbo`); absent steps render `n/a`.
+- **Roles:** the canonical `implement`, `test`, `judge`, `reviewer`, `fixer`, `ship`, `retro`, `refine` order, each with resolved `agent`, `model`, and `effort` (`n/a` when unresolved).
+- **Config (allowlisted):** only the behavior-driving keys below, and only when present in config.
+
+Allowlist (privacy): `activeProfile`, `enableTestingFeatures`, `enableMultiAgent`, `scoreMin`, `automation.autoShip`, `automation.autoMerge`, `pushDelivery`, `securityChecksEnabled`, `useWorktrees`, `enableParallelDAG`, `parallelDagMinAcs`, `turboBatch`, `turboGuardrailMaxAcs`, `turboGuardrailMaxTargetFiles`, `strictMode`, `autoResolveGaps`, `prePrDiscovery`, `runAllTests`, `requiredBuild`, `implementation.mode`, `verification.testScope`, `dag.maxUnits`, `dag.maxAcsPerUnit`, `dag.maxFilesPerUnit`, `scmProvider`, `scmCodeReviewEnabled`, `constitution.enabled`, `changelogEnabled`, `harness.adapter`, plus the resolved per-role agent/model/effort. Secrets, credentials, API endpoints, custom command text (`judgeCommand`, `codeReview.command`, `implementation.command`, `prePrCommand`, `prePrInstructions`, `reviewFixCommand`), emails, and absolute home paths are never read for the datasheet, unsafe scalar values render as `n/a`, and `redactSensitiveText` runs over the complete assembled body as defense in depth.
+
+Idempotency: repeated generation is deterministic, and the PR reuse/update path strips any pre-existing `## Run datasheet` section from preserved foreign content before combining it with the freshly generated body, so a reused or updated pull-request body carries exactly one datasheet without losing existing content. After final state persistence (`persistShipState` records the completed Step 8 and refreshes `updatedAt`), shipping refreshes the pull-request body's datasheet from the final persisted state, replacing a superseded failed Step 8 row rather than appending a second section; the refresh is fail-open and never changes gates, verdicts, or the delivery result. `persistShipState` preserves the existing Step 8 `startedAt` in the replaced row, and `sdw-run` finalization adopts the ship-persisted completed Step 8 without rewriting its `startedAt`/`completedAt`/`updatedAt`, so the refreshed total duration and Step 8 row match the final persisted run state.
 
 ---
 
@@ -147,7 +205,7 @@ When `scmCodeReviewEnabled: true` or `--poll-pr` is active, `sdw-ship-pr` execut
 - Unknown/non-terminal check states are pending, never passed; only known terminal pass states count (`pass`, `passed`, `success`, `successful`, `succeeded`, `neutral`, `skipped`, `skipping`, and Azure DevOps `approved`/`notApplicable`). A provider reporting no checks or no policies is not passed.
 - Azure DevOps consequence: a repository without branch policies reports an empty policy list, which is pending under the rule above, so convergence can never succeed: the loop exhausts `--max-iterations` and ends `review_pending` with `success: false`. This is indistinguishable from policies not associated yet (both are pending); configure branch policies on the target branch if Azure DevOps convergence must be able to pass.
 - `reviewConvergence.checksStart` keeps the earliest successful detection: a later settle wait that times out (`detected: false`) never overwrites a recorded `{ detected: true, waitedMs, polls }`.
-
+- Live progress: ship-pr mirrors every `log`/`warn` line to `{stateDir}/ship-pr-<runId>.log` when a run id is present, else `{stateDir}/ship-pr-<specSlug>.log`; dry-run or no identity writes no file. sdw-run forwards ship-pr stderr live and announces the same path before spawning.
 ### 4.2b Concurrent-Push Preemption Adaptation
 Concurrent pushes to the shipped head branch while polling are an allowed event, not a failure. The loop adapts instead of halting:
 - **Superseded checks are not failures:** `cancelled` and `cancel` states are reported as `supersededChecks` and waited out. Only `fail`, `failure`, `action_required`, and the terminal `timed_out`/`startup_failure` states feed the fixer/blocker path, since those indicate a run that executed and failed (or never started) rather than one replaced by a newer push. A superseded `state` takes precedence over a coarse `bucket` value.
@@ -217,11 +275,20 @@ When invoked with `--json`, `sdw-ship-pr` emits JSON with the following structur
     "sourceIssue": "51"
   },
   "closingReference": { "resolved": true, "allowMissing": false, "keyword": "Closes owner/repo#51" },
+  "conformanceDisposition": {
+    "specSlug": "00051-example",
+    "promoted": ["tests/00051_example.test.cjs"],
+    "retired": ["tests/conformance/00051-example/legacy.test.cjs"],
+    "undisposed": [],
+    "recordPath": ".sdw/state/00051-example.conformance-disposition.json"
+  },
   "pushed": true,
   "prePrBoard": [
     { "check": "prePrCommand", "status": "skipped", "evidence": "prePrCommand is not configured" },
     { "check": "build", "status": "skipped", "evidence": "requiredBuild is false" },
     { "check": "tests", "status": "pass", "evidence": "npm test exited 0" },
+    { "check": "conformance", "status": "pass", "evidence": "conformance tests passed (tests/conformance/00051-example/conf.test.cjs)" },
+    { "check": "conformance-disposition", "status": "pass", "evidence": "all conformance tests dispositioned (promoted: tests/00051_example.test.cjs; retired: tests/conformance/00051-example/legacy.test.cjs)" },
     { "check": "security", "status": "pass", "evidence": "sdw-security-checks found no blocking leak" },
     { "check": "runState", "status": "pass", "evidence": "step 4, step 6 and step 7 completed; score 9 >= scoreMin 9" },
     { "check": "discovery", "status": "pass", "evidence": "acknowledged via --ack-prepare: Ran the release checklist" },

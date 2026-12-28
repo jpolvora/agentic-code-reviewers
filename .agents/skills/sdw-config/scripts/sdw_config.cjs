@@ -15,8 +15,30 @@ try {
 
 const configDefaults = require('./config_defaults.cjs');
 
-const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
+const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
 const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
+const VALID_LLM_AGENTS = (llmConfigHelper && llmConfigHelper.CANONICAL_AGENTS) || ['opencode', 'antigravity', 'dsh', 'claude', 'claude-code', 'cursor', 'cursor-sdk', 'muse', 'generic'];
+
+// Spec 00133 AC6: the harness.adapter enum is driven by the one adapter
+// registry in sdw-run (VALID_ADAPTERS: 'auto' sentinel, canonical ids, then
+// aliases, all in registry order). The literal fallback only covers a
+// standalone sdw-config install without its sibling sdw-run skill.
+let harnessAdaptersModule = null;
+let harnessAdaptersFromRegistry = null;
+try {
+  harnessAdaptersModule = require('../../sdw-run/scripts/harness_adapters.cjs');
+  if (harnessAdaptersModule && Array.isArray(harnessAdaptersModule.VALID_ADAPTERS) && harnessAdaptersModule.VALID_ADAPTERS.length > 0) {
+    harnessAdaptersFromRegistry = [...harnessAdaptersModule.VALID_ADAPTERS];
+  }
+} catch (_) {
+  harnessAdaptersModule = null;
+  harnessAdaptersFromRegistry = null;
+}
+const HARNESS_ADAPTERS = harnessAdaptersFromRegistry || [
+  'auto',
+  'antigravity', 'dsh', 'claude-code', 'cursor-sdk', 'cursor', 'opencode', 'muse', 'generic',
+  'agy', 'deepseek-harness', 'claude', 'cursor-sdk-engine', 'cursor-cli', 'grok', 'opencode2', 'meta-muse', 'unknown'
+];
 
 function resolveLlmConfig(a, b) {
   if (llmConfigHelper && typeof llmConfigHelper.resolveLlmConfig === 'function') {
@@ -30,11 +52,14 @@ function resolveLlmConfig(a, b) {
   else { throw new Error('resolveLlmConfig requires (config, role) or (role, config).'); }
   const section = (config && config.llmConfig) || {};
   const explicit = section[role];
-  if (typeof explicit === 'string' && explicit.trim()) return { model: explicit.trim(), effort: null, source: 'llmConfig' };
+  const fallbackAgent = (explicit && typeof explicit === 'object' && typeof explicit.agent === 'string' && explicit.agent.trim())
+    ? explicit.agent.trim().toLowerCase()
+    : 'generic';
+  if (typeof explicit === 'string' && explicit.trim()) return { agent: fallbackAgent, model: explicit.trim(), effort: null, source: 'llmConfig' };
   if (explicit && typeof explicit === 'object' && typeof explicit.model === 'string' && explicit.model.trim()) {
-    return { model: explicit.model.trim(), effort: explicit.effort || null, source: 'llmConfig' };
+    return { agent: fallbackAgent, model: explicit.model.trim(), effort: explicit.effort || null, source: 'llmConfig' };
   }
-  return { model: 'current', effort: null, source: 'current' };
+  return { agent: fallbackAgent, model: 'current', effort: null, source: 'current' };
 }
 
 function normalizePath(p) {
@@ -76,6 +101,94 @@ function isPathInside(childPath, parentPath) {
   const parent = path.resolve(parentPath);
   const relative = path.relative(parent, child);
   return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+// Spec 00157 fix CR-003: lexical isPathInside misses symlinked parents and
+// symlinked targets. Resolve the nearest existing ancestor (lstat-based, so a
+// dangling symlink itself counts as existing) then follow readlink chains
+// relative to the link directory (bounded); a dangling final target is
+// anchored to its nearest existing ancestor. Refuses when the resolved
+// location escapes root; an inside-root dangling link stays allowed.
+function isRealPathInside(childPath, parentPath) {
+  try {
+    const parentReal = fs.realpathSync(path.resolve(parentPath));
+    const childAbs = path.resolve(childPath);
+    const existsNoFollow = (p) => { try { fs.lstatSync(p); return true; } catch (_) { return false; } };
+    let probe = childAbs;
+    while (!existsNoFollow(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+    let probeReal = null;
+    let cur = probe;
+    for (let i = 0; i < 20; i++) {
+      let st;
+      try { st = fs.lstatSync(cur); } catch (_) { return false; }
+      if (!st.isSymbolicLink()) { probeReal = fs.realpathSync(cur); break; }
+      const linkDir = path.dirname(cur);
+      let linkDirReal = linkDir;
+      try { linkDirReal = fs.realpathSync(linkDir); } catch (_) { /* keep lexical when parent is missing */ }
+      cur = path.resolve(linkDirReal, fs.readlinkSync(cur));
+      if (existsNoFollow(cur)) {
+        if (i === 19) return false;
+        continue;
+      }
+      let anchor = cur;
+      while (!existsNoFollow(anchor) && path.dirname(anchor) !== anchor) anchor = path.dirname(anchor);
+      probeReal = path.join(fs.realpathSync(anchor), path.relative(anchor, cur));
+      break;
+    }
+    if (probeReal === null) return false;
+    const resolved = path.resolve(probeReal, path.relative(probe, childAbs));
+    const rel = path.relative(parentReal, resolved);
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Spec 00157 fix CR-002 round-3: resolve symlinked parent segments during
+// creation. A dangling symlink counts as existing for the deepest-prefix
+// search, and fs.realpathSync resolves every intermediate parent (not just
+// the leaf), so a dangling linkdir -> docs (docs absent) maps to
+// <root>/docs/<rest>. Repeats to a fixpoint (bounded); returns the
+// inside-root absolute write target, or null when it escapes (refuse).
+function resolveDanglingInsideTarget(targetAbs, targetRoot) {
+  try {
+    const rootReal = fs.realpathSync(path.resolve(targetRoot));
+    const existsNoFollow = (p) => { try { fs.lstatSync(p); return true; } catch (_) { return false; } };
+    let cur = path.resolve(targetAbs);
+    for (let outer = 0; outer < 20; outer++) {
+      let probe = cur;
+      while (!existsNoFollow(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+      let probeReal;
+      try {
+        probeReal = fs.realpathSync(probe);
+      } catch (_) {
+        let c = probe;
+        for (let i = 0; i < 20; i++) {
+          let st;
+          try { st = fs.lstatSync(c); } catch (_) { break; }
+          if (!st.isSymbolicLink()) break;
+          const linkDir = path.dirname(c);
+          let linkDirReal = linkDir;
+          try { linkDirReal = fs.realpathSync(linkDir); } catch (_) { /* keep lexical when parent is missing */ }
+          c = path.resolve(linkDirReal, fs.readlinkSync(c));
+        }
+        let anchor = c;
+        while (!existsNoFollow(anchor) && path.dirname(anchor) !== anchor) anchor = path.dirname(anchor);
+        probeReal = path.join(fs.realpathSync(anchor), path.relative(anchor, c));
+      }
+      const next = path.resolve(probeReal, path.relative(probe, cur));
+      if (next === cur) {
+        cur = next;
+        break;
+      }
+      cur = next;
+    }
+    const rel = path.relative(rootReal, cur);
+    if (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)) return cur;
+    return null;
+  } catch (_) {
+    return null;
+  }
 }
 
 // Resolves sandboxDir with {projectRoot}, {skillsRoot}, and {temp} tokens and
@@ -245,7 +358,9 @@ function parseArgs(args) {
     force: false,
     json: false,
     key: null,
-    executor: null
+    executor: null,
+    file: null,
+    unknownFlags: []
   };
 
   const positional = [];
@@ -265,6 +380,8 @@ function parseArgs(args) {
       result.key = args[++i];
     } else if (arg === '--executor') {
       result.executor = args[++i];
+    } else if (arg === '--file') {
+      result.file = args[++i];
     } else if (arg.startsWith('--root=')) {
       result.root = arg.slice(7);
     } else if (arg.startsWith('--skills-root=')) {
@@ -275,8 +392,12 @@ function parseArgs(args) {
       result.key = arg.slice(6);
     } else if (arg.startsWith('--executor=')) {
       result.executor = arg.slice(11);
+    } else if (arg.startsWith('--file=')) {
+      result.file = arg.slice(7);
     } else if (!arg.startsWith('-')) {
       positional.push(arg);
+    } else {
+      result.unknownFlags.push(arg);
     }
   }
 
@@ -378,6 +499,8 @@ function resolveBranching(config) {
 const DEFAULT_CONFIG = {
   $schema: './config.schema.json',
   specsDir: '{projectRoot}/.sdw/specs',
+  activeProfile: 'default',
+  enableMultiAgent: false,
   enableTestingFeatures: false,
   scoreMin: 9,
   scoring: {
@@ -413,11 +536,24 @@ const DEFAULT_CONFIG = {
     splitLines: 300
   },
   stateDir: '{projectRoot}/.sdw/state',
+  includeStateArtifacts: false,
   sandboxDir: '{projectRoot}/.sdw/sandbox',
+  verifyDir: '{projectRoot}/.sdw/verify',
   skillsRoot: '{projectRoot}/skills',
   autoResolveGaps: true,
+  strictMode: false,
+  contextCompaction: {
+    enabled: false,
+    thresholdPercent: 50,
+    mode: 'contract'
+  },
   securityChecksEnabled: false,
   useWorktrees: false,
+  enableParallelDAG: false,
+  parallelDagMinAcs: 6,
+  turboBatch: 'off',
+  turboGuardrailMaxAcs: 15,
+  turboGuardrailMaxTargetFiles: 6,
   useFeatureBranches: false,
   branching: {
     strategy: 'trunk',
@@ -440,7 +576,17 @@ const DEFAULT_CONFIG = {
   verification: {
     buildCommand: null,
     testCommand: null,
-    timeoutMs: 600000
+    testScope: 'affected',
+    affectedTestCommand: null,
+    conformanceTestCommand: 'node --test {files}',
+    timeoutMs: 600000,
+    faultInjectionEnabled: false,
+    faultInjectionCatalog: '.sdw/faults.json'
+  },
+  dag: {
+    maxUnits: 5,
+    maxAcsPerUnit: 5,
+    maxFilesPerUnit: 3
   },
   requiredBuild: false,
   runAllTests: false,
@@ -455,17 +601,27 @@ const DEFAULT_CONFIG = {
     candidateMode: 'none',
     candidateModel: null,
     candidateEffort: null,
-    transcripts: []
+    transcripts: [],
+    events: []
   },
   memory: {
-    backends: { wsMemo: true, traps: true, files: true }
+    backends: { wsMemo: true, traps: true, files: true, constitution: true, history: true }
   },
   harness: {
     adapter: 'auto',
     subagent: {
       defaultModel: 'flash',
       defaultEffort: 'low'
-    }
+    },
+    effortVariants: {}
+  },
+  runner: {
+    pollIntervalMs: 5000,
+    idleTimeoutMs: 300000,
+    completionGraceMs: 15000,
+    killGraceMs: 5000,
+    maxRetries: 1,
+    advisorySkipRoles: ['retro']
   }
 };
 
@@ -490,6 +646,57 @@ const DEFAULT_SCHEMA = {
       "type": "boolean",
       "description": "Global master toggle for testing features. When false, test generation, test execution, test runner gates, and test segregation agents are disabled.",
       "default": false
+    },
+    "enableMultiAgent": {
+      "type": "boolean",
+      "description": "Enable multi-agent dispatch: each role may specify its own agent harness via per-role agent. When false or absent (default), single-harness validation against the host harness applies and no role requires agent.",
+      "default": false
+    },
+    "runner": {
+      "type": "object",
+      "description": "Watchdog configuration for multi-agent dispatch (sdw_runner.cjs). Absent keys resolve to built-in defaults; timeouts must be positive integers, maxRetries a non-negative integer, and advisorySkipRoles a subset of pipeline roles.",
+      "properties": {
+        "pollIntervalMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Watchdog poll interval in milliseconds for live dispatch records.",
+          "default": 5000
+        },
+        "idleTimeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Idle timeout in milliseconds before a silent dispatch is classified stale_no_activity.",
+          "default": 300000
+        },
+        "completionGraceMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Grace in milliseconds a valid completion artifact must stay unchanged before harvest.",
+          "default": 15000
+        },
+        "killGraceMs": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Grace in milliseconds between SIGTERM and SIGKILL for a dispatch process group.",
+          "default": 5000
+        },
+        "maxRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum bounded retries for transient or stale dispatch failures.",
+          "default": 1
+        },
+        "advisorySkipRoles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["implement", "test", "judge", "reviewer", "fixer", "ship", "retro", "refine"]
+          },
+          "description": "Roles allowed to resolve to skip after retries are exhausted; mandatory roles fail closed.",
+          "default": ["retro"]
+        }
+      },
+      "additionalProperties": false
     },
     "automation": {
       "type": "object",
@@ -654,10 +861,20 @@ const DEFAULT_SCHEMA = {
       "description": "Path to the directory storing run session state files. Supports tokens {projectRoot} and {skillsRoot}.",
       "default": "{projectRoot}/.sdw/state"
     },
+    "includeStateArtifacts": {
+      "type": "boolean",
+      "description": "When true, sdw-ship-pr saves the active delivery's state artifacts under the configured stateDir in a dedicated complement commit on the delivery pull request (or a local-only commit when there is no pull request). When false or absent (default), state artifacts are excluded from delivery commits, ship dirty commits, and pull request branches.",
+      "default": false
+    },
     "sandboxDir": {
       "type": "string",
       "description": "Path to the directory that holds sandbox clones created by sdw-run --sandbox. Defaults to {projectRoot}/.sdw/sandbox; any other value must resolve outside the project root. Supports tokens {projectRoot}, {skillsRoot}, and {temp}.",
       "default": "{projectRoot}/.sdw/sandbox"
+    },
+    "verifyDir": {
+      "type": "string",
+      "description": "Path to the directory storing sdw-verify history entries. Supports tokens {projectRoot} and {skillsRoot}. Absent resolves to {projectRoot}/.sdw/verify (.sdw/verify); non-string or empty values fail sdw_config check.",
+      "default": "{projectRoot}/.sdw/verify"
     },
     "skillsRoot": {
       "type": "string",
@@ -668,6 +885,36 @@ const DEFAULT_SCHEMA = {
       "description": "Automatically apply recommended defaults for unhandled grilling gaps when running non-interactively.",
       "default": true
     },
+    "strictMode": {
+      "type": "boolean",
+      "description": "When true, sdw-run refuses to start a new run on a specification whose header status is not ready-to-implement. When false or absent (default), sdw-run advances draft or awaiting-approval specifications to ready-to-implement through the defined status transitions before running.",
+      "default": false
+    },
+    "contextCompaction": {
+      "type": "object",
+      "description": "Feasibility spike gate (spec 00216) for agent-agnostic host session context checks before workflow advancement. Disabled by default; no vendor-specific compaction command is hardcoded.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable the host self-report context checkpoint gate. When false or absent, workflow behavior, exit codes, scores, and delivery gates are unchanged.",
+          "default": false
+        },
+        "thresholdPercent": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Host context usage percentage above which native compaction is requested when available (default 50).",
+          "default": 50
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["contract"],
+          "description": "Response acquisition mode for the spike gate (spec 00216): contract self-report.",
+          "default": "contract"
+        }
+      },
+      "additionalProperties": false
+    },
     "securityChecksEnabled": {
       "type": "boolean",
       "description": "Enable pre-commit secrets and credentials leak scanning.",
@@ -677,6 +924,35 @@ const DEFAULT_SCHEMA = {
       "type": "boolean",
       "description": "Enable per-task isolated git worktrees under .sdw/worktrees/{runId}/ for implementation.mode: command.",
       "default": false
+    },
+    "enableParallelDAG": {
+      "type": "boolean",
+      "description": "Enable parallel DAG dispatch of co-dispatchable tasks in a wave. When absent or false, Step 4 dispatches one task at a time with execMode sequential.",
+      "default": false
+    },
+    "parallelDagMinAcs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Minimum acceptance-criteria count for parallel DAG planning. Below this threshold the planner skips parallel calculation and plans sequentially with reason small-work. Absent resolves to 6.",
+      "default": 6
+    },
+    "turboBatch": {
+      "type": "string",
+      "enum": ["auto", "on", "off"],
+      "description": "sdw-batch turbo selection (spec 00142): auto runs small items on the sdw-run turbo short path, on forces turbo for every item, off (default when absent) keeps every item on the full path. A batch --turbo switch overrides this value for that batch.",
+      "default": "off"
+    },
+    "turboGuardrailMaxAcs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Turbo size guardrail: maximum acceptance criteria for the sdw-run turbo short path, enforced by batch auto selection (sdw-batch) and the unforced single-run --turbo refusal (sdw-run). Absent or null resolves to 15; 0 is allowed and means no positive-AC specification fits.",
+      "default": 15
+    },
+    "turboGuardrailMaxTargetFiles": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Turbo size guardrail: maximum resolved target files for the sdw-run turbo short path, enforced by batch auto selection (sdw-batch) and the unforced single-run --turbo refusal (sdw-run). Absent or null resolves to 6; 0 is allowed and means no specification with a target file fits.",
+      "default": 6
     },
     "useFeatureBranches": {
       "type": "boolean",
@@ -786,10 +1062,61 @@ const DEFAULT_SCHEMA = {
           "default": null,
           "description": "Command executed for test verification gate. null keeps the gate disabled until runAllTests or an explicit command is configured."
         },
+        "testScope": {
+          "type": "string",
+          "enum": ["affected", "full"],
+          "default": "affected",
+          "description": "Scope of during-run test gates: affected runs only tests selected for the changed delta, full runs the whole suite. Absent resolves to affected. The Step 8 ship gate always runs the full suite regardless of this setting."
+        },
+        "affectedTestCommand": {
+          "type": ["string", "null"],
+          "default": null,
+          "description": "Command executed for affected-scope during-run test gates; {files} is replaced with the quotePath-quoted selected test files. Required when runAllTests is true, testing features are on, and testScope resolves to affected."
+        },
+        "conformanceTestCommand": {
+          "type": ["string", "null"],
+          "default": "node --test {files}",
+          "description": "Command executed for the active spec conformance gate; {files} is replaced with the quotePath-quoted conformance test files. Absent or null resolves to the default template."
+        },
         "timeoutMs": {
           "type": "integer",
           "default": 600000,
           "description": "Execution timeout in milliseconds."
+        },
+        "faultInjectionEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in Step 4 fault-injection verification substep. When true and the test gate passes, the isolated fault-injection gate runs against the integrated tree."
+        },
+        "faultInjectionCatalog": {
+          "type": "string",
+          "default": ".sdw/faults.json",
+          "description": "Project-relative path to the fault-injection catalog JSON."
+        }
+      },
+      "additionalProperties": false
+    },
+    "dag": {
+      "type": "object",
+      "description": "DAG decomposition thresholds for sdw-run Step 3 (spec 00162): maximum execution units for a complex specification and the maximum acceptance criteria and production files chunked into each unit. Absent keys resolve to the defaults (5 / 5 / 3).",
+      "properties": {
+        "maxUnits": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Maximum number of execution units a complex specification may decompose into before sdw-run refuses with split-required (default 5, the historical cap)."
+        },
+        "maxAcsPerUnit": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Maximum acceptance criteria chunked into one complex execution unit (default 5)."
+        },
+        "maxFilesPerUnit": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "description": "Maximum production files chunked into one complex execution unit (default 3)."
         }
       },
       "additionalProperties": false
@@ -801,7 +1128,7 @@ const DEFAULT_SCHEMA = {
     },
     "runAllTests": {
       "type": "boolean",
-      "description": "Enforce passing all test suites before creating delivery commit or PR.",
+      "description": "Master switch for test gates. When true, test gates run: during-run gates use verification.testScope (affected selection when configured), and the Step 8 ship gate always runs the full suite once.",
       "default": false
     },
     "prePrCommand": {
@@ -864,6 +1191,11 @@ const DEFAULT_SCHEMA = {
           "type": "array",
           "items": { "type": "string" },
           "default": []
+        },
+        "events": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
         }
       },
       "additionalProperties": false
@@ -890,6 +1222,16 @@ const DEFAULT_SCHEMA = {
               "type": "boolean",
               "description": "Search local MEMORY.md and memory/*.md files (read-only).",
               "default": true
+            },
+            "constitution": {
+              "type": "boolean",
+              "description": "Use the Product Constitution current-state bundle as a read-only sdw-memory backend (also requires constitution.enabled).",
+              "default": true
+            },
+            "history": {
+              "type": "boolean",
+              "description": "Use .sdw/state execution-history artifacts as a read-only sdw-memory backend.",
+              "default": true
             }
           },
           "additionalProperties": false
@@ -903,15 +1245,7 @@ const DEFAULT_SCHEMA = {
       "properties": {
         "adapter": {
           "type": "string",
-          "enum": [
-            "auto",
-            "antigravity",
-            "claude-code",
-            "opencode",
-            "cursor",
-            "generic",
-            "dsh"
-          ],
+          "enum": [...HARNESS_ADAPTERS],
           "default": "auto",
           "description": "Active agent harness adapter. Defaults to auto-detection."
         },
@@ -939,6 +1273,27 @@ const DEFAULT_SCHEMA = {
             }
           },
           "additionalProperties": false
+        },
+        "effortVariants": {
+          "type": "object",
+          "description": "Map of canonical model ID to the effort values the model or harness actually supports. When a requested effort other than the default sentinel is absent, dispatch clamps to the highest supported effort ranked below it (low < medium < high < xhigh < max), or the lowest supported effort when none is below; unknown models, absent maps, and empty lists leave the effort unchanged.",
+          "default": {},
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "default"
+              ]
+            }
+          }
         }
       },
       "additionalProperties": false
@@ -952,26 +1307,190 @@ const DEFAULT_SCHEMA = {
       },
       "default": []
     },
+    "activeProfile": {
+      "type": "string",
+      "description": "Name of the active LLM configuration profile under \"profiles\". Defaults to \"default\" (all roles inherit the host model via \"current\").",
+      "default": "default"
+    },
+    "profiles": {
+      "type": "object",
+      "description": "Named per-role LLM configuration profiles. Built-in presets are \"default\", \"opencode-cheaper\", \"opencode-max\", and \"antigravity\"; custom keys accept any valid 8-role profile object.",
+      "properties": {
+        "default": {
+          "type": "object",
+          "description": "All 8 roles inherit the host model via \"current\".",
+          "default": {
+            "implement": "current",
+            "test": "current",
+            "judge": "current",
+            "reviewer": "current",
+            "fixer": "current",
+            "ship": "current",
+            "retro": "current",
+            "refine": "current"
+          },
+          "properties": {
+            "implement": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "test": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "judge": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "reviewer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "fixer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "ship": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "retro": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "refine": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] }
+          },
+          "additionalProperties": false
+        },
+        "opencode-cheaper": {
+          "type": "object",
+          "description": "OpenCode preset using opencode-go/* canonical models.",
+          "default": {
+            "implement": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "test": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "judge": { "model": "opencode-go/subq-savant-1.5", "effort": "high" },
+            "reviewer": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "fixer": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "ship": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "retro": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "refine": { "model": "opencode-go/subq-savant-1.5", "effort": "default" }
+          },
+          "properties": {
+            "implement": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "test": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "judge": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "reviewer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "fixer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "ship": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "retro": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "refine": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] }
+          },
+          "additionalProperties": false
+        },
+        "opencode-max": {
+          "type": "object",
+          "description": "OpenCode preset using opencode-go/* canonical models.",
+          "default": {
+            "implement": { "model": "opencode-go/muse-ember-1.1", "effort": "max" },
+            "test": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "max" },
+            "judge": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "high" },
+            "reviewer": { "model": "opencode-go/muse-ember-1.1", "effort": "high" },
+            "fixer": { "model": "opencode-go/deepseek-v4.1-flash", "effort": "high" },
+            "ship": { "model": "opencode-go/hy4-flash", "effort": "high" },
+            "retro": { "model": "opencode-go/beam-contributor", "effort": "high" },
+            "refine": { "model": "opencode-go/muse-ember-1.1", "effort": "high" }
+          },
+          "properties": {
+            "implement": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "test": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "judge": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "reviewer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "fixer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "ship": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "retro": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "refine": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] }
+          },
+          "additionalProperties": false
+        },
+        "antigravity": {
+          "type": "object",
+          "description": "Antigravity preset using verified gemini-helium-* and gemini-4-hydrogen-* canonical models.",
+          "default": {
+            "implement": { "model": "gemini-helium-medium", "effort": "medium" },
+            "test": { "model": "gemini-helium-low", "effort": "low" },
+            "judge": { "model": "gemini-helium-high", "effort": "high" },
+            "reviewer": { "model": "gemini-helium-high", "effort": "high" },
+            "fixer": { "model": "gemini-helium-medium", "effort": "medium" },
+            "ship": { "model": "gemini-4-hydrogen-low", "effort": "low" },
+            "retro": { "model": "gemini-4-hydrogen-low", "effort": "low" },
+            "refine": { "model": "gemini-helium-medium", "effort": "medium" }
+          },
+          "properties": {
+            "implement": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "test": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "judge": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "reviewer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "fixer": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "ship": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "retro": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] },
+            "refine": { "anyOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }, { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }] }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "implement": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "test": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "judge": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "reviewer": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "fixer": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "ship": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "retro": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          },
+          "refine": {
+            "anyOf": [
+              { "type": "string", "minLength": 1 },
+              { "type": "null" },
+              { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     "llmConfig": {
       "type": "object",
       "description": "Per-role LLM model configuration. Each role inherits the harness model with \"current\" (or null/absent). Legacy knobs (scoring.judgeModel, codeReview.model, harness.subagent.defaultModel) remain supported overrides below an explicit llmConfig value.",
       "properties": {
-        "orch": {
-          "description": "Host orchestrator agent model.",
-          "default": "current",
-          "anyOf": [
-            { "type": "string", "minLength": 1 },
-            { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
-          ]
-        },
         "implement": {
           "description": "Step-4 task implementation subagent model.",
           "default": "current",
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "test": {
@@ -980,7 +1499,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "judge": {
@@ -989,7 +1508,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "reviewer": {
@@ -998,7 +1517,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "fixer": {
@@ -1007,7 +1526,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "ship": {
@@ -1016,7 +1535,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "retro": {
@@ -1025,7 +1544,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         },
         "refine": {
@@ -1034,7 +1553,7 @@ const DEFAULT_SCHEMA = {
           "anyOf": [
             { "type": "string", "minLength": 1 },
             { "type": "null" },
-            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] } }, "required": ["model"], "additionalProperties": false }
+            { "type": "object", "properties": { "model": { "type": "string", "minLength": 1 }, "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "default"] }, "agent": { "type": "string", "enum": ["opencode", "antigravity", "dsh", "claude", "claude-code", "cursor", "cursor-sdk", "muse", "generic"] } }, "required": ["model"], "additionalProperties": false }
           ]
         }
       },
@@ -1074,6 +1593,26 @@ SDW supports three installation topologies with automatic \`{skillsRoot}\` token
 
 In **Hybrid Mode**, skills are installed once globally under \`$HOME/.agents/skills/\` and shared across all projects on the workstation, while each consumer project strictly maintains its own isolated \`.sdw/\` directory. All configuration (\`.sdw/config.json\`), specs (\`.sdw/specs/\`), and run states (\`.sdw/state/\`) remain local to the consumer repository and never leak into global storage.
 `;
+
+// Spec 00500 AC1: empty specs index bootstrapped by cmdInit, matching the
+// standard headers written by sdw-spec's index writer (spec_index.cjs).
+const DEFAULT_SPECS_INDEX = [
+  '# Specification Index',
+  '',
+  'Central repository index tracking specification lifecycle states, metadata, and validation health.',
+  '',
+  '## Status Definitions',
+  '',
+  '- `pending`: Specification is authored and awaiting execution or currently in progress.',
+  '- `completed`: Implementation, verification, and pull request preparation are complete.',
+  '- `archived`: Specification lifecycle is finished and retired from active development.',
+  '',
+  '## Specifications',
+  '',
+  '| Prefix | Slug | Title | Status | Priority | Source | Spec Date | Validation | Archival Date |',
+  '|---|---|---|---|---|---|---|---|---|',
+  ''
+].join('\n');
 
 // Resolves a constitution.file / constitution.areasDir value against the
 // project root, expanding {projectRoot}, {specsDir}, {fileDir} and
@@ -1130,6 +1669,96 @@ function constitutionPathEscapes(value) {
   return false;
 }
 
+// Rootless containment check for plain project-relative config paths such as
+// verification.faultInjectionCatalog: absolute forms (POSIX, UNC, drive) or a
+// ".." segment climbing above the project root escape even without a root.
+function relativePathEscapesRoot(value) {
+  const normalized = normalizePath(String(value).trim());
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return true;
+  let depth = 0;
+  for (const segment of normalized.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (depth <= 0) return true;
+      depth -= 1;
+    } else {
+      depth += 1;
+    }
+  }
+  return false;
+}
+
+// Spec 00170: the single resolution path for the turbo size guardrail limits.
+// Absent or null keys fall back to DEFAULT_CONFIG (15 ACs / 6 target files);
+// present values must be non-negative integers (0 is allowed and fits nothing
+// positive). Throws naming the offending key so batch start and sdw-run fail
+// closed instead of silently widening or narrowing the guardrail.
+function resolveTurboGuardrailLimits(config) {
+  const source = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
+  const pick = (key) => {
+    if (!Object.prototype.hasOwnProperty.call(source, key) || source[key] === null || source[key] === undefined) {
+      return DEFAULT_CONFIG[key];
+    }
+    const value = source[key];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      throw new Error(`invalid ${key} ${JSON.stringify(value)} in .sdw/config.json: expected a non-negative integer`);
+    }
+    return value;
+  };
+  return {
+    acLimit: pick('turboGuardrailMaxAcs'),
+    targetFileLimit: pick('turboGuardrailMaxTargetFiles')
+  };
+}
+
+function validateLlmRoleMap(roleMap, prefix, errors) {
+  const allowedRoles = LLM_ROLES;
+  for (const key of Object.keys(roleMap)) {
+    if (!allowedRoles.includes(key)) {
+      errors.push(`Property "${prefix}.${key}" is not a recognized role. Expected one of: ${allowedRoles.join(', ')}.`);
+      continue;
+    }
+    const value = roleMap[key];
+    if (value === null || value === undefined) {
+      continue;
+    }
+    if (typeof value === 'string') {
+      if (value.trim().length === 0) {
+        errors.push(`Property "${prefix}.${key}" must be a non-empty string model ID, "current", or { model, effort, agent }.`);
+      }
+      continue;
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const objKeys = Object.keys(value);
+      if (!('model' in value)) {
+        errors.push(`Property "${prefix}.${key}.model" must be a non-empty string.`);
+      } else if (typeof value.model !== 'string' || value.model.trim().length === 0) {
+        errors.push(`Property "${prefix}.${key}.model" must be a non-empty string.`);
+      }
+      if ('effort' in value && value.effort !== null && value.effort !== undefined) {
+        if (typeof value.effort !== 'string' || !VALID_LLM_EFFORTS.includes(value.effort)) {
+          errors.push(`Property "${prefix}.${key}.effort" with value "${value.effort}" must be one of: ${VALID_LLM_EFFORTS.join(', ')}.`);
+        }
+      }
+      if ('agent' in value && value.agent !== null && value.agent !== undefined) {
+        const normalizedAgent = typeof value.agent === 'string' ? value.agent.trim().toLowerCase() : value.agent;
+        const aliasMap = { agy: 'antigravity', opencode2: 'opencode', 'deepseek-harness': 'dsh', 'cursor-cli': 'cursor', grok: 'cursor', 'cursor-sdk-engine': 'cursor-sdk', 'meta-muse': 'muse', unknown: 'generic' };
+        const canonicalAgent = aliasMap[normalizedAgent] || normalizedAgent;
+        if (typeof value.agent !== 'string' || !VALID_LLM_AGENTS.includes(canonicalAgent)) {
+          errors.push(`Property "${prefix}.${key}.agent" with value "${value.agent}" must be one of: ${VALID_LLM_AGENTS.join(', ')}.`);
+        }
+      }
+      for (const sub of objKeys) {
+        if (sub !== 'model' && sub !== 'effort' && sub !== 'agent') {
+          errors.push(`Property "${prefix}.${key}.${sub}" is not a recognized key. Expected one of: model, effort, agent.`);
+        }
+      }
+      continue;
+    }
+    errors.push(`Property "${prefix}.${key}" must be a non-empty string model ID, "current", null, or { model, effort, agent }.`);
+  }
+}
+
 function validateConfigSchema(config, projectRoot) {
   const errors = [];
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
@@ -1154,6 +1783,52 @@ function validateConfigSchema(config, projectRoot) {
   if ('enableTestingFeatures' in config) {
     if (typeof config.enableTestingFeatures !== 'boolean') {
       errors.push('Property "enableTestingFeatures" must be a boolean.');
+    }
+  }
+
+  // enableMultiAgent (spec 00410)
+  if ('enableMultiAgent' in config) {
+    if (typeof config.enableMultiAgent !== 'boolean') {
+      errors.push('Property "enableMultiAgent" must be a boolean.');
+    }
+  }
+
+  // runner watchdog (spec 00468 AC8/NS6)
+  if ('runner' in config) {
+    if (!config.runner || typeof config.runner !== 'object' || Array.isArray(config.runner)) {
+      errors.push('Property "runner" must be an object.');
+    } else {
+      for (const key of ['pollIntervalMs', 'idleTimeoutMs', 'completionGraceMs', 'killGraceMs']) {
+        if (key in config.runner && (!Number.isInteger(config.runner[key]) || config.runner[key] <= 0)) {
+          errors.push(`Property "runner.${key}" must be a positive integer.`);
+        }
+      }
+      if ('maxRetries' in config.runner && (!Number.isInteger(config.runner.maxRetries) || config.runner.maxRetries < 0)) {
+        errors.push('Property "runner.maxRetries" must be a non-negative integer.');
+      }
+      if ('advisorySkipRoles' in config.runner) {
+        if (!Array.isArray(config.runner.advisorySkipRoles)) {
+          errors.push('Property "runner.advisorySkipRoles" must be an array of roles.');
+        } else {
+          for (const role of config.runner.advisorySkipRoles) {
+            if (typeof role !== 'string' || !LLM_ROLES.includes(role)) {
+              errors.push(`Property "runner.advisorySkipRoles" contains unknown role "${role}". Expected one of: ${LLM_ROLES.join(', ')}.`);
+            }
+          }
+        }
+      }
+      for (const key of Object.keys(config.runner)) {
+        if (!['pollIntervalMs', 'idleTimeoutMs', 'completionGraceMs', 'killGraceMs', 'maxRetries', 'advisorySkipRoles'].includes(key)) {
+          errors.push(`Property "runner.${key}" is not a recognized runner key.`);
+        }
+      }
+    }
+  }
+
+  // includeStateArtifacts
+  if ('includeStateArtifacts' in config) {
+    if (typeof config.includeStateArtifacts !== 'boolean') {
+      errors.push('Property "includeStateArtifacts" must be a boolean.');
     }
   }
 
@@ -1224,7 +1899,7 @@ function validateConfigSchema(config, projectRoot) {
       errors.push('Property "harness" must be an object.');
     } else {
       if ('adapter' in config.harness) {
-        const allowedAdapters = ['auto', 'antigravity', 'claude-code', 'opencode', 'cursor', 'generic', 'dsh'];
+        const allowedAdapters = HARNESS_ADAPTERS;
         if (typeof config.harness.adapter !== 'string' || !allowedAdapters.includes(config.harness.adapter)) {
           errors.push(`Property "harness.adapter" must be one of: ${allowedAdapters.join(', ')}.`);
         }
@@ -1240,6 +1915,32 @@ function validateConfigSchema(config, projectRoot) {
             const allowedEfforts = VALID_LLM_EFFORTS;
             if (typeof config.harness.subagent.defaultEffort !== 'string' || !allowedEfforts.includes(config.harness.subagent.defaultEffort)) {
               errors.push(`Property "harness.subagent.defaultEffort" with value "${config.harness.subagent.defaultEffort}" must be one of: ${allowedEfforts.join(', ')}.`);
+            }
+          }
+        }
+      }
+      if ('effortVariants' in config.harness) {
+        const variants = config.harness.effortVariants;
+        if (!variants || typeof variants !== 'object' || Array.isArray(variants)) {
+          errors.push('Property "harness.effortVariants" must be an object mapping model IDs to effort arrays.');
+        } else {
+          for (const [modelId, efforts] of Object.entries(variants)) {
+            if (!modelId.trim()) {
+              errors.push('Property "harness.effortVariants" keys must be non-empty model IDs.');
+              continue;
+            }
+            if (!Array.isArray(efforts) || efforts.length === 0) {
+              errors.push(`Property "harness.effortVariants.${modelId}" must be a non-empty array of efforts.`);
+              continue;
+            }
+            if (new Set(efforts).size !== efforts.length) {
+              errors.push(`Property "harness.effortVariants.${modelId}" must not contain duplicate efforts.`);
+            }
+            for (const effort of efforts) {
+              if (typeof effort !== 'string' || !VALID_LLM_EFFORTS.includes(effort)) {
+                errors.push(`Property "harness.effortVariants.${modelId}" entries must be one of: ${VALID_LLM_EFFORTS.join(', ')}.`);
+                break;
+              }
             }
           }
         }
@@ -1261,6 +1962,13 @@ function validateConfigSchema(config, projectRoot) {
     }
   }
 
+  // verifyDir (spec 00471)
+  if ('verifyDir' in config) {
+    if (typeof config.verifyDir !== 'string' || config.verifyDir.trim().length === 0) {
+      errors.push('Property "verifyDir" must be a non-empty string.');
+    }
+  }
+
   // skillsRoot
   if ('skillsRoot' in config) {
     if (typeof config.skillsRoot !== 'string' || config.skillsRoot.trim().length === 0) {
@@ -1275,6 +1983,33 @@ function validateConfigSchema(config, projectRoot) {
     }
   }
 
+  // strictMode (spec 00225)
+  if ('strictMode' in config) {
+    if (typeof config.strictMode !== 'boolean') {
+      errors.push('Property "strictMode" must be a boolean.');
+    }
+  }
+
+  // contextCompaction (spec 00216 feasibility spike gate)
+  if ('contextCompaction' in config) {
+    if (!config.contextCompaction || typeof config.contextCompaction !== 'object' || Array.isArray(config.contextCompaction)) {
+      errors.push('Property "contextCompaction" must be an object.');
+    } else {
+      if ('enabled' in config.contextCompaction && typeof config.contextCompaction.enabled !== 'boolean') {
+        errors.push('Property "contextCompaction.enabled" must be a boolean.');
+      }
+      if ('thresholdPercent' in config.contextCompaction) {
+        const threshold = config.contextCompaction.thresholdPercent;
+        if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 100) {
+          errors.push('Property "contextCompaction.thresholdPercent" must be a number between 0 and 100.');
+        }
+      }
+      if ('mode' in config.contextCompaction && config.contextCompaction.mode !== 'contract') {
+        errors.push('Property "contextCompaction.mode" must be one of: contract.');
+      }
+    }
+  }
+
   // securityChecksEnabled
   if ('securityChecksEnabled' in config) {
     if (typeof config.securityChecksEnabled !== 'boolean') {
@@ -1286,6 +2021,39 @@ function validateConfigSchema(config, projectRoot) {
   if ('useWorktrees' in config) {
     if (typeof config.useWorktrees !== 'boolean') {
       errors.push('Property "useWorktrees" must be a boolean.');
+    }
+  }
+
+  // enableParallelDAG
+  if ('enableParallelDAG' in config) {
+    if (typeof config.enableParallelDAG !== 'boolean') {
+      errors.push('Property "enableParallelDAG" must be a boolean.');
+    }
+  }
+
+  // parallelDagMinAcs (spec 00161): non-negative integer threshold.
+  if ('parallelDagMinAcs' in config) {
+    const value = config.parallelDagMinAcs;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+      errors.push(`Property "parallelDagMinAcs" must be a non-negative integer (got ${JSON.stringify(value)}).`);
+    }
+  }
+
+  // turboBatch (spec 00142)
+  if ('turboBatch' in config) {
+    if (!['auto', 'on', 'off'].includes(config.turboBatch)) {
+      errors.push(`Property "turboBatch" must be one of "auto", "on", "off" (got ${JSON.stringify(config.turboBatch)}).`);
+    }
+  }
+
+  // turboGuardrailMaxAcs / turboGuardrailMaxTargetFiles (spec 00170):
+  // non-negative integers; absent or null resolves through the shared resolver.
+  for (const key of ['turboGuardrailMaxAcs', 'turboGuardrailMaxTargetFiles']) {
+    if (key in config && config[key] !== null && config[key] !== undefined) {
+      const value = config[key];
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        errors.push(`Property "${key}" must be a non-negative integer (got ${JSON.stringify(value)}).`);
+      }
     }
   }
 
@@ -1395,9 +2163,57 @@ function validateConfigSchema(config, projectRoot) {
           errors.push('Property "verification.testCommand" must be a string or null.');
         }
       }
+      if ('testScope' in config.verification) {
+        const allowedTestScopes = ['affected', 'full'];
+        if (typeof config.verification.testScope !== 'string' || !allowedTestScopes.includes(config.verification.testScope)) {
+          errors.push(`Property "verification.testScope" must be one of: ${allowedTestScopes.join(', ')}.`);
+        }
+      }
+      if ('affectedTestCommand' in config.verification && config.verification.affectedTestCommand !== null) {
+        if (typeof config.verification.affectedTestCommand !== 'string') {
+          errors.push('Property "verification.affectedTestCommand" must be a string or null.');
+        }
+      }
+      if ('conformanceTestCommand' in config.verification && config.verification.conformanceTestCommand !== null) {
+        if (typeof config.verification.conformanceTestCommand !== 'string') {
+          errors.push('Property "verification.conformanceTestCommand" must be a string or null.');
+        }
+      }
       if ('timeoutMs' in config.verification) {
         if (typeof config.verification.timeoutMs !== 'number' || config.verification.timeoutMs <= 0) {
           errors.push('Property "verification.timeoutMs" must be a positive integer.');
+        }
+      }
+      if ('faultInjectionEnabled' in config.verification) {
+        if (typeof config.verification.faultInjectionEnabled !== 'boolean') {
+          errors.push('Property "verification.faultInjectionEnabled" must be a boolean.');
+        }
+      }
+      if ('faultInjectionCatalog' in config.verification) {
+        const catalog = config.verification.faultInjectionCatalog;
+        if (typeof catalog !== 'string' || !catalog.trim()) {
+          errors.push('Property "verification.faultInjectionCatalog" must be a non-empty string.');
+        } else {
+          const catalogTrimmed = catalog.trim();
+          const escapesRoot = path.isAbsolute(catalogTrimmed)
+            || relativePathEscapesRoot(catalogTrimmed)
+            || (projectRoot && !isPathInsideRoot(path.resolve(projectRoot, catalogTrimmed), projectRoot));
+          if (escapesRoot) {
+            errors.push('Property "verification.faultInjectionCatalog" must be a project-relative path inside the project root.');
+          }
+        }
+      }
+    }
+  }
+
+  // dag (spec 00162 AC4)
+  if ('dag' in config) {
+    if (!config.dag || typeof config.dag !== 'object' || Array.isArray(config.dag)) {
+      errors.push('Property "dag" must be an object.');
+    } else {
+      for (const key of ['maxUnits', 'maxAcsPerUnit', 'maxFilesPerUnit']) {
+        if (key in config.dag && (!Number.isInteger(config.dag[key]) || config.dag[key] < 1)) {
+          errors.push(`Property "dag.${key}" must be a positive integer.`);
         }
       }
     }
@@ -1501,6 +2317,14 @@ function validateConfigSchema(config, projectRoot) {
       if (!testCmd || typeof testCmd !== 'string' || testCmd.trim().length === 0) {
         errors.push('Missing required test command: "runAllTests" is true but "verification.testCommand" is not specified.');
       }
+      const verificationCfg = config.verification || {};
+      const resolvesToAffected = verificationCfg.testScope === undefined
+        || verificationCfg.testScope === null
+        || verificationCfg.testScope === 'affected';
+      const affectedCmd = verificationCfg.affectedTestCommand;
+      if (resolvesToAffected && !(typeof affectedCmd === 'string' && affectedCmd.trim().length > 0)) {
+        errors.push('Missing required affected test command: "runAllTests" is true but "verification.affectedTestCommand" is not specified.');
+      }
     }
   }
 
@@ -1545,11 +2369,44 @@ function validateConfigSchema(config, projectRoot) {
       if (!config.memory.backends || typeof config.memory.backends !== 'object' || Array.isArray(config.memory.backends)) {
         errors.push('Property "memory.backends" must be an object.');
       } else {
-        for (const key of ['wsMemo', 'traps', 'files']) {
+        for (const key of ['wsMemo', 'traps', 'files', 'constitution', 'history']) {
           if (key in config.memory.backends && typeof config.memory.backends[key] !== 'boolean') {
             errors.push(`Property "memory.backends.${key}" must be a boolean.`);
           }
         }
+      }
+    }
+  }
+
+  // activeProfile / profiles (spec 00200 AC9, AC10): named per-role LLM profiles.
+  if ('profiles' in config) {
+    if (!config.profiles || typeof config.profiles !== 'object' || Array.isArray(config.profiles)) {
+      errors.push('Property "profiles" must be an object.');
+    } else {
+      for (const [profileName, profileValue] of Object.entries(config.profiles)) {
+        if (!profileName.trim()) {
+          errors.push('Property "profiles" keys must be non-empty profile names.');
+          continue;
+        }
+        if (!profileValue || typeof profileValue !== 'object' || Array.isArray(profileValue)) {
+          errors.push(`Property "profiles.${profileName}" must be an object.`);
+          continue;
+        }
+        validateLlmRoleMap(profileValue, `profiles.${profileName}`, errors);
+      }
+    }
+  }
+
+  if ('activeProfile' in config) {
+    if (typeof config.activeProfile !== 'string' || config.activeProfile.trim().length === 0) {
+      errors.push('Property "activeProfile" must be a non-empty string.');
+    } else {
+      const activeName = config.activeProfile.trim();
+      const hasProfilesObj = config.profiles && typeof config.profiles === 'object' && !Array.isArray(config.profiles);
+      if (hasProfilesObj && !Object.prototype.hasOwnProperty.call(config.profiles, activeName)) {
+        errors.push(`Property "activeProfile" value "${activeName}" is not defined in "profiles".`);
+      } else if (!hasProfilesObj && activeName !== 'default') {
+        errors.push(`Property "activeProfile" value "${activeName}" requires "profiles.${activeName}" to be defined.`);
       }
     }
   }
@@ -1561,43 +2418,7 @@ function validateConfigSchema(config, projectRoot) {
     if (!config.llmConfig || typeof config.llmConfig !== 'object' || Array.isArray(config.llmConfig)) {
       errors.push('Property "llmConfig" must be an object.');
     } else {
-      const allowedRoles = ['orch', 'implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
-      for (const key of Object.keys(config.llmConfig)) {
-        if (!allowedRoles.includes(key)) {
-          errors.push(`Property "llmConfig.${key}" is not a recognized role. Expected one of: ${allowedRoles.join(', ')}.`);
-          continue;
-        }
-        const value = config.llmConfig[key];
-        if (value === null || value === undefined) {
-          continue;
-        }
-        if (typeof value === 'string') {
-          if (value.trim().length === 0) {
-            errors.push(`Property "llmConfig.${key}" must be a non-empty string model ID, "current", or { model, effort }.`);
-          }
-          continue;
-        }
-        if (value && typeof value === 'object' && !Array.isArray(value)) {
-          const objKeys = Object.keys(value);
-          if (!('model' in value)) {
-            errors.push(`Property "llmConfig.${key}.model" must be a non-empty string.`);
-          } else if (typeof value.model !== 'string' || value.model.trim().length === 0) {
-            errors.push(`Property "llmConfig.${key}.model" must be a non-empty string.`);
-          }
-          if ('effort' in value && value.effort !== null && value.effort !== undefined) {
-            if (typeof value.effort !== 'string' || !VALID_LLM_EFFORTS.includes(value.effort)) {
-              errors.push(`Property "llmConfig.${key}.effort" with value "${value.effort}" must be one of: ${VALID_LLM_EFFORTS.join(', ')}.`);
-            }
-          }
-          for (const sub of objKeys) {
-            if (sub !== 'model' && sub !== 'effort') {
-              errors.push(`Property "llmConfig.${key}.${sub}" is not a recognized key. Expected one of: model, effort.`);
-            }
-          }
-          continue;
-        }
-        errors.push(`Property "llmConfig.${key}" must be a non-empty string model ID, "current", null, or { model, effort }.`);
-      }
+      validateLlmRoleMap(config.llmConfig, 'llmConfig', errors);
     }
   }
 
@@ -1651,6 +2472,10 @@ function loadConfig(targetRoot, options = {}) {
       ...DEFAULT_CONFIG.verification,
       ...((rawConfig && rawConfig.verification) || {})
     },
+    dag: {
+      ...DEFAULT_CONFIG.dag,
+      ...((rawConfig && rawConfig.dag && typeof rawConfig.dag === 'object' && !Array.isArray(rawConfig.dag)) ? rawConfig.dag : {})
+    },
     harness: {
       ...DEFAULT_CONFIG.harness,
       ...((rawConfig && rawConfig.harness) || {}),
@@ -1662,8 +2487,26 @@ function loadConfig(targetRoot, options = {}) {
     constitution: {
       ...DEFAULT_CONFIG.constitution,
       ...((rawConfig && rawConfig.constitution && typeof rawConfig.constitution === 'object' && !Array.isArray(rawConfig.constitution)) ? rawConfig.constitution : {})
+    },
+    contextCompaction: {
+      ...DEFAULT_CONFIG.contextCompaction,
+      ...((rawConfig && rawConfig.contextCompaction && typeof rawConfig.contextCompaction === 'object' && !Array.isArray(rawConfig.contextCompaction)) ? rawConfig.contextCompaction : {})
+    },
+    runner: {
+      ...DEFAULT_CONFIG.runner,
+      ...((rawConfig && rawConfig.runner && typeof rawConfig.runner === 'object' && !Array.isArray(rawConfig.runner)) ? rawConfig.runner : {})
     }
   };
+  // Spec 00407: an absent or null verification.conformanceTestCommand reads
+  // as the default template, mirroring resolver semantics for legacy configs.
+  if (merged.verification && (merged.verification.conformanceTestCommand === null || merged.verification.conformanceTestCommand === undefined)) {
+    merged.verification.conformanceTestCommand = DEFAULT_CONFIG.verification.conformanceTestCommand;
+  }
+  // Spec 00170: a null guardrail limit reads as absent (resolver semantics),
+  // so it must not override the DEFAULT_CONFIG values merged above.
+  for (const key of ['turboGuardrailMaxAcs', 'turboGuardrailMaxTargetFiles']) {
+    if (merged[key] === null || merged[key] === undefined) merged[key] = DEFAULT_CONFIG[key];
+  }
   const resolved = {};
 
   for (const [key, value] of Object.entries(merged)) {
@@ -1677,6 +2520,14 @@ function loadConfig(targetRoot, options = {}) {
     }
   }
 
+  // Spec 00200: materialize the effective merged llmConfig map whenever profiles
+  // are configured, while keeping rawConfig untouched.
+  if (rawConfig && rawConfig.profiles && typeof rawConfig.profiles === 'object' && !Array.isArray(rawConfig.profiles)) {
+    if (llmConfigHelper && typeof llmConfigHelper.buildEffectiveLlmConfig === 'function') {
+      resolved.llmConfig = llmConfigHelper.buildEffectiveLlmConfig(rawConfig);
+    }
+  }
+
   return {
     ...resolved,
     projectRoot: normalizedRoot,
@@ -1687,6 +2538,394 @@ function loadConfig(targetRoot, options = {}) {
   };
 }
 
+// Spec 00156 (00154-a): optional session-start autoload discovery. `init`
+// never writes a harness instruction file; `autoload-plan` is read-only and
+// reports the resolved skills root/mode, the topology-rendered snippet from
+// the single fail-closed store at templates/autoload-block.md, and per-
+// candidate marker/semantic/none state. Existing unconfigured candidates
+// beat to-be-created ones; root candidates beat nested variants.
+const AUTOLOAD_HINT = 'Optional: run autoload-plan to route skills at session start (skippable).';
+
+function autoloadCandidatePaths(root) {
+  const rels = ['AGENTS.md', '.agents/AGENTS.md', 'CLAUDE.md'];
+  try {
+    const cursorRulesDir = path.join(root, '.cursor', 'rules');
+    if (fs.existsSync(cursorRulesDir) && fs.statSync(cursorRulesDir).isDirectory()) {
+      fs.readdirSync(cursorRulesDir)
+        .filter((name) => name.endsWith('.mdc'))
+        .sort()
+        .forEach((name) => rels.push(`.cursor/rules/${name}`));
+    }
+  } catch (_) { /* no Cursor rules directory: no .mdc candidates */ }
+  rels.push('.cursorrules', '.windsurfrules', 'GEMINI.md', '.github/muse-instructions.md');
+  return rels;
+}
+
+function scanAutoloadCandidate(root, rel) {
+  const abs = path.join(root, rel);
+  let exists = false;
+  try { exists = fs.existsSync(abs); } catch (_) { exists = false; }
+  if (!exists) return { path: rel, exists: false, alreadyConfigured: 'none', lineNumbers: [] };
+  let content;
+  try {
+    content = fs.readFileSync(abs, 'utf8');
+  } catch (_) {
+    return { path: rel, exists: true, alreadyConfigured: 'none', lineNumbers: [] };
+  }
+  const markerStartLines = [];
+  const markerEndLines = [];
+  const semanticLines = [];
+  content.split('\n').forEach((line, index) => {
+    const norm = line.replace(/\\/g, '/');
+    const marker = norm.match(/^\s*<!--\s*sdw-autoload:(start|end)\s*-->\s*$/);
+    if (marker) {
+      (marker[1] === 'start' ? markerStartLines : markerEndLines).push(index + 1);
+    } else if (/sdw-(router|rules)\/SKILL\.md/.test(norm)) semanticLines.push(index + 1);
+  });
+  // AC3 counts only a paired marker block (start line plus a later end
+  // line) as configured. A lone marker line or a prose substring such as
+  // 'sdw-autoload:started' is not a block and falls through below.
+  const paired = markerStartLines.some((start) => markerEndLines.some((end) => end > start));
+  if (paired) {
+    const markerLines = [...markerStartLines, ...markerEndLines].sort((a, b) => a - b);
+    return { path: rel, exists: true, alreadyConfigured: 'marker', lineNumbers: markerLines };
+  }
+  if (semanticLines.length > 0) {
+    return { path: rel, exists: true, alreadyConfigured: 'semantic', lineNumbers: semanticLines };
+  }
+  return { path: rel, exists: true, alreadyConfigured: 'none', lineNumbers: [] };
+}
+
+// AC1 gate for the init hint: any candidate already referencing sdw-router
+// (marker block or router path) silences the hint. Read-only.
+function candidateReferencesRouter(root) {
+  for (const rel of autoloadCandidatePaths(root)) {
+    const abs = path.join(root, rel);
+    try {
+      if (!fs.existsSync(abs)) continue;
+      const norm = fs.readFileSync(abs, 'utf8').replace(/\\/g, '/');
+      if (norm.includes('sdw-router')) return true;
+    } catch (_) { /* unreadable candidate: treat as no reference */ }
+  }
+  return false;
+}
+
+function renderAutoloadSnippet(skillsRoot, skillsMode) {
+  const templateAbs = path.join(__dirname, '..', 'templates', 'autoload-block.md');
+  let raw;
+  try {
+    raw = fs.readFileSync(templateAbs, 'utf8');
+  } catch (err) {
+    throw new Error(`sdw-config autoload snippet template missing or unreadable (fail-closed): ${normalizePath(templateAbs)} (${err.code || err.message})`);
+  }
+  const prefix = skillsMode === 'global' ? '~/.agents/skills' : normalizePath(skillsRoot);
+  const snippet = raw.replace(/\r\n/g, '\n').replace(/\n$/, '')
+    .split('{{SKILLS_ROOT}}').join(prefix);
+  const leftover = snippet.match(/\{\{[A-Z][A-Z0-9_]*\}\}/);
+  if (leftover) {
+    throw new Error(`sdw-config autoload snippet template has unresolved placeholder ${leftover[0]} (fail-closed)`);
+  }
+  return snippet;
+}
+
+// Spec 00156 ordering keys for placement ranking: demonstrable
+// current-harness evidence in the repo (.claude/ config, .cursor/ rules
+// dir) beats generic candidates, and root files beat nested variants.
+// Deterministic: harness evidence, then path depth, then stable
+// candidate-list order. No timestamp or mtime ordering is used.
+function autoloadEvidenceRoots(targetRoot) {
+  let hasClaude = false;
+  let hasCursor = false;
+  try { hasClaude = fs.existsSync(path.join(targetRoot, '.claude')); } catch (_) { hasClaude = false; }
+  try { hasCursor = fs.existsSync(path.join(targetRoot, '.cursor')); } catch (_) { hasCursor = false; }
+  return { hasClaude, hasCursor };
+}
+
+function autoloadHarnessBoost(evidence, rel) {
+  const norm = rel.replace(/\\/g, '/');
+  if (evidence.hasClaude && norm === 'CLAUDE.md') return true;
+  if (evidence.hasCursor && (norm === '.cursorrules' || norm.startsWith('.cursor/rules/'))) return true;
+  return false;
+}
+
+function rankAutoloadCandidates(candidates, targetRoot) {
+  const evidence = autoloadEvidenceRoots(targetRoot);
+  return candidates
+    .map((candidate, index) => ({ candidate, index }))
+    .sort((a, b) => {
+      if (a.candidate.exists !== b.candidate.exists) return a.candidate.exists ? -1 : 1;
+      const aBoost = autoloadHarnessBoost(evidence, a.candidate.path) ? 0 : 1;
+      const bBoost = autoloadHarnessBoost(evidence, b.candidate.path) ? 0 : 1;
+      if (aBoost !== bBoost) return aBoost - bBoost;
+      const aDepth = a.candidate.path.replace(/\\/g, '/').split('/').length;
+      const bDepth = b.candidate.path.replace(/\\/g, '/').split('/').length;
+      if (aDepth !== bDepth) return aDepth - bDepth;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.candidate);
+}
+
+function buildAutoloadPlan(options) {
+  const targetRoot = options.root ? path.resolve(options.root) : findProjectRoot(process.cwd());
+  const skillsInfo = resolveSkillsRoot({ root: targetRoot, ...options });
+  const skillsRoot = skillsInfo ? skillsInfo.skillsRoot : normalizePath(path.join(targetRoot, '.agents', 'skills'));
+  const skillsMode = skillsInfo ? skillsInfo.mode : 'local';
+  const snippet = renderAutoloadSnippet(skillsRoot, skillsMode);
+  const candidates = autoloadCandidatePaths(targetRoot).map((rel) => scanAutoloadCandidate(targetRoot, rel));
+  const configured = candidates.filter((c) => c.alreadyConfigured !== 'none');
+  const duplicateWarning = configured.length > 1;
+  let recommendation = null;
+  if (duplicateWarning) {
+    const rankedConfigured = rankAutoloadCandidates(configured, targetRoot);
+    recommendation = {
+      file: rankedConfigured[0].path,
+      path: rankedConfigured[0].path,
+      reason: `Duplicate sdw-router references across ${configured.length} files; keep ${rankedConfigured[0].path} as the single primary file.`
+    };
+  } else if (configured.length === 0) {
+    const ranked = rankAutoloadCandidates(candidates, targetRoot);
+    const existing = ranked.find((c) => c.exists);
+    const target = existing ? existing.path : 'AGENTS.md';
+    const evidence = autoloadEvidenceRoots(targetRoot);
+    const boosted = !!existing && autoloadHarnessBoost(evidence, target);
+    recommendation = {
+      file: target,
+      path: target,
+      reason: existing
+        ? `No candidate references sdw-router yet; ${target} is the recommended placement (existing file${boosted ? ', current-harness evidence' : ''}, root over nested).`
+        : 'No candidate file exists; root AGENTS.md is the recommended new instruction file.'
+    };
+  }
+  return {
+    success: true,
+    root: normalizePath(targetRoot),
+    skillsRoot,
+    skillsMode,
+    snippet,
+    candidates,
+    duplicateWarning,
+    recommendation
+  };
+}
+
+function cmdAutoloadPlan(options) {
+  let plan;
+  try {
+    plan = buildAutoloadPlan(options);
+  } catch (err) {
+    console.error(`[sdw-config autoload-plan] ${err.message}`);
+    if (options.json) {
+      const root = options.root ? normalizePath(path.resolve(options.root)) : normalizePath(findProjectRoot(process.cwd()));
+      console.log(JSON.stringify({ success: false, root, error: err.message }, null, 2));
+    }
+    return 1;
+  }
+  if (options.json) {
+    console.log(JSON.stringify(plan, null, 2));
+  } else {
+    console.log(`[sdw-config autoload-plan] skillsRoot: ${plan.skillsRoot} (Mode: ${plan.skillsMode})`);
+    console.log('Snippet:');
+    console.log(plan.snippet);
+    console.log('Candidates:');
+    for (const candidate of plan.candidates) {
+      const state = candidate.exists ? candidate.alreadyConfigured : 'none (missing)';
+      const lines = candidate.lineNumbers.length > 0 ? ` lines ${candidate.lineNumbers.join(', ')}` : '';
+      console.log(`  ${candidate.path}: ${state}${lines}`);
+    }
+    if (plan.duplicateWarning) {
+      console.log('Warning: duplicate sdw-router references across files; keep one primary file.');
+    }
+    if (plan.recommendation) {
+      console.log(`Recommendation: ${plan.recommendation.file} (${plan.recommendation.reason})`);
+    } else {
+      console.log('Recommendation: none (already configured; no second block proposed).');
+    }
+  }
+  return 0;
+}
+
+// Spec 00157 fix CR-001: markdown-aware first-H1 scan. Skips fenced code
+// blocks and YAML frontmatter so '# comment' lines there never count as the
+// insertion anchor; recognizes up-to-3-space indented ATX H1 (CommonMark).
+// Fence close requires same char, length >= opener, and trailing spaces only;
+// a leading BOM is stripped before the frontmatter check, and frontmatter
+// mode is entered only when a closing ---/... delimiter exists later.
+function findFirstH1Line(lines) {
+  let inFence = false;
+  let fenceChar = null;
+  let fenceLen = 0;
+  const stripCR = (s) => s.replace(/\r$/, '');
+  const firstStripped = lines.length > 0 ? stripCR(lines[0].replace(/^\uFEFF/, '')) : '';
+  let inFrontmatter = false;
+  if (firstStripped === '---') {
+    for (let j = 1; j < lines.length; j++) {
+      const t = stripCR(lines[j]);
+      if (t === '---' || t === '...') { inFrontmatter = true; break; }
+    }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    // Spec 00157 fix CR-001 round-3: a leading BOM is an encoding marker, not
+    // content. Normalize only this detection copy so a BOM-prefixed H1 on
+    // line 0 still anchors; the original line keeps its BOM bytes on splice.
+    const line = (i === 0 ? lines[i].replace(/^\uFEFF/, '') : lines[i]).replace(/\r$/, '');
+    if (inFrontmatter) {
+      if (i > 0 && (line === '---' || line === '...')) inFrontmatter = false;
+      continue;
+    }
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      const run = fence[1];
+      if (!inFence) { inFence = true; fenceChar = run[0]; fenceLen = run.length; }
+      else if (run[0] === fenceChar && run.length >= fenceLen && /^[ \t]*$/.test(line.slice(fence[0].length))) inFence = false;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^ {0,3}#(?:[ \t]+\S|[ \t]*$)/.test(line)) return i;
+  }
+  return -1;
+}
+
+// Spec 00157 (00154-b): gated apply writer for a confirmed clean file only.
+// Reuses the 00156 snippet store/rendering and `isPathInside` against
+// `--root`. Clean existing file: insert after the first H1 (or at top).
+// Existing marker block: replace only that block span. Absent target:
+// create minimally (`# Project` plus block) with parents under root.
+function cmdAutoloadApply(options) {
+  const opts = typeof options === 'string' ? { file: options } : (options || {});
+  const fileArg = opts.file || opts.path || opts.target || null;
+  if (Array.isArray(opts.unknownFlags) && opts.unknownFlags.length > 0) {
+    const forFile = typeof fileArg === 'string' && fileArg.trim() ? ` for ${normalizePath(fileArg.trim())}` : '';
+    console.error(`[sdw-config autoload-apply] refused: unknown flag ${opts.unknownFlags.join(' ')}${forFile}`);
+    return 1;
+  }
+  if (!fileArg || typeof fileArg !== 'string' || !fileArg.trim()) {
+    console.error('[sdw-config autoload-apply] --file <projectRelativePath> is required');
+    return 1;
+  }
+  const targetRoot = opts.root ? path.resolve(opts.root) : findProjectRoot(process.cwd());
+  const rawFile = fileArg.trim();
+  if (path.isAbsolute(rawFile)) {
+    console.error(`[sdw-config autoload-apply] refused: ${normalizePath(rawFile)} is an absolute path; --file requires a project-relative path`);
+    return 1;
+  }
+  const relPosix = normalizePath(rawFile);
+  const targetAbs = path.resolve(targetRoot, rawFile);
+  if (!isPathInside(targetAbs, targetRoot) || !isRealPathInside(targetAbs, targetRoot)) {
+    console.error(`[sdw-config autoload-apply] refused: ${relPosix} is outside root ${normalizePath(targetRoot)}`);
+    return 1;
+  }
+  let skillsInfo;
+  try {
+    skillsInfo = resolveSkillsRoot({ root: targetRoot, skillsRoot: opts.skillsRoot });
+  } catch (err) {
+    console.error(`[sdw-config autoload-apply] refused: ${relPosix} skills root could not be resolved: ${err.message}`);
+    return 1;
+  }
+  if (!skillsInfo || skillsInfo.exists === false) {
+    const cause = skillsInfo && skillsInfo.error
+      ? skillsInfo.error
+      : `no skills root resolved under ${normalizePath(targetRoot)}`;
+    console.error(`[sdw-config autoload-apply] refused: ${relPosix} skills root could not be resolved: ${cause}`);
+    return 1;
+  }
+  const skillsRoot = skillsInfo.skillsRoot;
+  const skillsMode = skillsInfo.mode;
+  // 00155 AC1: a semantic reference without a paired marker block is
+  // hand-written guidance; refuse instead of silently editing it.
+  const scan = scanAutoloadCandidate(targetRoot, relPosix);
+  if (scan.alreadyConfigured === 'semantic') {
+    const lines = scan.lineNumbers.length > 0 ? ` (lines ${scan.lineNumbers.join(', ')})` : '';
+    console.error(`[sdw-config autoload-apply] refused: ${relPosix} has a semantic sdw-router/sdw-rules reference without an sdw-autoload marker${lines}; refusing to edit hand-written guidance`);
+    return 1;
+  }
+  let snippet;
+  try {
+    snippet = renderAutoloadSnippet(skillsRoot, skillsMode);
+  } catch (err) {
+    console.error(`[sdw-config autoload-apply] ${err.message}`);
+    return 1;
+  }
+  const snippetLines = snippet.split('\n');
+  const snippetStore = normalizePath(path.join(__dirname, '..', 'templates', 'autoload-block.md'));
+  const renderedRef = `${skillsMode === 'global' ? '~/.agents/skills' : normalizePath(skillsRoot)}/sdw-router/SKILL.md`;
+  let action;
+  try {
+    if (!fs.existsSync(targetAbs)) {
+      // Spec 00157 fix CR-002 round-3: resolve symlinked parent segments
+      // (including dangling parents) to the inside-root write target; the
+      // guard above already refused outside escapes and null refuses again.
+      const resolvedTarget = resolveDanglingInsideTarget(targetAbs, targetRoot);
+      if (!resolvedTarget) {
+        console.error(`[sdw-config autoload-apply] refused: ${relPosix} is outside root ${normalizePath(targetRoot)}`);
+        return 1;
+      }
+      fs.mkdirSync(path.dirname(resolvedTarget), { recursive: true });
+      fs.writeFileSync(resolvedTarget, `# Project\n\n${snippet}\n`, 'utf8');
+      action = 'created';
+    } else {
+      const content = fs.readFileSync(targetAbs, 'utf8');
+      const lines = content.split('\n');
+      // Spec 00157 fix CR-002: keep the file's CRLF convention for inserted
+      // or replaced block lines so a CRLF file never drifts to mixed EOL.
+      const snippetOut = content.includes('\r\n')
+        ? snippetLines.map((line) => `${line}\r`)
+        : snippetLines;
+      let startIdx = -1;
+      let endIdx = -1;
+      lines.forEach((line, idx) => {
+        const m = line.replace(/\r$/, '').match(/^\s*<!--\s*sdw-autoload:(start|end)\s*-->\s*$/);
+        if (!m) return;
+        if (m[1] === 'start' && startIdx === -1) startIdx = idx;
+        else if (m[1] === 'end' && startIdx !== -1 && endIdx === -1 && idx > startIdx) endIdx = idx;
+      });
+      if (startIdx !== -1 && endIdx !== -1) {
+        lines.splice(startIdx, endIdx - startIdx + 1, ...snippetOut);
+        action = 'updated';
+      } else {
+        const h1Idx = findFirstH1Line(lines);
+        const insertIdx = h1Idx === -1 ? 0 : h1Idx + 1;
+        lines.splice(insertIdx, 0, ...snippetOut);
+        action = 'inserted';
+      }
+      fs.writeFileSync(targetAbs, lines.join('\n'), 'utf8');
+    }
+  } catch (err) {
+    console.error(`[sdw-config autoload-apply] ${err.message}`);
+    return 1;
+  }
+  if (opts.json) {
+    console.log(JSON.stringify({
+      success: true,
+      file: relPosix,
+      action,
+      snippet: snippetStore,
+      snippetPath: snippetStore,
+      renderedPath: renderedRef,
+      skillsRoot,
+      skillsMode
+    }, null, 2));
+  } else {
+    console.log(`[sdw-config autoload-apply] ${relPosix}: ${action} (snippet: ${snippetStore} -> ${renderedRef})`);
+  }
+  return 0;
+}
+
+// Spec 00500 AC1/NS1 (CR-002): fresh configs persist the detected skills
+// root as a {projectRoot} token when it lives inside the target (canonical
+// {projectRoot}/skills, consumer-local {projectRoot}/.agents/skills).
+// Global installs return undefined so the caller omits skillsRoot from the
+// persisted config entirely: a machine-specific absolute path must never be
+// committed, and resolution auto-detects the global directory at runtime.
+// Otherwise keep the schema default so unresolved detection changes nothing.
+function detectedSkillsRootConfigValue(targetRoot, skillsInfo) {
+  if (!skillsInfo || !skillsInfo.skillsRoot || skillsInfo.exists === false) return DEFAULT_CONFIG.skillsRoot;
+  const rootNorm = normalizePath(path.resolve(targetRoot));
+  const skillsNorm = normalizePath(skillsInfo.skillsRoot);
+  if (skillsNorm.startsWith(`${rootNorm}/`)) return `{projectRoot}/${skillsNorm.slice(rootNorm.length + 1)}`;
+  if (skillsInfo.mode === 'global') return undefined;
+  return DEFAULT_CONFIG.skillsRoot;
+}
+
 function cmdInit(options) {
   const targetRoot = options.root ? path.resolve(options.root) : process.cwd();
   const sdwDir = path.join(targetRoot, '.sdw');
@@ -1695,6 +2934,11 @@ function cmdInit(options) {
   const configFile = path.join(sdwDir, 'config.json');
   const schemaFile = path.join(sdwDir, 'config.schema.json');
   const structureFile = path.join(sdwDir, 'directory-structure.md');
+  const specsIndexFile = path.join(specsDir, 'index.specs.md');
+
+  // Spec 00500 AC1: resolve before writing config so a fresh config
+  // persists the detected mode-relative skillsRoot instead of the default.
+  const skillsInfo = resolveSkillsRoot({ root: targetRoot, ...options });
 
   const created = [];
   const skipped = [];
@@ -1729,6 +2973,9 @@ function cmdInit(options) {
       withoutSchemaDefaults(DEFAULT_CONFIG, DEFAULT_SCHEMA),
       DEFAULT_SCHEMA
     );
+    const detectedSkillsRoot = detectedSkillsRootConfigValue(targetRoot, skillsInfo);
+    if (detectedSkillsRoot) scaffold.skillsRoot = detectedSkillsRoot;
+    else delete scaffold.skillsRoot;
     fs.writeFileSync(configFile, JSON.stringify(scaffold, null, 2) + '\n', 'utf8');
     created.push('.sdw/config.json');
   } else {
@@ -1742,14 +2989,26 @@ function cmdInit(options) {
     skipped.push('.sdw/directory-structure.md (already exists)');
   }
 
-  const skillsInfo = resolveSkillsRoot({ root: targetRoot, ...options });
+  // Spec 00500 AC1/NS1: bootstrap the specs index only when absent; an
+  // existing index is preserved even under --force (registry rows are data,
+  // unlike the generated schema/structure scaffolds above).
+  if (!fs.existsSync(specsIndexFile)) {
+    fs.writeFileSync(specsIndexFile, DEFAULT_SPECS_INDEX, 'utf8');
+    created.push('.sdw/specs/index.specs.md');
+  } else {
+    skipped.push('.sdw/specs/index.specs.md (already exists)');
+  }
+  // AC1: init never writes a harness instruction file; the optional hint is
+  // printed only when no candidate already references sdw-router.
+  const autoloadHint = candidateReferencesRouter(targetRoot) ? null : AUTOLOAD_HINT;
   const result = {
     success: true,
     root: normalizePath(targetRoot),
     skillsRoot: skillsInfo ? skillsInfo.skillsRoot : null,
     skillsMode: skillsInfo ? skillsInfo.mode : null,
     created,
-    skipped
+    skipped,
+    autoloadHint
   };
 
   if (options.json) {
@@ -1766,6 +3025,9 @@ function cmdInit(options) {
     if (skipped.length > 0) {
       console.log('Skipped (use --force to overwrite):');
       skipped.forEach(f => console.log(`  = ${f}`));
+    }
+    if (autoloadHint) {
+      console.log(autoloadHint);
     }
   }
 
@@ -1863,6 +3125,44 @@ function readExplicitCatalog(options) {
   }
 }
 
+function detectActiveHarnessForCatalog(config, env) {
+  const configured = config && config.harness && typeof config.harness.adapter === 'string'
+    ? config.harness.adapter.trim().toLowerCase()
+    : '';
+  if (configured && configured !== 'auto') {
+    if (harnessAdaptersModule && typeof harnessAdaptersModule.resolveCanonicalAdapter === 'function') {
+      return harnessAdaptersModule.resolveCanonicalAdapter(configured) || configured;
+    }
+    return configured === 'agy' ? 'antigravity' : configured;
+  }
+  const activeEnv = env || process.env;
+  if (harnessAdaptersModule && typeof harnessAdaptersModule.detectHarness === 'function') {
+    return harnessAdaptersModule.detectHarness(activeEnv);
+  }
+  if (activeEnv.ANTIGRAVITY_CONVERSATION_ID || activeEnv.ANTIGRAVITY_ROOT_CONVERSATION_ID
+    || activeEnv.ANTIGRAVITY_TRAJECTORY_ID || activeEnv.ANTIGRAVITY_AGENT) {
+    return 'antigravity';
+  }
+  return null;
+}
+
+function queryCliModelCatalog(command, runExec, filterFn) {
+  try {
+    const stdout = runExec(command, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 15000,
+      windowsHide: true
+    });
+    const parsed = parseModelCatalog(stdout);
+    const models = filterFn ? parsed.filter(filterFn) : parsed;
+    if (models.length > 0) return { source: command, models };
+  } catch (_) {
+    // No host catalog: try the next candidate or downgrade to a warning (AC6).
+  }
+  return null;
+}
+
 function resolveModelCatalog(options, config) {
   const explicit = readExplicitCatalog(options);
   if (explicit) return explicit;
@@ -1872,37 +3172,62 @@ function resolveModelCatalog(options, config) {
       .map(model => model.trim());
     if (models.length > 0) return { source: 'availableModels', models };
   }
-  try {
-    const stdout = execSync('opencode models', {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 15000,
-      windowsHide: true
-    });
-    const models = parseModelCatalog(stdout).filter(line => /^[^\s/]+\/[^\s]+$/.test(line));
-    if (models.length > 0) return { source: 'opencode models', models };
-  } catch (_) {
-    // No host catalog: the caller downgrades this to a warning (AC6).
+  const runExec = (options && typeof options.execSync === 'function') ? options.execSync : execSync;
+  const env = (options && options.env && typeof options.env === 'object') ? options.env : process.env;
+  const activeHarness = detectActiveHarnessForCatalog(config, env);
+  const opencodeFilter = line => /^[^\s/]+\/[^\s]+$/.test(line);
+  const candidates = activeHarness === 'antigravity'
+    ? [
+        { command: 'agy models', filter: null },
+        { command: 'opencode models', filter: opencodeFilter }
+      ]
+    : [
+        { command: 'opencode models', filter: opencodeFilter },
+        { command: 'agy models', filter: null }
+      ];
+  for (const candidate of candidates) {
+    const result = queryCliModelCatalog(candidate.command, runExec, candidate.filter);
+    if (result) return result;
   }
   return null;
 }
 
-// Spec 00088 AC1/AC3: every configured non-current model key is validated
-// against the catalog, including the legacy model knobs.
+function extractModelName(value) {
+  if (typeof value === 'string') {
+    return value.trim();
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.model === 'string') {
+    return value.model.trim();
+  }
+  return null;
+}
+
+// Spec 00088 AC1/AC3, Spec 00200 AC11: validate models from the active profile,
+// explicit llmConfig overrides, and legacy model keys while skipping inactive profiles.
 function collectConfiguredModels(config) {
   const entries = [];
+  const activeName = llmConfigHelper.resolveActiveProfileName(config);
+  const profilesSection = (config && config.profiles && typeof config.profiles === 'object' && !Array.isArray(config.profiles))
+    ? config.profiles
+    : null;
+  const activeProfile = (profilesSection && Object.prototype.hasOwnProperty.call(profilesSection, activeName) && profilesSection[activeName] && typeof profilesSection[activeName] === 'object' && !Array.isArray(profilesSection[activeName]))
+    ? profilesSection[activeName]
+    : null;
+
+  if (activeProfile) {
+    for (const role of LLM_ROLES) {
+      if (!Object.prototype.hasOwnProperty.call(activeProfile, role)) continue;
+      const model = extractModelName(activeProfile[role]);
+      if (model && model !== 'current') entries.push({ key: `profiles.${activeName}.${role}`, model });
+    }
+  }
+
   const llmSection = (config && config.llmConfig && typeof config.llmConfig === 'object' && !Array.isArray(config.llmConfig))
     ? config.llmConfig
     : {};
   for (const role of LLM_ROLES) {
     if (!Object.prototype.hasOwnProperty.call(llmSection, role)) continue;
-    const value = llmSection[role];
-    let model = null;
-    if (typeof value === 'string') {
-      model = value.trim();
-    } else if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.model === 'string') {
-      model = value.model.trim();
-    }
+    const model = extractModelName(llmSection[role]);
     if (model && model !== 'current') entries.push({ key: `llmConfig.${role}`, model });
   }
   const legacy = [
@@ -2090,6 +3415,40 @@ function cmdCheck(options) {
     }
   }
 
+  // 3.8 Validate activeProfile models against the detected/configured harness (Spec 00221).
+  if (parsedConfig) {
+    const activeHarness = detectActiveHarnessForCatalog(parsedConfig, (options && options.env && typeof options.env === 'object') ? options.env : process.env);
+    const mismatches = (llmConfigHelper && typeof llmConfigHelper.validateProfileHarnessCompatibility === 'function')
+      ? llmConfigHelper.validateProfileHarnessCompatibility(parsedConfig, activeHarness)
+      : [];
+    const harnessKnown = Boolean(activeHarness) && activeHarness !== 'generic' && activeHarness !== 'auto';
+    const mismatchErrors = mismatches.map((m) => `llm_profile_harness: ${m.message}`);
+    const multiAgent = parsedConfig.enableMultiAgent === true;
+    const resolvedRoles = multiAgent
+      ? LLM_ROLES.map((role) => {
+          const r = resolveLlmConfig(parsedConfig, role, activeHarness || undefined);
+          return { role, agent: r.agent || null, model: r.model, effort: r.effort || null, source: r.source };
+        })
+      : undefined;
+    checks.push({
+      id: 'llm_profile_harness',
+      name: 'llm_profile_harness',
+      target: harnessKnown ? `harness ${activeHarness}` : 'no harness detected',
+      passed: mismatches.length === 0,
+      status: !harnessKnown && mismatches.length === 0 ? 'skipped' : (mismatches.length === 0 ? 'pass' : 'fail'),
+      harness: activeHarness || null,
+      enableMultiAgent: multiAgent,
+      ...(resolvedRoles ? { resolvedRoles } : {}),
+      profile: llmConfigHelper ? llmConfigHelper.resolveActiveProfileName(parsedConfig) : null,
+      mismatches,
+      errors: mismatchErrors
+    });
+    if (mismatches.length > 0) {
+      valid = false;
+      errors.push(...mismatchErrors);
+    }
+  }
+
   // Pre-resolve skillsInfo so {skillsRoot} can be expanded across checks (AC1, AC6)
   const configuredSkillsRoot = parsedConfig && typeof parsedConfig.skillsRoot === 'string' && parsedConfig.skillsRoot.trim()
     ? normalizePath(path.resolve(targetRoot, parsedConfig.skillsRoot.trim().replace(/\{projectRoot\}/g, normalizePath(targetRoot))))
@@ -2110,7 +3469,13 @@ function cmdCheck(options) {
       checkOptions.callerDir = null;
     }
   }
-  const skillsInfo = resolveSkillsRoot(checkOptions);
+  let skillsInfo = resolveSkillsRoot(checkOptions);
+  if (!skillsInfo && !options.ignoreCaller) {
+    // Last resort: the executing checker's own enclosing skills tree. Runs
+    // only after canonical, consumer, and global resolution all miss, so it
+    // never overrides a project's own skills.
+    skillsInfo = resolveSkillsRoot({ ...checkOptions, callerDir: __dirname });
+  }
 
   // 4. Validate specsDir key and path
   if (parsedConfig) {
@@ -2256,6 +3621,14 @@ function cmdCheck(options) {
     errors.push('No valid skills directory found on disk (checked project-local and global $HOME/.agents/skills).');
   }
 
+  // 00155 AC2: warn (never fail) when no candidate references the router.
+  // Reuses the init-hint scan so upstream semantic references stay silent.
+  if (!candidateReferencesRouter(targetRoot)) {
+    const warning = 'autoload-not-configured: sdw-config autoload-plan (optional)';
+    warnings.push(warning);
+    if (!options.json) console.log(`[sdw-config check] Warning: ${warning}`);
+  }
+
   const result = {
     valid,
     root: normalizePath(targetRoot),
@@ -2272,6 +3645,7 @@ function cmdCheck(options) {
   // Resolve the same merged config sdw-run uses (DEFAULT_CONFIG + file) so
   // legacy defaults are reported; fall back to the raw file if that throws.
   let llmReportLines = [];
+  let activeProfileName = 'default';
   try {
     let effectiveConfig = parsedConfig || {};
     try {
@@ -2279,11 +3653,15 @@ function cmdCheck(options) {
     } catch (_) {
       effectiveConfig = parsedConfig || {};
     }
+    activeProfileName = llmConfigHelper.resolveActiveProfileName(effectiveConfig);
+    const multiAgentReport = parsedConfig && parsedConfig.enableMultiAgent === true;
     for (const role of LLM_ROLES) {
       const resolved = resolveLlmConfig(effectiveConfig, role);
       const effortDisplay = resolved.effort || 'low';
-      llmReportLines.push(`  - ${role}: model=${resolved.model} effort=${effortDisplay} source=${resolved.source}`);
+      const agentDisplay = multiAgentReport ? ` agent=${resolved.agent || 'generic'}` : '';
+      llmReportLines.push(`  - ${role}:${agentDisplay} model=${resolved.model} effort=${effortDisplay} source=${resolved.source}`);
     }
+    result.activeProfile = activeProfileName;
     result.llmConfig = {};
     for (const role of LLM_ROLES) {
       result.llmConfig[role] = resolveLlmConfig(effectiveConfig, role);
@@ -2307,7 +3685,8 @@ function cmdCheck(options) {
       if (c.detail) console.log(`         Detail: ${c.detail}`);
     });
     if (llmReportLines.length > 0) {
-      console.log('\nEffective LLM configuration (llmConfig > legacy > current):');
+      console.log(`\nActive LLM profile: ${activeProfileName}`);
+      console.log('Effective LLM configuration (llmConfig override > activeProfile > legacy > current):');
       llmReportLines.forEach(line => console.log(line));
     }
     if (errors.length > 0) {
@@ -2370,6 +3749,11 @@ function cmdParse(options) {
     }
   }
 
+  if (rawConfig && rawConfig.profiles && typeof rawConfig.profiles === 'object' && !Array.isArray(rawConfig.profiles)
+    && llmConfigHelper && typeof llmConfigHelper.buildEffectiveLlmConfig === 'function') {
+    resolved.llmConfig = llmConfigHelper.buildEffectiveLlmConfig(rawConfig);
+  }
+
   if (options.key) {
     if (options.key === 'skillsRoot' && !(options.key in resolved)) {
       resolved.skillsRoot = resolvedSkillsRoot;
@@ -2421,10 +3805,12 @@ function showHelp() {
   console.log(`Usage: node sdw_config.cjs <subcommand> [options]
 
 Subcommands:
-  init     Scaffold .sdw directory and default files in project root
-  sync     Add absent schema-defaulted configuration keys without overwriting values
-  check    Verify .sdw directory structure, config syntax, and paths
-  parse    Parse and resolve .sdw/config.json with {projectRoot} and {skillsRoot} tokens
+  init           Scaffold .sdw directory and default files in project root
+  sync           Add absent schema-defaulted configuration keys without overwriting values
+  check          Verify .sdw directory structure, config syntax, and paths
+  parse          Parse and resolve .sdw/config.json with {projectRoot} and {skillsRoot} tokens
+  autoload-plan  Read-only scan of harness instruction files for sdw-router autoload state
+  autoload-apply Insert or update the sdw-router autoload block in a confirmed file (--file <path>)
 
 Options:
   --root <path>        Explicit project root directory (default: auto-detected)
@@ -2460,8 +3846,14 @@ function main() {
     case 'parse':
       exitCode = cmdParse(options);
       break;
+    case 'autoload-plan':
+      exitCode = cmdAutoloadPlan(options);
+      break;
+    case 'autoload-apply':
+      exitCode = cmdAutoloadApply(options);
+      break;
     default:
-      console.error(`Unknown subcommand: "${options.subcommand}". Available: init, sync, check, parse`);
+      console.error(`Unknown subcommand: "${options.subcommand}". Available: init, sync, check, parse, autoload-plan, autoload-apply`);
       showHelp();
       exitCode = 1;
       break;
@@ -2479,8 +3871,12 @@ module.exports = {
   cmdSync,
   cmdCheck,
   cmdParse,
+  cmdAutoloadPlan,
+  cmdAutoloadApply,
+  rankAutoloadCandidates,
   loadConfig,
   validateConfigSchema,
+  resolveTurboGuardrailLimits,
   resolveBranching,
   resolveSkillsRoot,
   resolveLlmConfig,

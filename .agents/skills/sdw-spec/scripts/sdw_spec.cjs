@@ -5,9 +5,17 @@ const fs = require('fs');
 const path = require('path');
 
 const { initIndex, listIndex, archiveSpec, resolvePaths, latestGroupFile } = require('./spec_index.cjs');
-const { createNewSpec, createSpecRevision, importRemoteSpec } = require('./spec_creator.cjs');
+const { createNewSpec, createSpecRevision, importRemoteSpec, createRemoteIssue } = require('./spec_creator.cjs');
 const { syncIndex } = require('./spec_sync.cjs');
 const { validateFile, SPEC_STATUSES, normalizePriority, SPEC_TYPES, DEFAULT_TYPE, normalizeType } = require('./validate_spec.cjs');
+
+let emitMonitorErrorEvent = () => false;
+try {
+  const _errorEmitter = require('../../sdw-monitor/scripts/error_event_emitter.cjs');
+  if (_errorEmitter && typeof _errorEmitter.emitErrorEvent === 'function') {
+    emitMonitorErrorEvent = _errorEmitter.emitErrorEvent;
+  }
+} catch {}
 
 const SPEC_STATUS_TRANSITIONS = {
   draft: ['awaiting-approval', 'abandoned'],
@@ -28,6 +36,7 @@ function parseArgs(args) {
     title: null,
     slug: null,
     type: null,
+    priority: null,
     force: false,
     json: false,
     dryRun: false,
@@ -35,6 +44,8 @@ function parseArgs(args) {
     mode: 'authoring',
     candidatePath: null,
     candidate: null,
+    inputPath: null,
+    bodyPath: null,
     invariantsTouched: [],
     knownConsumers: []
   };
@@ -49,6 +60,8 @@ function parseArgs(args) {
     else if (arg.startsWith('--order=')) result.order = arg.slice(8);
     else if (arg === '--type') result.type = args[++i];
     else if (arg.startsWith('--type=')) result.type = arg.slice(7);
+    else if (arg === '--priority') result.priority = args[++i];
+    else if (arg.startsWith('--priority=')) result.priority = arg.slice('--priority='.length);
     else if (arg === '--root') result.root = args[++i];
     else if (arg.startsWith('--root=')) result.root = arg.slice(7);
     else if (arg === '--status') result.status = args[++i];
@@ -65,10 +78,15 @@ function parseArgs(args) {
     else if (arg.startsWith('--mode=')) result.mode = arg.slice(7);
     else if (arg === '--candidate') result.candidatePath = args[++i];
     else if (arg.startsWith('--candidate=')) result.candidatePath = arg.slice('--candidate='.length);
+    else if (arg === '--input') result.inputPath = args[++i];
+    else if (arg.startsWith('--input=')) result.inputPath = arg.slice('--input='.length);
+    else if (arg === '--body-file') result.bodyPath = args[++i];
+    else if (arg.startsWith('--body-file=')) result.bodyPath = arg.slice('--body-file='.length);
     else if (arg === '--invariants-touched') result.invariantsTouched.push(args[++i]);
     else if (arg.startsWith('--invariants-touched=')) result.invariantsTouched.push(arg.slice('--invariants-touched='.length));
     else if (arg === '--known-consumers') result.knownConsumers.push(args[++i]);
     else if (arg.startsWith('--known-consumers=')) result.knownConsumers.push(arg.slice('--known-consumers='.length));
+    else if (arg === '-grill' || arg === '-refine' || arg === '--grill' || arg === '--refine') positional.push('grill');
     else if (!arg.startsWith('-')) positional.push(arg);
   }
 
@@ -85,10 +103,12 @@ Subcommands:
   list                     Display registered specifications with status and validation health
   new <requirements>      Synthesize canonical specification with autoincremented numerical prefix
   import                   Import remote tracker item from GitHub or Azure DevOps
+  issue create             Create a remote SCM issue through the shared two-layer path (--input <structured.json> or --body-file <body.md>)
   update <slug>            Write a new versioned revision (000NN-vNN-slug.md); original untouched
   sync                     Reconcile index.specs.md against on-disk files and orchestrator run states
   validate <specPath>      Validate frontmatter, section hierarchy, and strict EARS syntax
   status <slug> <status>   Change the spec header status with defined transitions
+  grill <spec>             Emit a read-only grilling session brief for a draft or awaiting-approval spec (alias refine; -grill/-refine accepted)
   archive <slug>           Transition completed specification to archived in index.specs.md
   help                     Show this help documentation
 
@@ -98,7 +118,7 @@ Spec statuses:
 Options:
   --root <path>            Target project workspace root directory
   --status <status>        Filter specifications by status (pending, completed, archived)
-  --order=priority         Order rows by priority rank (high, medium, low), archived last
+  --order=priority         Order rows by priority rank (urgent, high, mid, low), archived last
   --provider <name>        SCM provider for import (github, azure-devops)
   --id <id>                Work item or issue ID for remote import
   --candidate <path>       Retro candidate JSON whose invariantsTouched/knownConsumers hints import lifts
@@ -136,9 +156,9 @@ async function cmdInit(options) {
   }
 }
 
-const PRIORITY_SORT = { high: 0, medium: 1, low: 2 };
+const PRIORITY_SORT = { urgent: 0, high: 1, mid: 2, low: 3 };
 
-// AC6, AC7, AC10: high -> medium -> low, numeric-prefix tie-break, and
+// AC6, AC7, AC10: urgent -> high -> mid -> low, numeric-prefix tie-break, and
 // archived rows last regardless of their priority.
 function orderByPriority(entries) {
   return [...entries].sort((a, b) => {
@@ -160,6 +180,7 @@ function cmdList(options) {
     if (options.json) {
       const payload = (ordered ? list.map((item, index) => ({ rank: index + 1, ...item })) : list).map(item => ({
         ...item,
+        priority: normalizePriority(item.priority),
         type: item.type || 'feature'
       }));
       console.log(JSON.stringify(payload, null, 2));
@@ -284,10 +305,72 @@ async function cmdImport(options) {
     }
     return 0;
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-spec',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cmdImport' }
+    }, { root: options && options.root });
     if (options.json) {
       console.log(JSON.stringify({ status: 'error', error: err.message }, null, 2));
     } else {
       console.error(`[sdw-spec import] ${err.message}`);
+    }
+    return 1;
+  }
+}
+
+// Spec 00172 AC1/AC5: remote-only SCM issue creation. Structured input
+// (JSON: title, Part 1 fields, steps, acceptance criteria, invariants,
+// negative scenarios, validation commands) or a verbatim --body-file is
+// rendered/validated by createRemoteIssue() before any provider call;
+// nothing is written locally. This is the single create surface the
+// sdw-router delegates to during active runs.
+async function cmdIssue(options) {
+  try {
+    if (options.target && options.target !== 'create') {
+      throw new Error('Usage: sdw_spec.cjs issue create [--input <structured.json>] [--body-file <body.md>] [--provider <github|ado>] [--root <dir>] [--json]');
+    }
+    let input = {};
+    if (options.inputPath) {
+      input = JSON.parse(fs.readFileSync(path.resolve(options.inputPath), 'utf8'));
+    }
+    const body = options.bodyPath
+      ? fs.readFileSync(path.resolve(options.bodyPath), 'utf8')
+      : input.body;
+    const created = await createRemoteIssue({
+      ...input,
+      ...(body ? { body } : {}),
+      root: options.root || input.root,
+      provider: options.provider || input.provider,
+      scmProvider: options.scmProvider || input.scmProvider,
+      title: options.title || input.title,
+      type: options.type || input.type,
+      ...(options.priority !== null && options.priority !== undefined ? { priority: options.priority } : {}),
+    });
+    if (options.json) {
+      console.log(JSON.stringify({ status: 'ok', ...created }, null, 2));
+    } else {
+      console.log(`[sdw-spec issue] Created remote issue #${created.id} (${created.title}): ${created.url}`);
+    }
+    return 0;
+  } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-spec',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cmdIssue' }
+    }, { root: options && options.root });
+    if (options.json) {
+      console.log(JSON.stringify({ status: 'error', error: err.message }, null, 2));
+    } else {
+      console.error(`[sdw-spec issue] ${err.message}`);
     }
     return 1;
   }
@@ -311,6 +394,15 @@ function cmdSync(options) {
     }
     return 0;
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-spec',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cmdSync' }
+    }, { root: options && options.root });
     console.error(`[sdw-spec sync] Error: ${err.message}`);
     return 1;
   }
@@ -355,6 +447,15 @@ function cmdValidate(options) {
     }
     return result.ok ? 0 : 1;
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-spec',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cmdValidate' }
+    }, { root: options && options.root });
     console.error(`ERROR: ${err.message}`);
     return 1;
   }
@@ -380,6 +481,15 @@ function cmdUpdate(options) {
     }
     return 0;
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-spec',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cmdUpdate' }
+    }, { root: options && options.root });
     if (options.json) {
       console.log(JSON.stringify({ status: 'error', error: err.message }, null, 2));
     } else {
@@ -405,6 +515,15 @@ function cmdArchive(options) {
     }
     return 0;
   } catch (err) {
+    emitMonitorErrorEvent({
+      skill: 'sdw-spec',
+      eventType: 'skill_anomaly',
+      severity: 'error',
+      category: 'skill_anomaly',
+      exitCode: 1,
+      message: err && err.message ? err.message : String(err),
+      context: { source: 'cmdArchive' }
+    }, { root: options && options.root });
     if (options.json) {
       console.log(JSON.stringify({ status: 'error', error: err.message }, null, 2));
     } else {
@@ -421,12 +540,125 @@ function findSpecFile(specsDir, key) {
   // Prefer the latest revision of the version group (original + vNN files).
   const latest = latestGroupFile(specsDir, key);
   if (latest) return latest.fullPath;
-  const files = fs.readdirSync(specsDir).filter(name => /^\d{5}-.*\.md$/.test(name));
+  const files = fs.readdirSync(specsDir).filter(name => /^\d{5,}-.*\.md$/.test(name));
   const match = files.find(name => {
     const base = name.replace(/\.md$/, '');
     return base === key || base.startsWith(`${key}-`) || base.includes(key);
   });
   return match ? path.join(specsDir, match) : null;
+}
+
+// Spec 00225 AC8/AC9: the read-only grilling session brief walks the
+// frontier checklist of decision-tree branches the round-based interview
+// settles (grilling.md). Session preparation never writes the spec.
+const GRILLING_FRONTIER = [
+  'scope: what is in scope and out of scope',
+  'behavior: happy path and failure paths',
+  'inputs: bounds, defaults, and invalid values',
+  'persistence/state: what is stored, where, and for how long',
+  'dependencies: prerequisites and interfaces that must exist',
+  'architecture: module boundaries and interface shape',
+  'concurrency/multi-attempt: concurrent and repeated attempts',
+  'compatibility/legacy data: legacy formats and migration',
+  'security: secrets, permissions, and trust boundaries',
+  'observability: commands and output that prove the behavior',
+  'evidence: artifact that proves each acceptance criterion'
+];
+
+function stripMatchingSurroundingQuotes(value) {
+  const trimmed = String(value).trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === '"' || first === "'") && last === first) {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
+function readHeaderStatus(content) {
+  const fmMatch = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
+  if (!fmMatch) return null;
+  const statusMatch = fmMatch[1].match(/^status:\s*(.*)$/m);
+  return statusMatch ? stripMatchingSurroundingQuotes(statusMatch[1]) : null;
+}
+
+function resolveGrillSpecFile(options) {
+  const { root, specsDir } = resolvePaths(options.root);
+  const target = String(options.target || '').trim();
+  const explicit = [
+    path.isAbsolute(target) ? target : null,
+    path.resolve(root, target),
+    path.resolve(specsDir, target)
+  ].filter(Boolean);
+  for (const candidate of explicit) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return { root, specsDir, specFile: candidate };
+    }
+  }
+  const key = target.replace(/\.md$/i, '').split(/[\\/]/).pop();
+  return { root, specsDir, specFile: findSpecFile(specsDir, key) };
+}
+
+function cmdGrill(options) {
+  const fail = (message) => {
+    if (options.json) {
+      console.log(JSON.stringify({ status: 'error', error: message }, null, 2));
+    } else {
+      console.error(`[sdw-spec grill] ${message}`);
+    }
+    return 1;
+  };
+
+  if (!options.target) {
+    return fail('target specification is required. Usage: sdw-spec grill <spec> (alias refine; -grill/-refine accepted).');
+  }
+
+  const { root, specFile } = resolveGrillSpecFile(options);
+  if (!specFile) {
+    return fail(`specification not found for "${options.target}".`);
+  }
+
+  const currentStatus = readHeaderStatus(fs.readFileSync(specFile, 'utf8'));
+  if (currentStatus !== 'draft' && currentStatus !== 'awaiting-approval') {
+    return fail(`Refused: grilling requires a draft or awaiting-approval spec; ${path.basename(specFile)} is ${currentStatus || '(missing status)'}. No changes written.`);
+  }
+
+  let validation;
+  try {
+    validation = validateFile(specFile, { mode: 'authoring' });
+  } catch (err) {
+    validation = { ok: false, errors: [{ message: err.message }] };
+  }
+  const validationStatus = validation.ok ? 'PASS' : 'FAIL';
+  const rel = path.relative(root, specFile).replace(/\\/g, '/');
+
+  if (options.json) {
+    console.log(JSON.stringify({
+      command: 'grill',
+      spec: rel,
+      path: rel,
+      status: currentStatus,
+      validation: validationStatus,
+      validationStatus,
+      valid: Boolean(validation.ok),
+      frontier: GRILLING_FRONTIER,
+      frontierChecklist: GRILLING_FRONTIER,
+      readOnly: true
+    }, null, 2));
+  } else {
+    console.log('[sdw-spec grill] Read-only grilling session brief');
+    console.log(`  Spec: ${rel}`);
+    console.log(`  Status: ${currentStatus}`);
+    console.log(`  Validation: ${validationStatus} (${validation.ok ? 'valid' : 'invalid'} in authoring mode)`);
+    console.log('  Frontier checklist (decision-tree branches for the round-based interview):');
+    for (const branch of GRILLING_FRONTIER) {
+      console.log(`    - ${branch}`);
+    }
+    console.log('  Session preparation is read-only; the spec file was not written.');
+  }
+  return 0;
 }
 
 function cmdStatus(options) {
@@ -457,7 +689,7 @@ function cmdStatus(options) {
   }
 
   const currentMatch = fmMatch[1].match(/^status:\s*(.*)$/m);
-  const currentStatus = currentMatch ? currentMatch[1].trim() : null;
+  const currentStatus = currentMatch ? stripMatchingSurroundingQuotes(currentMatch[1]) : null;
   if (currentStatus === nextStatus) {
     console.log(`[sdw-spec status] ${path.basename(specFile)} is already ${nextStatus}.`);
     return 0;
@@ -508,6 +740,9 @@ async function main() {
     case 'import':
       code = await cmdImport(options);
       break;
+    case 'issue':
+      code = await cmdIssue(options);
+      break;
     case 'update':
       code = cmdUpdate(options);
       break;
@@ -522,6 +757,10 @@ async function main() {
       break;
     case 'status':
       code = cmdStatus(options);
+      break;
+    case 'grill':
+    case 'refine':
+      code = cmdGrill(options);
       break;
     default:
       console.error(`Unknown subcommand: "${options.subcommand}". Run with --help for usage.`);
@@ -542,10 +781,13 @@ module.exports = {
   cmdList,
   cmdNew,
   cmdImport,
+  cmdIssue,
   cmdUpdate,
   cmdSync,
   cmdValidate,
   cmdArchive,
   cmdStatus,
+  cmdGrill,
+  GRILLING_FRONTIER,
   SPEC_STATUS_TRANSITIONS
 };

@@ -23,11 +23,13 @@ import { BOT_TAG_PREFIX, extractAgenticBotTagLine, isAgenticReviewerComment, str
 
 import {
   commentBodyHasResolutionReply,
+  OUT_OF_DIFF_FALLBACK_MARKER,
+  parseOutOfDiffFallbackLocation,
   RESOLUTION_MARKER,
   REVIEW_SUMMARY_MARKER,
 } from '../git/markers.js';
 import { sanitizeUserProvidedContent } from '../agent/input-sanitization.js';
-import { GithubClient, isGithubIntegrationAccessError } from './github-client.js';
+import { GithubClient, isGithubIntegrationAccessError, isGithubOutOfDiffLineError } from './github-client.js';
 import type { PlatformProvider } from './types.js';
 import type {
   ActiveThreadInfo,
@@ -164,6 +166,16 @@ export class GithubProvider implements PlatformProvider {
             status,
             summary,
           });
+        }
+      }
+
+      // Findings posted as PR-level fallback comments (line outside the PR
+      // diff) are not review threads, so seed dedup keys from their marker
+      // to avoid re-posting the same finding on every run.
+      for (const comment of pr.prComments) {
+        const location = parseOutOfDiffFallbackLocation(comment.body ?? '');
+        if (location) {
+          existingKeys.set(reviewDedupKey(location.filePath, location.lineNumber), true);
         }
       }
 
@@ -420,6 +432,43 @@ These issues were reported in a previous round and already resolved/closed. Do *
           review,
         });
       } catch (error) {
+        if (isGithubOutOfDiffLineError(error)) {
+          // GitHub only accepts inline threads on lines inside the PR diff.
+          // Keep the finding visible as a PR-level comment instead of
+          // crashing the whole run with zero comments posted.
+          try {
+            const fallbackBody = [
+              botTag,
+              '',
+              OUT_OF_DIFF_FALLBACK_MARKER,
+              '',
+              `> **Out-of-diff finding:** \`${filePath}:${review.lineNumber}\` — GitHub rejected the inline thread because this line is outside the PR diff hunk, so the finding is posted here instead of being lost.`,
+              '',
+              body.startsWith(botTag) ? body.slice(botTag.length).replace(/^[\s\r\n]+/, '') : body,
+            ].join('\n');
+            const fallbackPath = `/repos/${this.config.organization}/${this.config.repositoryName}/issues/${this.config.pullRequestId}/comments`;
+            const fallbackResponse = await this.client.restPost<{ id: number }>(fallbackPath, {
+              body: fallbackBody,
+            });
+            log(
+              `Inline comment rejected for '${review.fileName}' line ${review.lineNumber} (outside PR diff); posted as PR comment instead (Comment ID: ${fallbackResponse.id}).`,
+            );
+            posted.push({
+              threadId: String(fallbackResponse.id),
+              botCommentId: fallbackResponse.id,
+              review,
+            });
+            continue;
+          } catch (fallbackError) {
+            const failure =
+              `${review.fileName}:${review.lineNumber} — inline: ${String(error)}; ` +
+              `PR-comment fallback: ${String(fallbackError)}`;
+            log(`Error: failed to post comment on '${review.fileName}' line ${review.lineNumber}: ${failure}`);
+            failures.push(failure);
+            continue;
+          }
+        }
+
         let failureMsg = String(error);
         if (isGithubIntegrationAccessError(error)) {
           failureMsg += ' (Hint: Configure AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN secret with a Personal Access Token that has pull_requests:write permission)';

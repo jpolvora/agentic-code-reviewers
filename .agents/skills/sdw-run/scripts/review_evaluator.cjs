@@ -3,10 +3,10 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { followUpRootFlag } = require('./harness_adapters.cjs');
+const { followUpRootFlag, resolveEffectiveEffort } = require('./harness_adapters.cjs');
 const { DEFAULT_TEST_PATTERNS, isTestFile } = require('./evidence_validator.cjs');
 const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
-const { renderTemplate } = require('./prompt_templates.cjs');
+const { renderTemplate, resolveDispatchIdentity, prependRoleBrief } = require('./prompt_templates.cjs');
 
 // Spec 00102 (#132): regression test files added by the fixer for a finding
 // fix are omitted from the fixer envelope targetFiles (derived from finding
@@ -30,6 +30,21 @@ const DEFAULT_MAX_ITERATIONS = 5;
 const ALLOWED_MODES = ['subagent', 'cli', 'command'];
 const SEVERITIES = ['critical', 'warning', 'info'];
 const SEVERITY_ALIASES = { nitpick: 'info' };
+// Spec 00504 AC1-AC3: adversarial runtime probe outcomes and the executable
+// code extensions that require probe evidence on a passed review.
+const PROBE_OUTCOMES = ['pass', 'fail', 'inconclusive'];
+const EXECUTABLE_CODE_FILE = /\.(cjs|js|mjs|ts|sh)(?::\d+)?$/i;
+
+function codeProbesRequired(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return false;
+  if (options.requireProbes === true) return true;
+  const touchedFiles = Array.isArray(options.touchedFiles) ? options.touchedFiles : [];
+  // Unquote before testing: a git C-quoted token ("src/caf\303\251-tool.cjs")
+  // ends in '"' and would evade the $-anchored extension test even though
+  // the decoded path is executable code. Producers now emit '-z' raw paths;
+  // this guard covers any legacy quoted caller.
+  return touchedFiles.some((file) => EXECUTABLE_CODE_FILE.test(normalizePath(unquoteGitPath(String(file || '').trim()))));
+}
 
 function normalizeSeverity(value) {
   const key = value === undefined || value === null ? '' : String(value).trim().toLowerCase();
@@ -38,6 +53,39 @@ function normalizeSeverity(value) {
 
 function normalizePath(p) {
   return p ? p.replace(/\\/g, '/') : '';
+}
+
+// Git C-quotes paths with non-ASCII or control bytes (core.quotePath):
+// "src/caf\303\251-tool.cjs". Decode a fully-quoted token back to its raw
+// UTF-8 path (octal escapes are UTF-8 bytes); anything else is verbatim.
+function unquoteGitPath(value) {
+  const raw = String(value === undefined || value === null ? '' : value);
+  if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return raw;
+  const inner = raw.slice(1, -1);
+  if (!inner.includes('\\')) return inner;
+  const escapes = { n: 10, t: 9, r: 13, b: 8, f: 12, v: 11, a: 7, '"': 34, '\\': 92 };
+  const bytes = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    if (inner[i] !== '\\' || i + 1 >= inner.length) {
+      const ch = String.fromCodePoint(inner.codePointAt(i));
+      for (const b of Buffer.from(ch, 'utf8')) bytes.push(b);
+      i += ch.length - 1;
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next >= '0' && next <= '7') {
+      let oct = next;
+      let j = i + 2;
+      while (j < inner.length && oct.length < 3 && inner[j] >= '0' && inner[j] <= '7') { oct += inner[j]; j += 1; }
+      bytes.push(parseInt(oct, 8) & 0xff);
+      i = j - 1;
+      continue;
+    }
+    if (Object.prototype.hasOwnProperty.call(escapes, next)) bytes.push(escapes[next]);
+    else for (const b of Buffer.from(next, 'utf8')) bytes.push(b);
+    i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
 }
 
 function normOpt(val) {
@@ -66,6 +114,40 @@ function pushRepositoryInstructions(lines, instructions) {
     lines.push(instructions.trim());
     lines.push('');
   }
+}
+
+// Mapped spec risks (spec 00420 AC6): negative scenarios and testable
+// invariants produced by dag_planner.parseRiskObligations. Entries are
+// normalized to {id, text}; anything unusable drops out.
+function normalizeRiskEntries(risks) {
+  if (!Array.isArray(risks)) return [];
+  const normalized = [];
+  for (const risk of risks) {
+    if (typeof risk === 'string' && risk.trim()) {
+      normalized.push({ id: risk.trim(), text: '' });
+    } else if (risk && typeof risk === 'object' && typeof risk.id === 'string' && risk.id.trim()) {
+      normalized.push({
+        id: risk.id.trim(),
+        text: String(risk.text || risk.bullet || '').trim().replace(/^(?:NS|INV)\d+\s*(?:\([^)]*\))?\s*:\s*/, '')
+      });
+    }
+  }
+  return normalized;
+}
+
+// Spec 00420 AC9: a specification that removes or renames a config role,
+// key, or CLI token must trigger the retired-token sweep in the reviewer
+// brief. Detection scans the rendered AC and risk text for a removal verb
+// together with a token noun; riskless, removal-free briefs are unchanged.
+function mentionsRemovedToken(values) {
+  const corpus = (Array.isArray(values) ? values : [])
+    .map((value) => String(value || ''))
+    .join('\n')
+    .toLowerCase();
+  if (!corpus) return false;
+  const removalVerb = /\b(remove|removes|removed|removing|rename|renames|renamed|renaming|retire|retires|retired|retiring|deprecate|deprecates|deprecated|deprecating)\b/;
+  const tokenNoun = /\b(config|configuration|role|key|token|cli|command|flag)\b/;
+  return removalVerb.test(corpus) && tokenNoun.test(corpus);
 }
 
 function pushTraps(lines, traps, heading) {
@@ -121,12 +203,18 @@ function resolveReviewConfig(config = {}, cliOverrides = {}) {
     // fall through to legacy
   }
 
+  const model = llmModel || normOpt(codeReview.model);
+  const requestedEffort = llmEffort || normOpt(codeReview.effort);
+  const effortResolution = resolveEffectiveEffort(requestedEffort, model, config || {});
+
   return {
     mode,
     maxIterations,
     command: normOpt(codeReview.command),
-    model: llmModel || normOpt(codeReview.model),
-    effort: llmEffort || normOpt(codeReview.effort),
+    model,
+    effort: effortResolution.effectiveEffort,
+    requestedEffort: effortResolution.requestedEffort,
+    effectiveEffort: effortResolution.effectiveEffort,
     llmSource: llmSource || null
   };
 }
@@ -134,20 +222,28 @@ function resolveReviewConfig(config = {}, cliOverrides = {}) {
 /**
  * Resolves directory and file paths for Step 7 code review and local fix loops.
  */
+function normalizeReviewAttempt(attempt) {
+  const parsed = Number(attempt);
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+}
+
 function resolveReviewPaths(options = {}) {
   const { slug, runId, targetRoot, stateDir, iteration = 1 } = options;
+  const attempt = normalizeReviewAttempt(options.attempt);
   const baseDir = stateDir ? path.resolve(targetRoot, stateDir) : path.resolve(targetRoot, '.sdw', 'state');
   const reviewDir = slug && runId
     ? path.join(baseDir, slug, runId)
     : baseDir;
 
-  const promptFile = path.join(reviewDir, `step-7-review-round-${iteration}.prompt.md`);
-  const reportFile = path.join(reviewDir, `step-7-review-round-${iteration}.report.json`);
-  const fixPromptFile = path.join(reviewDir, `step-7-fix-round-${iteration}.prompt.md`);
-  const fixEvidenceFile = path.join(reviewDir, `step-7-fix-round-${iteration}.evidence.json`);
+  const suffix = attempt > 1 ? `-attempt-${attempt}` : '';
+  const promptFile = path.join(reviewDir, `step-7-review-round-${iteration}${suffix}.prompt.md`);
+  const reportFile = path.join(reviewDir, `step-7-review-round-${iteration}${suffix}.report.json`);
+  const fixPromptFile = path.join(reviewDir, `step-7-fix-round-${iteration}${suffix}.prompt.md`);
+  const fixEvidenceFile = path.join(reviewDir, `step-7-fix-round-${iteration}${suffix}.evidence.json`);
 
   return {
     dir: reviewDir,
+    attempt,
     promptFileAbs: promptFile,
     reportFileAbs: reportFile,
     promptFileRel: normalizePath(path.relative(targetRoot, promptFile)),
@@ -162,16 +258,21 @@ function resolveReviewPaths(options = {}) {
 /**
  * Builds the dispatch envelope for the fresh-context reviewer subagent (Spec 00076 AC3-AC5, Spec 00080 AC3).
  * Carries the resolved llmConfig.reviewer model and effort.
+ *
+ * Spec 00184: callers pass llmConfig/config/availableModels from the config as
+ * it read at this round's dispatch start; the loop re-resolves per round rather
+ * than reusing an entry-time object, and a built envelope is never mutated.
  */
 function buildReviewerEnvelope(options = {}) {
   const { slug, runId, targetRoot, stateDir, skillsRoot, reviewConfig = {}, iteration = 1 } = options;
-  const paths = resolveReviewPaths({ slug, runId, targetRoot, stateDir, iteration });
+  const attempt = normalizeReviewAttempt(options.attempt);
+  const paths = resolveReviewPaths({ slug, runId, targetRoot, stateDir, iteration, attempt });
   const resolvedSkillsRoot = skillsRoot || 'skills';
 
   let llmRes = null;
+  const effective = (options.config && typeof options.config === 'object') ? options.config : {};
+  const merged = { ...effective };
   try {
-    const effective = (options.config && typeof options.config === 'object') ? options.config : {};
-    const merged = { ...effective };
     if (options.llmConfig && typeof options.llmConfig === 'object') {
       merged.llmConfig = options.llmConfig;
     }
@@ -190,10 +291,10 @@ function buildReviewerEnvelope(options = {}) {
   );
   const model = hasExplicit && llmRes ? llmRes.model : (reviewConfig.model || (llmRes && llmRes.model) || null);
   const effort = hasExplicit && llmRes ? (llmRes.effort || reviewConfig.effort || null) : (reviewConfig.effort || (llmRes && llmRes.effort) || null);
+  const requestedEffort = reviewConfig.requestedEffort || effort;
 
   // Spec 00080 AC8: unavailable configured model falls back to "current".
   let finalModel = model;
-  let finalEffort = effort;
   try {
     const available = (options && Array.isArray(options.availableModels) && options.availableModels)
       || (options && options.config && Array.isArray(options.config.availableModels) && options.config.availableModels)
@@ -201,9 +302,8 @@ function buildReviewerEnvelope(options = {}) {
     if (available && available.length > 0 && finalModel && finalModel !== 'current' && !available.includes(finalModel)) {
       const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
       if (llmMod && typeof llmMod.applyModelFallback === 'function') {
-        const fb = llmMod.applyModelFallback('reviewer', { model: finalModel, effort: finalEffort, source: null }, available);
+        const fb = llmMod.applyModelFallback('reviewer', { model: finalModel, effort, source: null }, available);
         finalModel = fb.model;
-        finalEffort = fb.effort;
       } else {
         console.warn(
           `[sdw-llm] Fallback: role "reviewer" requested model "${finalModel}" unavailable in active harness; using fallback source "current".`
@@ -214,6 +314,13 @@ function buildReviewerEnvelope(options = {}) {
   } catch (_) {
     // fallback must never fail the run
   }
+  const explicitEffective = (options && options.effectiveEffort !== undefined)
+    ? normOpt(options.effectiveEffort)
+    : ((reviewConfig && reviewConfig.effectiveEffort !== undefined) ? normOpt(reviewConfig.effectiveEffort) : undefined);
+  const effortResolution = resolveEffectiveEffort(requestedEffort, finalModel, merged);
+  const finalEffort = explicitEffective !== undefined
+    ? explicitEffective
+    : effortResolution.effectiveEffort;
 
   const envelope = {
     type: 'review',
@@ -222,8 +329,11 @@ function buildReviewerEnvelope(options = {}) {
     slug,
     runId,
     iteration,
+    attempt,
     model: finalModel,
     effort: finalEffort,
+    requestedEffort: requestedEffort || effortResolution.requestedEffort,
+    effectiveEffort: finalEffort,
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.promptFileRel,
     reportFile: paths.reportFileRel,
@@ -286,6 +396,26 @@ function buildReviewerPrompt(options = {}) {
     lines.push('');
   }
 
+  const risks = normalizeRiskEntries(options.risks);
+  if (risks.length > 0) {
+    lines.push('## Specification Invariants & Negative Scenarios (mapped risks)');
+    risks.forEach(risk => lines.push(risk.text ? `- ${risk.id}: ${risk.text}` : `- ${risk.id}`));
+    lines.push('');
+    lines.push('Inspect each mapped risk above against the implementation and the tests, and report any mismatch between a risk and the implementation or tests as a finding.');
+    lines.push('Report one `riskChecks` entry per mapped risk in your report JSON, with the risk id, an outcome of "verified" or "mismatch", and its evidence (for example `{"id": "NS1", "outcome": "verified", "evidence": "..."}`). A passed report without a verified `riskChecks` entry for every mapped risk fails validation, so an unhandled risk cannot be recorded as a clean review.');
+    lines.push('');
+  }
+
+  // Spec 00420 AC9: token-removal specifications require the reviewer to
+  // run and report the repository-wide retired-token sweep.
+  if (mentionsRemovedToken([
+    ...(Array.isArray(acs) ? acs.map(ac => `${ac.id || ''}: ${ac.text || ''}`) : []),
+    ...risks.map(risk => `${risk.id}: ${risk.text || ''}`)
+  ])) {
+    lines.push('This specification removes or renames a config role, key, or CLI token: run a repository-wide retired-token search for every removed or renamed token across `skills/`, `docs/`, and `tests/`, and report the sweep result in your review evidence (name the sweep and its result in the report summary or findings evidence).');
+    lines.push('');
+  }
+
   lines.push(`## Code Diff (${(diff.files || []).length} file(s), ${diff.bytes || 0} bytes)`);
   if (touchedFiles.length > 0) {
     lines.push('### Touched Files');
@@ -301,13 +431,45 @@ function buildReviewerPrompt(options = {}) {
   lines.push('');
   lines.push(renderTemplate('reviewer-output-contract'));
 
-  return lines.join('\n');
+  const reviewConfig = (options.reviewConfig && typeof options.reviewConfig === 'object')
+    ? options.reviewConfig
+    : null;
+  const identity = resolveDispatchIdentity('code_reviewer', {
+    config: options.config,
+    llmConfig: options.llmConfig,
+    reviewConfig,
+    model: options.model,
+    effort: options.effort,
+    requestedEffort: options.requestedEffort !== undefined
+      ? options.requestedEffort
+      : (reviewConfig ? reviewConfig.requestedEffort : undefined),
+    effectiveEffort: options.effectiveEffort !== undefined
+      ? options.effectiveEffort
+      : (reviewConfig ? reviewConfig.effectiveEffort : undefined),
+    provider: options.provider,
+    harness: options.harness || options.harnessAdapter,
+    env: options.env
+  });
+  return prependRoleBrief(lines.join('\n'), identity);
 }
 
 /**
  * Validates the reviewer report JSON (Spec 00076 AC6, AC7).
+ * Spec 00420 AC7: when mapped risks are supplied, a passed report must
+ * carry a verified `riskChecks` entry (with evidence) for every mapped
+ * risk; an omitted or mismatched risk fails closed naming the risk id
+ * instead of recording a clean review. Reports without mapped risks (or
+ * failing reports, whose mismatches drive the fixer loop) keep the
+ * pre-00420 contract unchanged.
+ * Spec 00504 AC1-AC3: whenever supplied, `probes[]` entries must be
+ * well-formed {hypothesis, command, outcome: pass|fail|inconclusive};
+ * a passed report carrying a failed probe is always rejected, and a
+ * passed report for executable-code changes (touchedFiles or
+ * requireProbes) must carry at least one passing probe. Docs-only
+ * reports without probes keep the legacy contract.
  */
-function validateReviewReport(raw) {
+function validateReviewReport(raw, options = {}) {
+  const risks = normalizeRiskEntries(Array.isArray(options) ? options : (options && options.risks));
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { valid: false, errors: ['Review report must be a non-null object.'], data: null };
   }
@@ -366,42 +528,145 @@ function validateReviewReport(raw) {
     });
   }
 
+  // Spec 00420 AC7: per-risk review evidence. Entries are normalized to
+  // {id, outcome, evidence}; shape errors fail the report outright.
+  const riskChecks = [];
+  if (raw.riskChecks !== undefined && raw.riskChecks !== null) {
+    if (!Array.isArray(raw.riskChecks)) {
+      errors.push('Report "riskChecks" must be an array.');
+    } else {
+      raw.riskChecks.forEach((entry, idx) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          errors.push(`riskChecks[${idx}] must be an object.`);
+          return;
+        }
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const outcome = typeof entry.outcome === 'string' ? entry.outcome.trim().toLowerCase() : '';
+        const evidence = typeof entry.evidence === 'string' ? entry.evidence.trim() : '';
+        if (!id) {
+          errors.push(`riskChecks[${idx}] must contain a non-empty string "id".`);
+        }
+        if (!['verified', 'mismatch'].includes(outcome)) {
+          errors.push(`riskChecks[${idx}] outcome must be one of: verified, mismatch.`);
+        }
+        if (!evidence) {
+          errors.push(`riskChecks[${idx}] must contain a non-empty string "evidence".`);
+        }
+        if (id && ['verified', 'mismatch'].includes(outcome)) {
+          riskChecks.push({ id, outcome, evidence });
+        }
+      });
+    }
+  }
+
+  // Spec 00504 AC1-AC3: adversarial runtime probe evidence. Shape errors
+  // fail outright whenever probes are supplied; a failed probe on a
+  // passed report always fails (a failing report keeps the probe so it
+  // can route to the fixer); executable-code changes require a pass.
+  const probes = [];
+  const probesSupplied = raw.probes !== undefined;
+  if (probesSupplied) {
+    if (!Array.isArray(raw.probes)) {
+      errors.push('Report "probes" must be an array of probe objects with "hypothesis", "command", and "outcome".');
+    } else {
+      raw.probes.forEach((probe, idx) => {
+        if (!probe || typeof probe !== 'object' || Array.isArray(probe)) {
+          errors.push(`probes[${idx}] must be an object with "hypothesis", "command", and "outcome".`);
+          return;
+        }
+        const hypothesis = typeof probe.hypothesis === 'string' ? probe.hypothesis.trim() : '';
+        const command = typeof probe.command === 'string' ? probe.command.trim() : '';
+        const outcome = typeof probe.outcome === 'string' ? probe.outcome.trim().toLowerCase() : '';
+        if (!hypothesis) {
+          errors.push(`probes[${idx}] must contain a non-empty string "hypothesis".`);
+        }
+        if (!command) {
+          errors.push(`probes[${idx}] must contain a non-empty string "command".`);
+        }
+        if (!PROBE_OUTCOMES.includes(outcome)) {
+          errors.push(`probes[${idx}] outcome must be one of: ${PROBE_OUTCOMES.join(', ')}.`);
+        }
+        if (hypothesis && command && PROBE_OUTCOMES.includes(outcome)) {
+          probes.push({ hypothesis, command, outcome });
+        }
+      });
+    }
+  }
+
+  if (raw.passed === true) {
+    if (probes.some((probe) => probe.outcome === 'fail')) {
+      errors.push('Report "probes" contains a probe with outcome "fail"; a passed review cannot clear a failed probe.');
+    }
+    if (codeProbesRequired(options)) {
+      if (!probesSupplied || (Array.isArray(raw.probes) && raw.probes.length === 0)) {
+        errors.push('Report "probes" must contain at least one executed probe with outcome "pass" when executable code files changed.');
+      } else if (Array.isArray(raw.probes) && probes.length > 0
+        && !probes.some((probe) => probe.outcome === 'pass')
+        && !probes.some((probe) => probe.outcome === 'fail')) {
+        errors.push('Report "probes" must contain at least one probe with outcome "pass" when executable code files changed.');
+      }
+    }
+  }
+
+  if (risks.length > 0 && raw.passed === true) {
+    const verifiedIds = new Set(riskChecks.filter(entry => entry.outcome === 'verified').map(entry => entry.id));
+    const mismatchedIds = new Set(riskChecks.filter(entry => entry.outcome === 'mismatch').map(entry => entry.id));
+    for (const risk of risks) {
+      if (mismatchedIds.has(risk.id)) {
+        errors.push(`Mapped risk ${risk.id} reported as mismatch; a passed review cannot clear an unverified risk.`);
+      } else if (!verifiedIds.has(risk.id)) {
+        errors.push(`Missing risk check for mapped risk ${risk.id}.`);
+      }
+    }
+  }
+
   const valid = errors.length === 0;
-  return {
-    valid,
-    errors,
-    data: valid ? {
-      passed: raw.passed,
-      blockingCount,
-      findings: raw.findings.map(f => ({
-        id: String(f.id).trim(),
-        defectClass: String(f.defectClass).trim(),
-        file: normalizePath(String(f.file).trim()),
-        line: Number(f.line),
-        evidence: String(f.evidence).trim(),
-        suggestedFix: f.suggestedFix ? String(f.suggestedFix) : null,
-        otherLocations: (f.otherLocations || []).map(loc => normalizePath(String(loc).trim())),
-        severity: normalizeSeverity(f.severity)
-      })),
-      summary: raw.summary ? String(raw.summary).trim() : null
-    } : null
+  if (!valid) {
+    return { valid, errors, data: null };
+  }
+  const data = {
+    passed: raw.passed,
+    blockingCount,
+    findings: raw.findings.map(f => ({
+      id: String(f.id).trim(),
+      defectClass: String(f.defectClass).trim(),
+      file: normalizePath(String(f.file).trim()),
+      line: Number(f.line),
+      evidence: String(f.evidence).trim(),
+      suggestedFix: f.suggestedFix ? String(f.suggestedFix) : null,
+      otherLocations: (f.otherLocations || []).map(loc => normalizePath(String(loc).trim())),
+      severity: normalizeSeverity(f.severity)
+    })),
+    summary: raw.summary ? String(raw.summary).trim() : null
   };
+  if (Array.isArray(raw.riskChecks)) {
+    data.riskChecks = riskChecks;
+  }
+  if (Array.isArray(raw.probes)) {
+    data.probes = probes;
+  }
+  return { valid, errors, data };
 }
 
 /**
  * Builds the dispatch envelope for the fresh-context fixer subagent (Spec 00076 AC10, AC11, Spec 00080 AC3).
  * Carries the resolved llmConfig.fixer model and effort.
+ *
+ * Spec 00184: the caller supplies llmConfig/availableModels from the config as
+ * it read at this dispatch start, so a mid-session fixer change takes effect at
+ * the next fixer dispatch and the AC4 fallback uses the fresh availableModels.
  */
 function buildFixerEnvelope(options = {}) {
   const { slug, runId, targetRoot, stateDir, iteration = 1, findings = [], skillsRoot } = options;
-  const paths = resolveReviewPaths({ slug, runId, targetRoot, stateDir, iteration });
+  const attempt = normalizeReviewAttempt(options.attempt);
+  const paths = resolveReviewPaths({ slug, runId, targetRoot, stateDir, iteration, attempt });
   const resolvedSkillsRoot = skillsRoot || 'skills';
 
   let model = null;
-  let effort = null;
+  let requestedEffort = null;
+  const effectiveConfig = (options.config && typeof options.config === 'object') ? options.config : {};
+  const merged = { ...effectiveConfig };
   try {
-    const effective = (options.config && typeof options.config === 'object') ? options.config : {};
-    const merged = { ...effective };
     if (options.llmConfig && typeof options.llmConfig === 'object') {
       merged.llmConfig = options.llmConfig;
     }
@@ -411,7 +676,7 @@ function buildFixerEnvelope(options = {}) {
         const res = llmMod.resolveLlmConfig(merged, 'fixer');
         if (res) {
           model = res.model;
-          effort = res.effort;
+          requestedEffort = res.effort;
         }
       }
     }
@@ -427,9 +692,9 @@ function buildFixerEnvelope(options = {}) {
     if (available && available.length > 0 && model && model !== 'current' && !available.includes(model)) {
       const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
       if (llmMod && typeof llmMod.applyModelFallback === 'function') {
-        const fb = llmMod.applyModelFallback('fixer', { model, effort, source: null }, available);
+        const fb = llmMod.applyModelFallback('fixer', { model, effort: requestedEffort, source: null }, available);
         model = fb.model;
-        effort = fb.effort;
+        requestedEffort = fb.effort;
       } else {
         console.warn(
           `[sdw-llm] Fallback: role "fixer" requested model "${model}" unavailable in active harness; using fallback source "current".`
@@ -440,6 +705,8 @@ function buildFixerEnvelope(options = {}) {
   } catch (_) {
     // fallback must never fail the run
   }
+  const effortResolution = resolveEffectiveEffort(requestedEffort, model, merged);
+  const effort = effortResolution.effectiveEffort;
 
   // Derive target files from findings primary files and otherLocations
   const targetFilesSet = new Set();
@@ -460,9 +727,12 @@ function buildFixerEnvelope(options = {}) {
     slug,
     runId,
     iteration,
+    attempt,
     targetFiles,
     model,
     effort,
+    requestedEffort: effortResolution.requestedEffort,
+    effectiveEffort: effortResolution.effectiveEffort,
     skillsRoot: resolvedSkillsRoot,
     promptFile: paths.fixPromptFileRel,
     evidenceFile: paths.fixEvidenceFileRel,
@@ -520,6 +790,11 @@ function buildFixerPrompt(options = {}) {
 
   pushTraps(lines, traps, '## Project Memory Traps (sdw-memory)');
 
+  if (options.projectContext) {
+    lines.push(String(options.projectContext).trim());
+    lines.push('');
+  }
+
   lines.push('## Findings to Remediate');
   findings.forEach(f => {
     lines.push(`### [${f.id}] ${f.defectClass} (Severity: ${f.severity})`);
@@ -544,6 +819,8 @@ function buildFixerPrompt(options = {}) {
   lines.push('');
   const exampleFindingIds = findings.map(f => f.id).filter(Boolean);
   const evidenceExample = {
+    runId,
+    iteration,
     modifiedFiles: ['path/to/modified-file.js'],
     findingsFixed: exampleFindingIds.length > 0 ? exampleFindingIds : ['CR-001'],
     verification: {
@@ -554,7 +831,18 @@ function buildFixerPrompt(options = {}) {
   };
   lines.push(renderTemplate('fixer-evidence-schema', { EVIDENCE_JSON: JSON.stringify(evidenceExample, null, 2) }));
 
-  return lines.join('\n');
+  const identity = resolveDispatchIdentity('review_fixer', {
+    config: options.config,
+    llmConfig: options.llmConfig,
+    model: options.model,
+    effort: options.effort,
+    requestedEffort: options.requestedEffort !== undefined ? options.requestedEffort : undefined,
+    effectiveEffort: options.effectiveEffort !== undefined ? options.effectiveEffort : undefined,
+    provider: options.provider,
+    harness: options.harness || options.harnessAdapter,
+    env: options.env
+  });
+  return prependRoleBrief(lines.join('\n'), identity);
 }
 
 /**
@@ -594,12 +882,29 @@ function isMaxIterationsReached(iteration, maxIterations = DEFAULT_MAX_ITERATION
   return Number(iteration) >= Number(maxIterations);
 }
 
+/**
+ * Spec 00177 AC4/AC5: must-fix findings are open `critical` or `warning`.
+ * Severity aliases (e.g. nitpick -> info) normalize via normalizeSeverity, so
+ * advisory severities never trigger the fix-and-re-review path.
+ */
+function hasMustFixFindings(findings) {
+  if (!Array.isArray(findings)) return false;
+  return findings.some(f => {
+    if (!f || typeof f !== 'object') return false;
+    const status = f.status === undefined || f.status === null ? 'open' : String(f.status).trim().toLowerCase();
+    if (status !== 'open') return false;
+    const severity = normalizeSeverity(f.severity);
+    return severity === 'critical' || severity === 'warning';
+  });
+}
+
 module.exports = {
   DEFAULT_MODE,
   DEFAULT_MAX_ITERATIONS,
   ALLOWED_MODES,
   resolveReviewConfig,
   resolveReviewPaths,
+  normalizeReviewAttempt,
   buildReviewerEnvelope,
   buildReviewerPrompt,
   validateReviewReport,
@@ -607,5 +912,6 @@ module.exports = {
   buildFixerPrompt,
   validateFixScope,
   formatFixCommitMessage,
-  isMaxIterationsReached
+  isMaxIterationsReached,
+  hasMustFixFindings
 };

@@ -11,7 +11,7 @@ invocation_names:
 > When this skill is loaded, output "sdw-security-checks loaded."
 > Version: read `version` from `package.json` and render it as `v<version>`; never hardcode the version in this skill.
 
-Deterministic pre-commit secrets, credentials, and PII scanner for Spec-Driven Workflow. Zero external runtime dependencies; uses Node.js 22 standard library regex scanning over git inventories.
+Deterministic pre-commit secrets, credentials, and PII scanner for Spec-Driven Workflow. Zero external runtime dependencies; uses the Node.js 22.20+ standard library regex scanning over git inventories.
 
 > **Rules:** apply [`sdw-rules`](../sdw-rules/SKILL.md) before scanning, committing, or bypassing a gate.
 
@@ -23,7 +23,7 @@ Inspect project configuration (`.sdw/config.json`) for `securityChecksEnabled` (
 - If `true`, scanner enforces pre-commit inspection prior to delivery commits (Step 6) and review-fix commits (Step 7).
 - Manual audits can be executed at any time regardless of the configuration setting.
 
-Done when: Execution mode (`worktree` or `--staged`), root path, and gate configuration are identified.
+Done when: Execution mode (`worktree`, `--staged`, or branch `--base/--range`), root path, and gate configuration are identified.
 
 ### Step 2: Scanner Execution
 Run deterministic scanner helper via CLI launcher:
@@ -34,7 +34,16 @@ node skills/sdw-security-checks/scripts/sdw_security_checks.cjs scan
 # Scan staged changes only (added lines of git diff --cached)
 node skills/sdw-security-checks/scripts/sdw_security_checks.cjs scan --staged
 
-# Output machine-readable JSON report
+# Exclude tracked files under stateDir from a worktree scan (opt-in pipeline gate)
+node skills/sdw-security-checks/scripts/sdw_security_checks.cjs scan --exclude-state-dir
+
+# Scan a branch range (added lines across its commits, incl. added-then-deleted paths)
+node skills/sdw-security-checks/scripts/sdw_security_checks.cjs scan --range develop..HEAD --metadata
+
+# Scan branch name and PR title/body inputs
+node skills/sdw-security-checks/scripts/sdw_security_checks.cjs scan --branch-name feature/x --pr-title "title" --pr-body "body"
+
+# Output machine-readable JSON report (findings carry file/line/type/severity only, never raw values)
 node skills/sdw-security-checks/scripts/sdw_security_checks.cjs scan --staged --json
 ```
 
@@ -45,8 +54,9 @@ Done when: Scanner script completes with an empirical exit code:
 
 ### Step 3: Confidence Model & Triage
 Classify detected findings:
-- **HIGH Severity (Blocks Commit):** Private keys, AWS access keys, GitHub tokens, Slack tokens, API keys (`sk-...`), database connection strings with passwords, and unencrypted sensitive files (`.env`, `credentials.json`, `id_rsa`).
-- **MEDIUM Severity (Advisory Warning):** Bearer tokens, `.pem`/`.key` certificate files. Logged as warnings; does not block commit unless `--fail-on medium` is specified.
+- **HIGH Severity (Blocks Commit):** Private keys, AWS access keys, GitHub tokens, Slack tokens, API keys (`sk-...`), database connection strings with passwords, npm/PyPI/GCP tokens, credit-card numbers (Luhn-valid), absolute home paths, and unencrypted sensitive files (`.env`, `credentials.json`, `id_rsa`, `.npmrc`, `.netrc`, `.pypirc`, kubeconfig, `*.tfstate`, service-account JSON).
+- **MEDIUM Severity (Advisory Warning):** Bearer tokens, generic credential assignments, `.pem`/`.key` certificate files, and machine/PII details on private repositories (private IPs, MAC addresses, hostnames, usernames, local git identity, email, phone, CPF/CNPJ). Does not block unless `--fail-on medium` is specified.
+- **Public-repository policy:** when SCM reports the repository as public (or `--visibility public` / `--public-repo`), the MEDIUM machine/PII types above are upgraded to HIGH and block without separate consumer configuration.
 - **Gitignore Advisories:** Tracked or untracked repository missing recommended patterns (`.env`, `*.pem`, `credentials.json`).
 
 Done when: Findings are summarized with file path, line number, pattern type, and severity without exposing raw secret values.

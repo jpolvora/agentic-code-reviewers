@@ -4,7 +4,7 @@ slug: 00002-port-docs-website-from-cursor-reviewer
 title: "Port documentation website from cursor-reviewer"
 source: local
 type: feature
-priority: medium
+priority: mid
 status: implemented
 specDate: 2026-12-13
 ---
