@@ -47,7 +47,8 @@ jobs:
           test -f dist/engine/index.js
           test -f dist/engine/cursor-sdk/engine.js
           test -f dist/engine/opencode/engine.js
-          echo "Engines compiladas: cursor-sdk, opencode"
+          test -f dist/engine/opencode-v2/engine.js
+          echo "Engines compiladas: cursor-sdk, opencode, opencode-v2"
 
 
 
@@ -68,6 +69,8 @@ jobs:
           cp AGENTS.md .release-tmp/AGENTS.md 2>/dev/null || true
           cp run.sh .release-tmp/run.sh
           chmod +x .release-tmp/run.sh
+          mkdir -p .release-tmp/.github/workflows
+          cp .github/workflows/review-remote.yml .release-tmp/.github/workflows/review-remote.yml
 
           echo "node_modules/" > .release-tmp/.gitignore
           echo ".release-tmp/" >> .release-tmp/.gitignore

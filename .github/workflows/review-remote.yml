@@ -67,6 +67,70 @@ on:
         description: Limite máximo em bytes do diff embutido no prompt (vazio = default 100000)
         type: string
         default: ''
+      variant:
+        description: Model variant / reasoning effort (empty = runner default)
+        type: string
+        default: ''
+      stack:
+        description: Review stack (empty = auto-detect)
+        type: string
+        default: ''
+      custom_prompt:
+        description: Custom prompt file or inline string (stack Custom)
+        type: string
+        default: ''
+      include_patterns:
+        description: Comma-separated include globs (empty = stack default)
+        type: string
+        default: ''
+      extra_exclude_patterns:
+        description: Comma-separated extra exclude globs
+        type: string
+        default: ''
+      max_rounds:
+        description: Maximum fix/review rounds (empty = runner default)
+        type: string
+        default: ''
+      timeout_ms:
+        description: Engine timeout in milliseconds (empty = runner default)
+        type: string
+        default: ''
+      parallel_chunks:
+        description: Parallel chunks count (empty = runner default)
+        type: string
+        default: ''
+      verbose:
+        description: Verbose logging flag value (empty = runner default)
+        type: string
+        default: ''
+      runner_sha256:
+        description: Expected SHA-256 of run.sh (empty = skip verification)
+        type: string
+        default: ''
+      verify_findings:
+        description: Enable the verification pass (empty = runner default)
+        type: string
+        default: ''
+      review_policy_ref:
+        description: Review policy ref mode base/head/none (empty = runner default)
+        type: string
+        default: ''
+      review_level:
+        description: Review level preset quick/standard/deep (empty = runner default)
+        type: string
+        default: ''
+      max_minor:
+        description: Maximum minor findings to publish (empty = runner default)
+        type: string
+        default: ''
+      max_tokens_per_run:
+        description: Token budget per run, 0 = disabled (empty = runner default)
+        type: string
+        default: ''
+      report_path:
+        description: Path of the metadata-only review report JSON (empty = disabled)
+        type: string
+        default: ''
     secrets:
       CURSOR_API_KEY:
         required: false
@@ -96,17 +160,24 @@ jobs:
 
       - name: Validate engine secret
         env:
+          ENGINE_INPUT: ${{ inputs.engine }}
           CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
-          if [ "${{ inputs.engine }}" = "cursor-sdk" ] && [ -z "$CURSOR_API_KEY" ]; then
-            echo "::error::Secret CURSOR_API_KEY é obrigatório para engine cursor-sdk."
-            exit 1
-          fi
-          if [ "${{ inputs.engine }}" = "opencode" ] && [ -z "$OPENCODE_API_KEY" ]; then
-            echo "::error::Secret OPENCODE_API_KEY é obrigatório para engine opencode."
-            exit 1
-          fi
+          case "$ENGINE_INPUT" in
+            cursor|cursor-sdk)
+              if [ -z "$CURSOR_API_KEY" ]; then
+                echo "::error::Secret CURSOR_API_KEY is required for engine $ENGINE_INPUT."
+                exit 1
+              fi
+              ;;
+            opencode|opencode-v2|opencode2|opencode-2)
+              if [ -z "$OPENCODE_API_KEY" ]; then
+                echo "::error::Secret OPENCODE_API_KEY is required for engine $ENGINE_INPUT (opencode, opencode-v2, opencode2, opencode-2)."
+                exit 1
+              fi
+              ;;
+          esac
 
       - name: Run code reviewer
         env:
@@ -116,8 +187,24 @@ jobs:
           AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: ${{ inputs.diff_max_bytes }}
           AGENTIC_CODE_REVIEWERS_REPO_URL: https://github.com/${{ inputs.runner_repository }}.git
           AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH: ${{ inputs.runner_ref }}
-          CURSOR_API_KEY: ${{ inputs.engine == 'cursor-sdk' && secrets.CURSOR_API_KEY || '' }}
-          OPENCODE_API_KEY: ${{ inputs.engine == 'opencode' && secrets.OPENCODE_API_KEY || '' }}
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          VARIANT: ${{ inputs.variant }}
+          STACK: ${{ inputs.stack }}
+          CUSTOM_PROMPT: ${{ inputs.custom_prompt }}
+          INCLUDE_PATTERNS: ${{ inputs.include_patterns }}
+          EXTRA_EXCLUDE_PATTERNS: ${{ inputs.extra_exclude_patterns }}
+          MAX_ROUNDS: ${{ inputs.max_rounds }}
+          TIMEOUT_MS: ${{ inputs.timeout_ms }}
+          PARALLEL_CHUNKS: ${{ inputs.parallel_chunks }}
+          VERBOSE: ${{ inputs.verbose }}
+          RUNNER_SHA256: ${{ inputs.runner_sha256 }}
+          VERIFY_FINDINGS: ${{ inputs.verify_findings }}
+          REVIEW_POLICY_REF: ${{ inputs.review_policy_ref }}
+          REVIEW_LEVEL: ${{ inputs.review_level }}
+          MAX_MINOR: ${{ inputs.max_minor }}
+          MAX_TOKENS_PER_RUN: ${{ inputs.max_tokens_per_run }}
+          REPORT_PATH: ${{ inputs.report_path }}
           PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
           SOURCE_BRANCH: ${{ inputs.source_branch || github.head_ref }}
           TARGET_BRANCH: ${{ inputs.target_branch || github.event.pull_request.base.ref || 'main' }}
@@ -129,11 +216,34 @@ jobs:
             MODEL_ARGS=(--model "$RUNNER_MODEL")
           fi
 
-          curl -fsSL "$RUNNER_SCRIPT_URL" | bash -s -- \
+          EXTRA_ARGS=()
+          if [ "$VARIANT" != '' ]; then EXTRA_ARGS+=(--variant "$VARIANT"); fi
+          if [ "$STACK" != '' ]; then EXTRA_ARGS+=(--stack "$STACK"); fi
+          if [ "$CUSTOM_PROMPT" != '' ]; then EXTRA_ARGS+=(--custom-prompt "$CUSTOM_PROMPT"); fi
+          if [ "$INCLUDE_PATTERNS" != '' ]; then EXTRA_ARGS+=(--include-patterns "$INCLUDE_PATTERNS"); fi
+          if [ "$EXTRA_EXCLUDE_PATTERNS" != '' ]; then export AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS="$EXTRA_EXCLUDE_PATTERNS"; fi
+          if [ "$MAX_ROUNDS" != '' ]; then EXTRA_ARGS+=(--max-rounds "$MAX_ROUNDS"); fi
+          if [ "$TIMEOUT_MS" != '' ]; then EXTRA_ARGS+=(--timeout-ms "$TIMEOUT_MS"); fi
+          if [ "$PARALLEL_CHUNKS" != '' ]; then export AGENTIC_CODE_REVIEWERS_PARALLEL_CHUNKS="$PARALLEL_CHUNKS"; fi
+          if [ "$VERBOSE" != '' ]; then export AGENTIC_CODE_REVIEWERS_VERBOSE="$VERBOSE"; fi
+          if [ "$VERIFY_FINDINGS" != '' ]; then EXTRA_ARGS+=("--verify-findings=$VERIFY_FINDINGS"); fi
+          if [ "$REVIEW_POLICY_REF" != '' ]; then EXTRA_ARGS+=(--review-policy-ref "$REVIEW_POLICY_REF"); fi
+          if [ "$REVIEW_LEVEL" != '' ]; then EXTRA_ARGS+=(--review-level "$REVIEW_LEVEL"); fi
+          if [ "$MAX_MINOR" != '' ]; then EXTRA_ARGS+=(--max-minor "$MAX_MINOR"); fi
+          if [ "$MAX_TOKENS_PER_RUN" != '' ]; then EXTRA_ARGS+=(--max-tokens-per-run "$MAX_TOKENS_PER_RUN"); fi
+          if [ "$REPORT_PATH" != '' ]; then EXTRA_ARGS+=(--report-path "$REPORT_PATH"); fi
+
+          RUNNER_SCRIPT="$(mktemp)"
+          curl -fsSL -o "$RUNNER_SCRIPT" "$RUNNER_SCRIPT_URL"
+          if [ "$RUNNER_SHA256" != '' ]; then
+            printf '%s  %s\n' "$RUNNER_SHA256" "$RUNNER_SCRIPT" | sha256sum -c -
+          fi
+
+          bash "$RUNNER_SCRIPT" \
             --engine "$AGENTIC_CODE_REVIEWERS_ENGINE" \
             "${MODEL_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}" \
             --gh \
             --pr-id "$PR_NUMBER" \
             --source-branch "$SOURCE_BRANCH" \
             --target-branch "$TARGET_BRANCH"
-        continue-on-error: true
