@@ -113,7 +113,7 @@ jobs:
 # ═════════════════════════════════════════════════════════════════════════
 # File 2: auto-fix.yml
 # Triggers via workflow_run after any code review completes.
-# Reads open threads, applies fixes, commits, builds, resolves threads, pushes.
+# Reads open threads, applies fixes, commits, builds, pushes, resolves threads.
 # ═════════════════════════════════════════════════════════════════════════
 
 name: Agentic Auto Fix

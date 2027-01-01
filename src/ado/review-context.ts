@@ -1,6 +1,7 @@
 import { AdoClient } from './client.js';
 import { canonicalFilePath, normalizeFilePath, stripHtml } from './utils.js';
 import {
+  AUTO_FIX_REPLY_ONLY_MARKER,
   commentBodyHasResolutionReply,
   parseFindingMetaMarker,
   RESOLUTION_MARKER,
@@ -39,6 +40,76 @@ export function getThreadDescription(content: string, botTag: string): string {
   let description = content.replace(/<details>[\s\S]*?<\/details>/gi, '');
   description = stripAgenticBotTags(description);
   return description;
+}
+
+type ThreadCommentLike = { content: string; isDeleted?: boolean; commentType?: number };
+
+/** Visible text comment: not deleted and text-typed (type 1; omitted type defaults to text, as on GitHub). */
+function isVisibleTextComment(comment: ThreadCommentLike): boolean {
+  return !comment.isDeleted && (comment.commentType ?? 1) === 1;
+}
+
+/**
+ * True when the thread carries a bot reply-only reply (spec 00008) with no
+ * newer non-bot comment after it; a newer human comment re-enables evaluation.
+ * The root is the first visible text comment (same predicate as
+ * `getFirstVisibleComment`), so leading system/deleted comments cannot make a
+ * root that merely quotes the marker count as a reply-only reply, and trailing
+ * non-text comments cannot reset the already-replied state.
+ */
+export function hasAutoFixReplyOnlyComment(
+  comments: ReadonlyArray<ThreadCommentLike>,
+  _botTag: string,
+): boolean {
+  const rootIndex = comments.findIndex(isVisibleTextComment);
+  if (rootIndex < 0) return false;
+  let markerIndex = -1;
+  comments.forEach((comment, index) => {
+    if (
+      index > rootIndex &&
+      isVisibleTextComment(comment) &&
+      comment.content?.includes(AUTO_FIX_REPLY_ONLY_MARKER) &&
+      isAgenticReviewerComment(comment.content)
+    ) {
+      markerIndex = index;
+    }
+  });
+  if (markerIndex < 0) return false;
+  return !comments
+    .slice(markerIndex + 1)
+    .some(
+      (comment) =>
+        isVisibleTextComment(comment) &&
+        Boolean(comment.content?.trim()) &&
+        !isAgenticReviewerComment(comment.content),
+    );
+}
+
+/**
+ * Visible text comments after the root (first visible text comment), trimmed
+ * and non-empty — e.g. a human follow-up that re-enables evaluation of a
+ * reply-only thread and must reach the auto-fix prompt.
+ */
+export function getFollowUpComments(comments: ReadonlyArray<ThreadCommentLike>): string[] {
+  const rootIndex = comments.findIndex(isVisibleTextComment);
+  if (rootIndex < 0) return [];
+  return comments
+    .slice(rootIndex + 1)
+    .filter(isVisibleTextComment)
+    .map((comment) => comment.content?.trim() ?? '')
+    .filter(Boolean);
+}
+
+/** Root description plus follow-up comments, so re-evaluation sees the whole conversation. */
+export function getThreadDescriptionWithFollowUps(
+  comments: ReadonlyArray<ThreadCommentLike>,
+  botTag: string,
+): string {
+  const root = comments.find(isVisibleTextComment);
+  if (!root) return '';
+  const base = getThreadDescription(root.content, botTag);
+  const followUps = getFollowUpComments(comments);
+  return followUps.length > 0 ? [base, ...followUps].join('\n\n') : base;
 }
 
 function getFirstVisibleComment(thread: AdoThread) {
@@ -175,9 +246,10 @@ export async function getPullRequestReviewContext(
           lineNumber,
           status: threadStatus,
           summary,
-          description: getThreadDescription(rootComment.content, botTag),
+          description: getThreadDescriptionWithFollowUps(thread.comments, botTag),
           botCommentId: rootComment.id,
           hasResolutionReply,
+          hasAutoFixReplyOnly: hasAutoFixReplyOnlyComment(thread.comments, botTag),
           origin: meta?.origin ?? 'introduced',
           kind: meta?.kind ?? 'important',
           severity: meta?.severity,

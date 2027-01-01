@@ -604,7 +604,7 @@ Some models (especially with large diffs) finish a turn with **reasoning-only** 
 
 ### Does the reviewer fix code automatically?
 
-**Answer:** The **standard review** (`npm run review`) is **read-only**. Automatic fixing exists in the **`--auto-fix`** mode (`AGENTIC_CODE_REVIEWERS_AUTO_FIX=true`) or in the [`auto-fix.yml`](../.github/workflows/auto-fix.yml) pipeline: per-file sub-agents apply replacements, local commit, **validation build**, thread resolution and push.
+**Answer:** The **standard review** (`npm run review`) is **read-only**. Automatic fixing exists in the **`--auto-fix`** mode (`AGENTIC_CODE_REVIEWERS_AUTO_FIX=true`) or in the [`auto-fix.yml`](../.github/workflows/auto-fix.yml) pipeline: per-file sub-agents apply replacements, local commit, **validation build**, push, and thread resolution.
 
 *Evidence:* `src/index.ts` (`config.autoFix`); `src/orchestrator/autofix-runner.ts`; [`auto-fix.md`](auto-fix.md).
 

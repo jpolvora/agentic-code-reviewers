@@ -12,6 +12,7 @@ import {
 } from '../src/ado/post-comments.js';
 import { reviewDedupKey } from '../src/ado/utils.js';
 import {
+  AUTO_FIX_REPLY_ONLY_MARKER,
   commentBodyHasResolutionReply,
   LEGACY_RESOLUTION_MARKER,
   OUT_OF_DIFF_FALLBACK_MARKER,
@@ -599,6 +600,40 @@ describe('Out-of-diff fallback marker — parsing and dedup seeding', () => {
     assert.equal(context.pendingThreads[0].threadId, 'T1');
     assert.equal(context.pendingThreads[0].isBot, true);
     assert.equal(context.existingKeys.get(reviewDedupKey('src/old.cs', 4)), true);
+  });
+
+  it('carries human follow-up comments in the thread description for auto-fix re-evaluation (spec 00008 CR-001)', async () => {
+    const provider = new GithubProvider();
+    await provider.initialize(
+      { organization: 'test-org', repositoryName: 'test-repo', pullRequestId: 23, adoAccessToken: 'fake-token' } as any,
+      { info: mock.fn(), error: mock.fn(), warn: mock.fn(), section: mock.fn() } as any,
+    );
+    (provider as any).client.fetchPullRequestContextData = async () => ({
+      headRefOid: 'abc123',
+      reviewThreads: [
+        {
+          id: 'PRRT_1',
+          isResolved: false,
+          path: 'src/foo.ts',
+          line: 7,
+          comments: [
+            { databaseId: 601, body: `${BOT}\nPlease redesign the public API.`, author: { login: 'bot' } },
+            {
+              databaseId: 602,
+              body: `${BOT}\n\n${AUTO_FIX_REPLY_ONLY_MARKER}\n\nDesign-level request.`,
+              author: { login: 'bot' },
+            },
+            { databaseId: 603, body: 'HUMAN_ANSWER_TOKEN: use approach A.', author: { login: 'human' } },
+          ],
+        },
+      ],
+      prComments: [],
+    });
+
+    const context = await provider.getPullRequestReviewContext(BOT, () => {});
+    assert.equal(context.fileReviewThreads.length, 1);
+    assert.ok(context.fileReviewThreads[0].description.includes('HUMAN_ANSWER_TOKEN: use approach A.'));
+    assert.equal(context.fileReviewThreads[0].hasAutoFixReplyOnly, false);
   });
 });
 

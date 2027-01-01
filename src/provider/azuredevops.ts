@@ -11,6 +11,7 @@ import {
 } from '../ado/post-comments.js';
 import { parseRoundStateFromThreads, persistRoundState } from '../ado/round-state.js';
 import { emitPipelineReviewOutput } from '../ado/pipeline-logging.js';
+import { AUTO_FIX_REPLY_ONLY_MARKER } from '../git/markers.js';
 import type { SafeOutputOptions } from '../ado/safe-outputs.js';
 import type { RunSummaryContext } from '../ado/gate.js';
 import type { PlatformProvider } from './types.js';
@@ -65,6 +66,33 @@ export class AdoProvider implements PlatformProvider {
       resolvedItems,
       log,
     );
+  }
+
+  async replyToThread(
+    botTag: string,
+    thread: ActiveThreadInfo,
+    replyBody: string,
+    log: (msg: string) => void,
+  ): Promise<boolean> {
+    const markedBody = replyBody.includes(AUTO_FIX_REPLY_ONLY_MARKER)
+      ? replyBody
+      : `${AUTO_FIX_REPLY_ONLY_MARKER}\n\n${replyBody}`;
+    const content = [botTag, '', markedBody].join('\n');
+    try {
+      await this.ado.post(
+        `/pullRequests/${this.config.pullRequestId}/threads/${thread.threadId}/comments?api-version=7.1`,
+        {
+          content,
+          parentCommentId: thread.botCommentId,
+          commentType: 1,
+        },
+      );
+      log(`Posted reply-only comment on thread ${thread.threadId} (thread left unresolved).`);
+      return true;
+    } catch (error) {
+      log(`Error: failed to post reply-only comment on thread ${thread.threadId}: ${String(error)}`);
+      return false;
+    }
   }
 
   async setPullRequestComments(

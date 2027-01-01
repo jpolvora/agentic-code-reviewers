@@ -19,7 +19,7 @@ Central repository index tracking specification lifecycle states, metadata, and 
 | 00005 | 00005-base-ref-review-md-review-policy | Base-ref REVIEW.md review policy | completed | high | github | 2027-01-01 | PASS | - |
 | 00006 | 00006-finding-origin-and-kind-counting-rules | Finding origin and kind counting rules | completed | mid | github | 2027-01-01 | PASS | - |
 | 00007 | 00007-review-level-presets-and-cost-guardrails | Review level presets and cost guardrails | completed | mid | github | 2027-01-01 | PASS | - |
-| 00008 | 00008-steward-scoped-auto-fix-outcomes | Steward-scoped auto-fix outcomes | pending | mid | github | 2027-01-01 | PASS | - |
+| 00008 | 00008-steward-scoped-auto-fix-outcomes | Steward-scoped auto-fix outcomes | completed | mid | github | 2027-01-01 | PASS | - |
 | 00009 | 00009-machine-readable-review-report-artifact | Machine-readable review report artifact | completed | high | github | 2027-01-01 | PASS | - |
 | 00010 | 00010-reusable-consumer-review-workflow-and-ci | Reusable consumer review workflow and CI parity | completed | high | github | 2027-01-01 | PASS | - |
 | 00011 | 00011-large-pr-diff-packing-and-ci-tool-observ | Large-PR diff packing and CI tool observability | completed | high | github | 2027-01-01 | PASS | - |

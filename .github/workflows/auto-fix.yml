@@ -137,7 +137,7 @@ jobs:
           LOCAL=$(git rev-parse HEAD)
           REMOTE=$(git rev-parse "origin/$BRANCH")
           if [ "${{ steps.autofix-cursor.outcome }}" = "failure" ]; then
-            echo "::warning::cursor-sdk falhou (build ou resolução incompleta). Descartando commits locais e resetando para origin/$BRANCH."
+            echo "::warning::cursor-sdk falhou (build, push ou resolução incompleta). Descartando commits locais e resetando para origin/$BRANCH."
             git reset --hard "origin/$BRANCH"
           elif [ "$LOCAL" = "$REMOTE" ]; then
             echo "Workspace já sincronizado com origin/$BRANCH."

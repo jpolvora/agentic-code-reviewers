@@ -54,7 +54,7 @@ export function isLocalAheadOfRemote(repoRoot: string): boolean {
   }
 }
 
-/** Stage + commit local; não faz push (gate cooperativo: push após resolução de threads). */
+/** Stage + commit local; não faz push (gate cooperativo: push antes da resolução de threads). */
 export async function commitAutoFixChanges(
   config: ReviewerConfig,
   logger: Logger,
@@ -96,7 +96,7 @@ export async function commitAutoFixChanges(
   }
 }
 
-/** Push após resolução bem-sucedida das threads (contrato COOPERATIVE_FIX.md). */
+/** Push antes da resolução das threads; só prossegue após push bem-sucedido (contrato COOPERATIVE_FIX.md). */
 export async function pushAutoFixChanges(config: ReviewerConfig, logger: Logger): Promise<boolean> {
   if (config.dryRun) {
     logger.info('[dry-run] Simulando push das alterações.');

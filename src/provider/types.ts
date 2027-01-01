@@ -41,6 +41,18 @@ export interface PlatformProvider {
     log: (msg: string) => void,
   ): Promise<number>;
 
+  /**
+   * Posts a reply-only comment on a thread tagged with
+   * `AUTO_FIX_REPLY_ONLY_MARKER` without resolving/closing the thread
+   * (spec 00008 AC4/AC5).
+   */
+  replyToThread(
+    botTag: string,
+    thread: ActiveThreadInfo,
+    replyBody: string,
+    log: (msg: string) => void,
+  ): Promise<boolean>;
+
   setPullRequestComments(
     botTag: string,
     reviewsJson: string,
