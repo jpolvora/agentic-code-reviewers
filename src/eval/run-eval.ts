@@ -13,8 +13,15 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { scoreCorpus, type CorpusScore, type EvalManifest, type EvalScenario } from './score.js';
-import { getStackConfig } from '../config.js';
+import {
+  scoreCorpus,
+  type CorpusScore,
+  type EvalCapture,
+  type EvalManifest,
+  type EvalScenario,
+  type EvalTokenMetrics,
+} from './score.js';
+import { getReviewLevelPreset, getStackConfig, resolveScoreMinForReviewLevel } from '../config.js';
 
 const FORBIDDEN_FILES = new Set(['manifest.json', 'SEED-ISSUES.md', 'expected-scenarios.json']);
 
@@ -31,13 +38,28 @@ export interface ReviewRunnerContext {
 
 export type ReviewRunner = (
   context: ReviewRunnerContext,
-) => Promise<{ output: string } | string | { text?: string; fullText?: string }>;
+) => Promise<
+  | { output: string }
+  | string
+  | {
+      text?: string;
+      fullText?: string;
+      output?: string;
+      metrics?: Record<string, number>;
+      tokens?: Partial<EvalTokenMetrics> | number;
+      tokenUsage?: Partial<EvalTokenMetrics>;
+      usage?: Partial<EvalTokenMetrics>;
+      wallTimeMs?: number;
+      durationMs?: number;
+    }
+>;
 
 export interface EvalConfigurationInput {
   engine?: string;
   model?: string;
   variant?: string;
   reviewLevel?: string;
+  scoreMin?: number;
   promptHash?: string;
   policyHash?: string;
 }
@@ -46,7 +68,7 @@ export interface RunEvalOptions extends EvalConfigurationInput {
   cwd?: string;
   output?: string;
   outputText?: string;
-  captures?: Record<string, string> | Map<string, string>;
+  captures?: Record<string, EvalCapture> | Map<string, EvalCapture>;
   manifestPath?: string;
   manifest?: EvalManifest;
   live?: boolean;
@@ -57,13 +79,32 @@ export interface RunEvalOptions extends EvalConfigurationInput {
   configurations?: EvalConfigurationInput[];
 }
 
+export interface EvalScenarioRunMetrics {
+  scenarioId: string;
+  engine: string;
+  model: string;
+  variant: string;
+  reviewLevel: string;
+  scoreMin: number;
+  wallTimeMs: number;
+  durationMs: number;
+  tokens: EvalTokenMetrics;
+  metrics: Record<string, number>;
+}
+
 export interface EvalConfigurationReport extends CorpusScore {
   engine: string;
   model: string;
   variant: string;
   reviewLevel: string;
+  scoreMin: number;
   promptHash: string;
   policyHash?: string;
+  tokens: EvalTokenMetrics;
+  metrics: Record<string, number>;
+  wallTimeMs: number;
+  totalWallTimeMs: number;
+  scenarios: EvalScenarioRunMetrics[];
   byClass: CorpusScore['byClass'];
   classes: CorpusScore['byClass'];
   perClass: CorpusScore['byClass'];
@@ -74,8 +115,15 @@ export interface EvalReport extends CorpusScore {
   model: string;
   variant: string;
   reviewLevel: string;
+  scoreMin: number;
   promptHash: string;
   policyHash?: string;
+  tokens: EvalTokenMetrics;
+  metrics: Record<string, number>;
+  wallTimeMs: number;
+  totalWallTimeMs: number;
+  scenarios: EvalScenarioRunMetrics[];
+  summaryTable: string;
   configurations: EvalConfigurationReport[];
   byClass: CorpusScore['byClass'];
   classes: CorpusScore['byClass'];
@@ -84,6 +132,49 @@ export interface EvalReport extends CorpusScore {
 }
 
 const EVAL_CLASSES = new Set(['introduced-bug', 'false-positive-bait', 'pre-existing', 'minor', 'clean']);
+
+function validateManifestFiles(files: unknown, field: string, scenarioId: string, source: string): void {
+  const seenPaths = new Set<string>();
+  for (const entry of files as unknown[]) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entries must be objects declaring path and content`,
+      );
+    }
+    const { path, content } = entry as { path?: unknown; content?: unknown };
+    if (typeof path !== 'string' || !path.trim()) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry must declare a non-empty string path`,
+      );
+    }
+    if (typeof content !== 'string') {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry ${path} must declare string content`,
+      );
+    }
+    if (
+      isAbsolute(path) ||
+      /^[A-Za-z]:[\\/]/.test(path) ||
+      path.startsWith('\\\\') ||
+      path.split(/[\\/]/).includes('..')
+    ) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry path must be a safe relative path: ${path}`,
+      );
+    }
+    if (FORBIDDEN_FILES.has(basename(path))) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry must not materialize answer-key file: ${path}`,
+      );
+    }
+    if (seenPaths.has(path)) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} declares duplicate path ${path}`,
+      );
+    }
+    seenPaths.add(path);
+  }
+}
 
 export function validateEvalManifest(manifest: EvalManifest, source: string): void {
   if (
@@ -133,12 +224,27 @@ export function validateEvalManifest(manifest: EvalManifest, source: string): vo
     if (!Array.isArray(scenario.headFiles) || scenario.headFiles.length === 0) {
       throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare headFiles`);
     }
+    validateManifestFiles(scenario.baseFiles, 'baseFiles', scenario.id, source);
+    validateManifestFiles(scenario.headFiles, 'headFiles', scenario.id, source);
+    if (scenario.reviewPolicy !== undefined && typeof scenario.reviewPolicy !== 'string') {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenario.id} reviewPolicy must be a string`,
+      );
+    }
+    if (
+      scenario.lineTolerance !== undefined &&
+      (!Number.isInteger(scenario.lineTolerance) || (scenario.lineTolerance as number) < 0)
+    ) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenario.id} lineTolerance must be a non-negative integer`,
+      );
+    }
     if (!Array.isArray(scenario.expectations) || scenario.expectations.length === 0) {
       throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare expectations`);
     }
     for (const expectation of scenario.expectations) {
       const lineTolerance = expectation.lineTolerance ?? scenario.lineTolerance;
-      if (!expectation.file || typeof lineTolerance !== 'number' || !Number.isInteger(lineTolerance) || lineTolerance < 0) {
+      if (typeof expectation.file !== 'string' || !expectation.file.trim() || typeof lineTolerance !== 'number' || !Number.isInteger(lineTolerance) || lineTolerance < 0) {
         throw new Error(
           `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare file and non-negative integer lineTolerance`,
         );
@@ -202,6 +308,116 @@ function assertSafeTargetPath(tempDir: string, relativePath: string): string {
   return destination;
 }
 
+function splitDiffLines(content: string): string[] {
+  if (!content) return [];
+  const lines = content.split('\n');
+  if (content.endsWith('\n')) lines.pop();
+  return lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+}
+
+function diffOps(base: string[], head: string[]): Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> {
+  if (base.length * head.length > 250_000) {
+    const ops: Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> = [];
+    const shared = Math.min(base.length, head.length);
+    for (let i = 0; i < shared; i++) {
+      if (base[i] === head[i]) ops.push({ kind: 'equal', line: head[i]! });
+      else {
+        ops.push({ kind: 'delete', line: base[i]! });
+        ops.push({ kind: 'insert', line: head[i]! });
+      }
+    }
+    for (let i = shared; i < base.length; i++) ops.push({ kind: 'delete', line: base[i]! });
+    for (let i = shared; i < head.length; i++) ops.push({ kind: 'insert', line: head[i]! });
+    return ops;
+  }
+  const dp: number[][] = Array.from({ length: base.length + 1 }, () => new Array(head.length + 1).fill(0));
+  for (let i = base.length - 1; i >= 0; i--) {
+    for (let j = head.length - 1; j >= 0; j--) {
+      dp[i]![j] = base[i] === head[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+    }
+  }
+  const ops: Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> = [];
+  let i = 0;
+  let j = 0;
+  while (i < base.length && j < head.length) {
+    if (base[i] === head[j]) {
+      ops.push({ kind: 'equal', line: head[j]! });
+      i++;
+      j++;
+    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
+      ops.push({ kind: 'delete', line: base[i]! });
+      i++;
+    } else {
+      ops.push({ kind: 'insert', line: head[j]! });
+      j++;
+    }
+  }
+  while (i < base.length) ops.push({ kind: 'delete', line: base[i++]! });
+  while (j < head.length) ops.push({ kind: 'insert', line: head[j++]! });
+  return ops;
+}
+
+/** Unified diff reconstructed from a scenario's baseFiles/headFiles (same shape as `git diff HEAD~1 HEAD` in live mode). */
+export function buildScenarioDiffText(scenario: EvalScenario): string {
+  const toMap = (files: unknown): Map<string, string> => {
+    const map = new Map<string, string>();
+    if (!Array.isArray(files)) return map;
+    for (const entry of files) {
+      const normalized = normalizeManifestFile(entry);
+      if (normalized.path) map.set(normalized.path, normalized.content);
+    }
+    return map;
+  };
+  const base = toMap(scenario.baseFiles);
+  const head = toMap(scenario.headFiles);
+  const paths = [...new Set([...base.keys(), ...head.keys()])].sort();
+  const chunks: string[] = [];
+  for (const filePath of paths) {
+    const baseContent = base.get(filePath);
+    const headContent = head.get(filePath);
+    if (baseContent === headContent) continue;
+    const baseLines = baseContent === undefined ? [] : splitDiffLines(baseContent);
+    const headLines = headContent === undefined ? [] : splitDiffLines(headContent);
+    const ops = diffOps(baseLines, headLines);
+    chunks.push(`diff --git a/${filePath} b/${filePath}`);
+    chunks.push(baseContent === undefined ? '--- /dev/null' : `--- a/${filePath}`);
+    chunks.push(headContent === undefined ? '+++ /dev/null' : `+++ b/${filePath}`);
+    chunks.push(
+      `@@ -${baseLines.length ? 1 : 0},${baseLines.length} +${headLines.length ? 1 : 0},${headLines.length} @@`,
+    );
+    for (const op of ops) {
+      chunks.push(op.kind === 'equal' ? ` ${op.line}` : op.kind === 'delete' ? `-${op.line}` : `+${op.line}`);
+    }
+  }
+  return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
+}
+
+function withScenarioDiff(scenario: EvalScenario, capture: EvalCapture): Exclude<EvalCapture, undefined> {
+  const reconstructed = buildScenarioDiffText(scenario);
+  if (typeof capture === 'string' || capture === undefined) {
+    return { output: capture ?? '', diffText: reconstructed };
+  }
+  const supplied = capture.diffText ?? capture.diff;
+  return { ...capture, diffText: supplied !== undefined && supplied !== '' ? supplied : reconstructed };
+}
+
+function parseCaptureJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      ('output' in parsed || 'text' in parsed || 'content' in parsed || 'fullText' in parsed)
+    ) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Plain-text capture.
+  }
+  return null;
+}
+
 function writeScenarioFiles(tempDir: string, files: unknown, scenario: EvalScenario): void {
   const entries = Array.isArray(files) ? files.map(normalizeManifestFile) : [];
   for (const entry of entries) {
@@ -241,6 +457,136 @@ function materializeScenario(tempDir: string, scenario: EvalScenario): void {
   git(tempDir, ['commit', '-q', '--allow-empty', '-m', 'head']);
 }
 
+/** Host env knobs that would alter the live review without appearing in the recorded configuration. */
+const SANITIZED_LIVE_ENV = [
+  'ENGINE',
+  'MODEL',
+  'VARIANT',
+  'SCORE_MIN',
+  'REVIEW_LEVEL',
+  'INCLUDE_PATTERNS',
+  'EXTRA_EXCLUDE_PATTERNS',
+  'STACK',
+  'CUSTOM_PROMPT',
+  'PROMPT_MODULES',
+  'OPENCODE_URL',
+  'OPENCODE_AGENT',
+  'TARGET_BRANCH',
+  'SAFE_OUTPUTS',
+  'REQUIRE_DIFF_LINE',
+  'PROTECTED_PATTERNS',
+  'MAX_COMMENT_CHARS',
+  'DIFF_MAX_BYTES',
+  'MAX_DIFF_BYTES',
+  'TIMEOUT_MS',
+  'MAX_ROUNDS',
+  'MAX_TOKENS_PER_RUN',
+  'REVIEW_SELF',
+  'SEED_TEST',
+  'INCLUDE_UNCOMMITTED',
+  'REPORT_PATH',
+  'REVIEW_POLICY_REF',
+] as const;
+
+function sanitizedLiveEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const suffix of SANITIZED_LIVE_ENV) {
+    delete env[`AGENTIC_CODE_REVIEWERS_${suffix}`];
+  }
+  return env;
+}
+
+export const EMPTY_TOKEN_METRICS: EvalTokenMetrics = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  totalTokens: 0,
+};
+
+function num(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function tokenMetricsFromRecord(record: Record<string, unknown>): EvalTokenMetrics {
+  const inputTokens =
+    num(record.inputTokens) || num(record.input_tokens) || num(record.input) || num(record.promptTokens) || num(record.prompt_tokens);
+  const outputTokens =
+    num(record.outputTokens) || num(record.output_tokens) || num(record.output) || num(record.completionTokens) || num(record.completion_tokens);
+  const cacheReadTokens = num(record.cacheReadTokens) || num(record.cache_read_tokens) || num(record.cacheRead) || num(record.cache_read);
+  const cacheWriteTokens = num(record.cacheWriteTokens) || num(record.cache_write_tokens) || num(record.cacheWrite) || num(record.cache_write);
+  const explicitTotal = num(record.totalTokens) || num(record.total_tokens) || num(record.total);
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalTokens: explicitTotal || inputTokens + outputTokens,
+  };
+}
+
+function isZeroTokens(tokens: EvalTokenMetrics): boolean {
+  return tokens.totalTokens === 0 && tokens.inputTokens === 0 && tokens.outputTokens === 0;
+}
+
+function parseTokenLinesFromOutput(output: string): EvalTokenMetrics {
+  const read = (label: string): number => {
+    const match = new RegExp(`${label}:\\s*([0-9][0-9.,]*)`).exec(output);
+    if (!match) return 0;
+    return Number.parseInt(match[1]!.replace(/[.,]/g, ''), 10) || 0;
+  };
+  const inputTokens = read('Tokens input');
+  const outputTokens = read('Tokens output');
+  const explicitTotal = read('Tokens total');
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: read('Cache read'),
+    cacheWriteTokens: read('Cache write'),
+    totalTokens: explicitTotal || inputTokens + outputTokens,
+  };
+}
+
+function extractRunnerTokens(result: unknown, output: string): EvalTokenMetrics {
+  if (result && typeof result === 'object') {
+    const record = result as Record<string, unknown>;
+    for (const key of ['metrics', 'tokens', 'tokenUsage', 'usage'] as const) {
+      const value = record[key];
+      if (typeof value === 'number' && value > 0) {
+        return { ...EMPTY_TOKEN_METRICS, totalTokens: value };
+      }
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const tokens = tokenMetricsFromRecord(value as Record<string, unknown>);
+        if (!isZeroTokens(tokens)) return tokens;
+      }
+    }
+  }
+  return parseTokenLinesFromOutput(output);
+}
+
+function aggregateTokens(runs: EvalScenarioRunMetrics[]): EvalTokenMetrics {
+  const total: EvalTokenMetrics = { ...EMPTY_TOKEN_METRICS };
+  for (const run of runs) {
+    total.inputTokens += run.tokens.inputTokens;
+    total.outputTokens += run.tokens.outputTokens;
+    total.cacheReadTokens += run.tokens.cacheReadTokens;
+    total.cacheWriteTokens += run.tokens.cacheWriteTokens;
+    total.totalTokens += run.tokens.totalTokens;
+  }
+  return total;
+}
+
+function metricsRecordFromTokens(tokens: EvalTokenMetrics): Record<string, number> {
+  const metrics: Record<string, number> = {
+    input_tokens: tokens.inputTokens,
+    output_tokens: tokens.outputTokens,
+    total_tokens: tokens.totalTokens,
+  };
+  if (tokens.cacheReadTokens > 0) metrics.cache_read_tokens = tokens.cacheReadTokens;
+  if (tokens.cacheWriteTokens > 0) metrics.cache_write_tokens = tokens.cacheWriteTokens;
+  return metrics;
+}
+
 async function defaultReviewRunner(context: ReviewRunnerContext & { hostCwd: string }): Promise<{ output: string }> {
   const tsxBin = join(context.hostCwd, 'node_modules/.bin/tsx');
   const entry = join(context.hostCwd, 'src/index.ts');
@@ -251,7 +597,7 @@ async function defaultReviewRunner(context: ReviewRunnerContext & { hostCwd: str
     cwd: context.cwd,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
-    env: { ...process.env },
+    env: sanitizedLiveEnv(),
   });
   return { output };
 }
@@ -260,24 +606,47 @@ function readOfflineCaptures(
   options: RunEvalOptions,
   hostCwd: string,
   manifest: EvalManifest,
-): Record<string, string> {
-  if (options.captures instanceof Map) return Object.fromEntries(options.captures);
-  if (options.captures) return { ...options.captures };
+): Record<string, Exclude<EvalCapture, undefined>> {
+  const byId = new Map(manifest.scenarios.map((s) => [s.id, s]));
+  const normalize = (scenarioId: string, capture: EvalCapture): Exclude<EvalCapture, undefined> => {
+    const scenario = byId.get(scenarioId);
+    return scenario ? withScenarioDiff(scenario, capture) : typeof capture === 'string' || capture === undefined ? { output: capture ?? '' } : capture;
+  };
+  if (options.captures instanceof Map) {
+    return Object.fromEntries(
+      [...options.captures].map(([id, capture]) => [id, normalize(id, capture)]),
+    );
+  }
+  if (options.captures) {
+    return Object.fromEntries(
+      Object.entries(options.captures).map(([id, capture]) => [id, normalize(id, capture)]),
+    );
+  }
   if (options.outputText) {
-    return Object.fromEntries(manifest.scenarios.map((s) => [s.id, options.outputText as string]));
+    const parsed = parseCaptureJsonObject(options.outputText);
+    return Object.fromEntries(
+      manifest.scenarios.map((s) => [s.id, withScenarioDiff(s, parsed ? (parsed as EvalCapture) : options.outputText)]),
+    );
   }
   if (!options.output) return {};
   const outputPath = isAbsolute(options.output) ? options.output : resolve(hostCwd, options.output);
   if (!existsSync(outputPath)) throw new Error(`Eval capture not found: ${outputPath}`);
   if (!statSync(outputPath).isDirectory()) {
     const text = readFileSync(outputPath, 'utf8');
-    return Object.fromEntries(manifest.scenarios.map((s) => [s.id, text]));
+    const parsed = parseCaptureJsonObject(text);
+    return Object.fromEntries(
+      manifest.scenarios.map((s) => [s.id, withScenarioDiff(s, parsed ? (parsed as EvalCapture) : text)]),
+    );
   }
-  const captures: Record<string, string> = {};
+  const captures: Record<string, Exclude<EvalCapture, undefined>> = {};
   for (const entry of readdirSync(outputPath).sort()) {
     const scenarioId = entry.slice(0, entry.length - extname(entry).length);
     const fullPath = join(outputPath, entry);
-    if (statSync(fullPath).isFile()) captures[scenarioId] = readFileSync(fullPath, 'utf8');
+    if (statSync(fullPath).isFile()) {
+      const text = readFileSync(fullPath, 'utf8');
+      const parsed = parseCaptureJsonObject(text);
+      captures[scenarioId] = normalize(scenarioId, parsed ? (parsed as EvalCapture) : text);
+    }
   }
   return captures;
 }
@@ -299,6 +668,7 @@ interface ResolvedEvalConfiguration {
   model: string;
   variant: string;
   reviewLevel: string;
+  scoreMin: number;
   promptHash: string;
   policyHash?: string;
 }
@@ -318,14 +688,23 @@ function resolveConfigurations(options: RunEvalOptions, hostCwd: string): Resolv
     options.configurations && options.configurations.length > 0
       ? options.configurations
       : [options];
-  const configurations: ResolvedEvalConfiguration[] = inputs.map((input) => ({
-    engine: input.engine ?? options.engine ?? 'cursor-sdk',
-    model: input.model ?? options.model ?? '',
-    variant: input.variant ?? options.variant ?? '',
-    reviewLevel: input.reviewLevel ?? options.reviewLevel ?? 'standard',
-    promptHash: input.promptHash ?? options.promptHash ?? promptHash,
-    policyHash: input.policyHash ?? options.policyHash,
-  }));
+  const configurations: ResolvedEvalConfiguration[] = inputs.map((input) => {
+    const reviewLevel = input.reviewLevel ?? options.reviewLevel ?? 'standard';
+    // Fail fast on an unknown level before any scoring/live run (same contract as loadConfig).
+    getReviewLevelPreset(reviewLevel);
+    return {
+      engine: input.engine ?? options.engine ?? 'cursor-sdk',
+      model: input.model ?? options.model ?? '',
+      variant: input.variant ?? options.variant ?? '',
+      reviewLevel,
+      scoreMin: resolveScoreMinForReviewLevel(
+        reviewLevel,
+        input.scoreMin ?? options.scoreMin,
+      ),
+      promptHash: input.promptHash ?? options.promptHash ?? promptHash,
+      policyHash: input.policyHash ?? options.policyHash,
+    };
+  });
   configurations.sort(
     (a, b) =>
       a.engine.localeCompare(b.engine) ||
@@ -341,12 +720,12 @@ function readPerConfigurationCaptures(
   options: RunEvalOptions,
   configurations: ResolvedEvalConfiguration[],
   manifest: EvalManifest,
-): Array<Record<string, string>> {
-  const flat: Record<string, string> | null =
+): Array<Record<string, Exclude<EvalCapture, undefined>>> {
+  const flat: Record<string, EvalCapture> | null =
     options.captures instanceof Map
       ? Object.fromEntries(options.captures)
       : options.captures
-        ? { ...(options.captures as Record<string, string>) }
+        ? { ...options.captures }
         : null;
   if (!flat) {
     throw new Error(
@@ -354,10 +733,10 @@ function readPerConfigurationCaptures(
     );
   }
   return configurations.map((config) => {
-    const perConfiguration: Record<string, string> = {};
+    const perConfiguration: Record<string, Exclude<EvalCapture, undefined>> = {};
     for (const scenario of manifest.scenarios) {
       const key = evalConfigurationCaptureKey(config, scenario.id);
-      if (key in flat) perConfiguration[scenario.id] = flat[key]!;
+      if (key in flat) perConfiguration[scenario.id] = withScenarioDiff(scenario, flat[key]);
     }
     if (Object.keys(perConfiguration).length === 0) {
       throw new Error(
@@ -372,31 +751,71 @@ function cloneScore(score: CorpusScore): CorpusScore {
   return JSON.parse(JSON.stringify(score)) as CorpusScore;
 }
 
+/** Human-readable calibration summary table (one row per measured configuration). */
+export function formatEvalReportSummary(report: EvalReport): string {
+  const lines = [
+    '| engine | model | variant | reviewLevel | scoreMin | precision | recall | posted | missed | falsePositives | totalTokens | wallTimeMs |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|',
+  ];
+  for (const entry of report.configurations) {
+    lines.push(
+      `| ${entry.engine} | ${entry.model} | ${entry.variant} | ${entry.reviewLevel} | ${entry.scoreMin} | ${entry.totals.precision} | ${entry.totals.recall} | ${entry.totals.posted} | ${entry.totals.missed} | ${entry.totals.falsePositives} | ${entry.tokens.totalTokens} | ${entry.wallTimeMs} |`,
+    );
+  }
+  return lines.join('\n');
+}
+
+export const renderEvalSummaryTable = formatEvalReportSummary;
+
 function toReport(
   scores: CorpusScore[],
   mode: 'offline' | 'live',
   configurations: ResolvedEvalConfiguration[],
+  runsByConfiguration: EvalScenarioRunMetrics[][] = [],
 ): EvalReport {
   const entries: EvalConfigurationReport[] = configurations.map((config, index) => {
     const score = cloneScore(scores[index]!);
+    const runs = runsByConfiguration[index] ?? [];
+    const tokens = aggregateTokens(runs);
+    const wallTimeMs = runs.reduce((sum, run) => sum + run.wallTimeMs, 0);
+    const runByScenario = new Map(runs.map((run) => [run.scenarioId, run]));
+    const results = score.results.map((result) => {
+      const run = runByScenario.get(result.scenarioId);
+      return run
+        ? { ...result, tokens: run.tokens, wallTimeMs: run.wallTimeMs }
+        : { ...result, tokens: { ...EMPTY_TOKEN_METRICS }, wallTimeMs: 0 };
+    });
     return {
       ...config,
+      tokens,
+      metrics: metricsRecordFromTokens(tokens),
+      wallTimeMs,
+      totalWallTimeMs: wallTimeMs,
+      scenarios: runs,
       byClass: score.byClass,
       classes: score.byClass,
       perClass: score.byClass,
-      results: score.results,
+      results,
       totals: score.totals,
     };
   });
   const primary = entries[0]!;
   const primaryScore = scores[0]!;
-  return {
+  const report: EvalReport = {
     ...primaryScore,
+    results: primary.results,
     engine: primary.engine,
     model: primary.model,
     variant: primary.variant,
     reviewLevel: primary.reviewLevel,
+    scoreMin: primary.scoreMin,
     promptHash: primary.promptHash,
+    tokens: primary.tokens,
+    metrics: primary.metrics,
+    wallTimeMs: primary.wallTimeMs,
+    totalWallTimeMs: primary.totalWallTimeMs,
+    scenarios: primary.scenarios,
+    summaryTable: '',
     ...(primary.policyHash !== undefined ? { policyHash: primary.policyHash } : {}),
     configurations: entries,
     byClass: primaryScore.byClass,
@@ -404,6 +823,8 @@ function toReport(
     perClass: primaryScore.byClass,
     mode,
   };
+  report.summaryTable = formatEvalReportSummary(report);
+  return report;
 }
 
 function stringArrayField(scenario: EvalScenario, field: string): string[] {
@@ -443,42 +864,56 @@ function buildLiveArgv(
   if (config.model) argv.push('--model', config.model);
   if (config.variant) argv.push('--variant', config.variant);
   if (config.reviewLevel) argv.push('--review-level', config.reviewLevel);
+  argv.push('--score-min', String(config.scoreMin));
   return argv;
 }
 
 export async function runEval(options: RunEvalOptions = {}): Promise<EvalReport> {
   const hostCwd = resolve(options.cwd ?? process.cwd());
   const manifest = loadManifest(options, hostCwd);
-  const scoreOptions = {
-    scoreMin: options.scoreMin ?? 6,
-    safeOutputs: options.safeOutputs ?? true,
-  };
   const configurations = resolveConfigurations(options, hostCwd);
+  const scoreOptionsFor = (config: ResolvedEvalConfiguration) => ({
+    scoreMin: config.scoreMin,
+    safeOutputs: options.safeOutputs ?? true,
+  });
 
   if (!options.live) {
     if (configurations.length > 1) {
       const capturesByConfiguration = readPerConfigurationCaptures(options, configurations, manifest);
       return toReport(
-        configurations.map((_, index) => scoreCorpus(manifest, capturesByConfiguration[index]!, scoreOptions)),
+        configurations.map((config, index) =>
+          scoreCorpus(manifest, capturesByConfiguration[index]!, scoreOptionsFor(config)),
+        ),
         'offline',
         configurations,
       );
     }
     const captures = readOfflineCaptures(options, hostCwd, manifest);
-    return toReport([scoreCorpus(manifest, captures, scoreOptions)], 'offline', configurations);
+    return toReport(
+      [scoreCorpus(manifest, captures, scoreOptionsFor(configurations[0]!))],
+      'offline',
+      configurations,
+    );
   }
 
   const scores: CorpusScore[] = [];
+  const runsByConfiguration: EvalScenarioRunMetrics[][] = [];
   for (const config of configurations) {
     const captures: Record<string, { output: string; diffText: string }> = {};
+    const runs: EvalScenarioRunMetrics[] = [];
     for (const scenario of manifest.scenarios) {
       const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-'));
       try {
         materializeScenario(tempDir, scenario);
-        const argv = buildLiveArgv(tempDir, scenario, config);
+        const baseArgv = buildLiveArgv(tempDir, scenario, config);
+        // The default (subprocess) runner also writes the schema-v1 review report
+        // inside the temp repo so its structured engine metrics can be harvested.
+        const argv = options.reviewRunner ? baseArgv : [...baseArgv, '--report-path', 'acr-eval-report.json'];
+        const startedAt = Date.now();
         const result = options.reviewRunner
           ? await options.reviewRunner({ cwd: tempDir, argv, scenario })
           : await defaultReviewRunner({ cwd: tempDir, argv, scenario, hostCwd });
+        const wallTimeMs = Math.max(0, Date.now() - startedAt);
         const output =
           typeof result === 'string'
             ? result
@@ -486,21 +921,54 @@ export async function runEval(options: RunEvalOptions = {}): Promise<EvalReport>
               (result as { text?: string }).text ??
               (result as { fullText?: string }).fullText ??
               '';
+        let tokens = extractRunnerTokens(result, output);
+        if (!options.reviewRunner && isZeroTokens(tokens)) {
+          try {
+            const childReport = JSON.parse(readFileSync(join(tempDir, 'acr-eval-report.json'), 'utf8')) as {
+              metrics?: Record<string, number>;
+            };
+            if (childReport.metrics) tokens = tokenMetricsFromRecord(childReport.metrics);
+          } catch {
+            // Child report unavailable; stdout token lines (already tried) are the fallback.
+          }
+        }
+        const runnerWallTime =
+          result && typeof result === 'object'
+            ? num((result as { wallTimeMs?: unknown }).wallTimeMs) ||
+              num((result as { durationMs?: unknown }).durationMs)
+            : 0;
+        const effectiveWallTimeMs = runnerWallTime > 0 ? runnerWallTime : wallTimeMs;
+        runs.push({
+          scenarioId: scenario.id,
+          engine: config.engine,
+          model: config.model,
+          variant: config.variant,
+          reviewLevel: config.reviewLevel,
+          scoreMin: config.scoreMin,
+          wallTimeMs: effectiveWallTimeMs,
+          durationMs: effectiveWallTimeMs,
+          tokens,
+          metrics: metricsRecordFromTokens(tokens),
+        });
+        console.error(
+          `[eval-live] scenario=${scenario.id} engine=${config.engine} model=${config.model} variant=${config.variant} reviewLevel=${config.reviewLevel} scoreMin=${config.scoreMin} inputTokens=${tokens.inputTokens} outputTokens=${tokens.outputTokens} totalTokens=${tokens.totalTokens} cacheReadTokens=${tokens.cacheReadTokens} cacheWriteTokens=${tokens.cacheWriteTokens} wallTimeMs=${effectiveWallTimeMs}`,
+        );
         let diffText = '';
         try {
           diffText = git(tempDir, ['diff', 'HEAD~1', 'HEAD']);
         } catch {
           diffText = '';
         }
-        captures[scenario.id] = { output, diffText };
+        captures[scenario.id] = { output, diffText: diffText || buildScenarioDiffText(scenario) };
       } finally {
         rmSync(tempDir, { recursive: true, force: true });
       }
     }
-    scores.push(scoreCorpus(manifest, captures, scoreOptions));
+    runsByConfiguration.push(runs);
+    scores.push(scoreCorpus(manifest, captures, scoreOptionsFor(config)));
   }
 
-  return toReport(scores, 'live', configurations);
+  return toReport(scores, 'live', configurations, runsByConfiguration);
 }
 
 function parseCliArgs(argv: string[]): RunEvalOptions {
@@ -522,6 +990,7 @@ function parseCliArgs(argv: string[]): RunEvalOptions {
     else if (arg === '--variant' || arg.startsWith('--variant=')) options.variant = readValue('--variant');
     else if (arg === '--review-level' || arg.startsWith('--review-level=')) options.reviewLevel = readValue('--review-level');
     else if (arg === '--reviewLevel' || arg.startsWith('--reviewLevel=')) options.reviewLevel = readValue('--reviewLevel');
+    else if (arg === '--score-min' || arg.startsWith('--score-min=')) options.scoreMin = Number(readValue('--score-min'));
   }
   return options;
 }
@@ -540,5 +1009,6 @@ if (isMain) {
     mkdirSync(dirname(reportPath), { recursive: true });
     writeFileSync(reportPath, `${json}\n`);
   }
+  console.error(formatEvalReportSummary(report));
   console.log(json);
 }

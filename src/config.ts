@@ -286,6 +286,23 @@ const REVIEW_LEVEL_PRESETS: Record<
   deep: { scoreMin: 6, timeoutMs: 1_200_000, maxRounds: 10, diffMaxBytes: 200_000 },
 };
 
+/** Resolved preset for a review level (undefined when no level is configured); unknown levels throw. */
+export function getReviewLevelPreset(
+  level: string | undefined,
+): { scoreMin: number; timeoutMs: number; maxRounds: number; diffMaxBytes: number } | undefined {
+  const resolved = resolveReviewLevel(level);
+  return resolved ? { ...REVIEW_LEVEL_PRESETS[resolved] } : undefined;
+}
+
+/** Effective scoreMin for a level: explicit scoreMin wins, then the level preset, then the default (6). */
+export function resolveScoreMinForReviewLevel(
+  level: string | undefined,
+  explicitScoreMin?: number,
+): number {
+  if (explicitScoreMin !== undefined) return explicitScoreMin;
+  return getReviewLevelPreset(level)?.scoreMin ?? DEFAULT_SCORE_MIN;
+}
+
 export interface CliArgs {
   dryRun?: boolean;
   verbose?: boolean;

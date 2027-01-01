@@ -34,7 +34,7 @@
               "type": "object",
               "required": ["path", "content"],
               "properties": {
-                "path": { "type": "string" },
+                "path": { "type": "string", "minLength": 1 },
                 "content": { "type": "string" }
               }
             }
@@ -46,7 +46,7 @@
               "type": "object",
               "required": ["path", "content"],
               "properties": {
-                "path": { "type": "string" },
+                "path": { "type": "string", "minLength": 1 },
                 "content": { "type": "string" }
               }
             }

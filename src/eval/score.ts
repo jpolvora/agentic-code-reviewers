@@ -5,7 +5,7 @@ import {
   DEFAULT_MAX_COMMENT_CHARS,
 } from '../ado/safe-outputs.js';
 import { normalizeFilePath } from '../ado/utils.js';
-import type { ReviewerConfig } from '../config.js';
+import { resolveScoreMinForReviewLevel, type ReviewerConfig } from '../config.js';
 import { parseAgentReviewOutput } from '../parser/review-response.js';
 import type { CodeReviewItem } from '../ado/types.js';
 
@@ -42,10 +42,19 @@ export interface ScoreOptions {
   diffText?: string;
   diff?: string;
   scoreMin?: number;
+  reviewLevel?: string;
   safeOutputs?: boolean;
   requireDiffLine?: boolean;
   maxCommentChars?: number;
   protectedPatterns?: string[];
+}
+
+export interface EvalTokenMetrics {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
 }
 
 export interface ScenarioScore {
@@ -54,6 +63,8 @@ export interface ScenarioScore {
   posted: number;
   missed: number;
   falsePositives: number;
+  tokens?: EvalTokenMetrics;
+  wallTimeMs?: number;
 }
 
 export interface ClassScore {
@@ -70,21 +81,28 @@ export interface CorpusScore {
   totals: ClassScore;
 }
 
-type Capture =
+export type EvalCapture =
   | string
   | {
       output?: string;
       text?: string;
       content?: string;
+      fullText?: string;
       diffText?: string;
       diff?: string;
       scoreMin?: number;
+      reviewLevel?: string;
       safeOutputs?: boolean;
       requireDiffLine?: boolean;
       maxCommentChars?: number;
       protectedPatterns?: string[];
+      metrics?: Record<string, number>;
+      tokens?: Partial<EvalTokenMetrics> | number;
+      [key: string]: unknown;
     }
   | undefined;
+
+type Capture = EvalCapture;
 
 function resolveScoreInputs(
   capture: Capture,
@@ -95,8 +113,8 @@ function resolveScoreInputs(
   const merged: ScoreOptions = { ...fromCapture, ...(options ?? {}) };
   return {
     ...merged,
-    output: merged.output ?? merged.text ?? merged.content ?? '',
-    scoreMin: merged.scoreMin ?? 6,
+    output: merged.output ?? merged.text ?? merged.content ?? (merged as { fullText?: string }).fullText ?? '',
+    scoreMin: resolveScoreMinForReviewLevel(merged.reviewLevel, merged.scoreMin),
   };
 }
 

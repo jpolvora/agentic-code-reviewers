@@ -191,7 +191,6 @@ export function checkSafeReview(
 
   if (
     options.requireDiffLine &&
-    options.changedLines.size > 0 &&
     !isLineInChangedDiff(options.changedLines, review.fileName, review.lineNumber)
   ) {
     return {

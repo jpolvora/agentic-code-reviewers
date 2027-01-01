@@ -527,6 +527,32 @@ The local fix cycle can also be run manually with `sdw-ship-pr` and `sdw-fixer` 
 
 ---
 
+## 7. Eval corpus and calibration (`npm run test:eval`)
+
+**Where:** maintainer machine or scheduled/manual runs only — never per-PR CI merge gating (live runs spend tokens per scenario).
+
+```bash
+# Offline (default, credential-free): score captured output through the real
+# deterministic publication gate (parseCodeReviewResponse + safeOutputs)
+npm run test:eval -- --output fixtures/seed/sample-evaluate-output.txt
+npm run test:eval -- --output <capture-file-or-directory> --manifest fixtures/eval/manifest.json --report eval-report.json
+
+# Live: each scenario runs as a normal --dry-run review in an isolated
+# temporary git repository (base + PR-head commits, no --seed-test, no
+# answer-key files), then is scored and the temp dir is deleted
+npm run test:eval -- --live --engine opencode-v2 --model <provider/model> --review-level quick
+```
+
+**Behavior:**
+
+- **Manifest first:** `fixtures/eval/manifest.json` is validated against `fixtures/eval/schema.json` before anything runs — every `baseFiles`/`headFiles` entry must declare a safe relative `path` (no `..`, no absolute paths, no answer-key basenames) and string `content`, `reviewPolicy` must be a string when present, and mandatory expectations are enforced. A malformed manifest fails closed before any live agent invocation.
+- **Offline diff-line parity:** captured outputs are scored against a unified diff reconstructed from each scenario's `baseFiles`/`headFiles`, so `requireDiffLine` applies exactly as in live mode (which uses `git diff HEAD~1 HEAD`). Captures may also be objects carrying their own `output` + `diffText`, which then take precedence.
+- **Preset-aware threshold:** the effective `scoreMin` per configuration is explicit `--score-min` > review-level preset (`quick` = 7, `standard`/`deep` = 6) > default 6. Live argv forwards `--score-min` explicitly, and the subprocess environment is sanitized of host knobs (`AGENTIC_CODE_REVIEWERS_MODEL`, `_SCORE_MIN`, `_INCLUDE_PATTERNS`, `_EXTRA_EXCLUDE_PATTERNS`, `_REVIEW_LEVEL`, `_STACK`, …) that would otherwise alter the live review without appearing in the recorded configuration; credentials still pass through.
+- **Include/exclude:** scenario `includePatterns`/`excludePatterns` are forwarded as `--include-patterns`/`--exclude-patterns` (the same flags available on the runner CLI, merged with `AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS`).
+- **Calibration report:** JSON goes to stdout (and `--report <path>` when given) with per-configuration `engine`/`model`/`variant`/`reviewLevel`/`scoreMin`, `promptHash`, per-class precision/recall, aggregated `tokens` (`inputTokens`/`outputTokens`/`cacheReadTokens`/`cacheWriteTokens`/`totalTokens`, 0 offline), `metrics`, `wallTimeMs`, per-scenario `scenarios`/`results` token and wall-time entries, and a human-readable `summaryTable` (also printed to stderr). Live mode logs one line per scenario to stderr with scenario id, engine/model/variant/level, token counts, and wall time; the default subprocess runner harvests engine metrics from the schema-v1 report it writes inside the temp repo.
+
+---
+
 ## 9. Engines
 
 ### `cursor-sdk` (default)

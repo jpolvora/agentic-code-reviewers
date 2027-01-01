@@ -275,6 +275,7 @@ npm run review -- [argumentos]
 *   `--custom-prompt <VAL>` : Caminho do arquivo ou string de prompt quando a stack é `Custom` (requerido para `--stack=Custom`, salvo quando existe um `REVIEW.md` na branch base).
 *   `--review-policy-ref <base|head|none>` : Origem da leitura do `REVIEW.md` e de `--custom-prompt` repo-local (default `base`: lido da branch alvo via `git show`, nunca da cópia do PR; `head`: working tree com warning explícito; `none`: não carrega). Equivalente à variável `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF`.
 *   `--include-patterns <VAL>` : Lista separada por vírgulas de padrões glob de inclusão (ex.: `**/*.py,**/*.go`). Sobrescreve o padrão de arquivos a incluir no diff.
+*   `--exclude-patterns <VAL>` : Lista separada por vírgulas de padrões glob de exclusão (ex.: `**/generated/**`). Mescla com os padrões base de exclusão e com `AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS`; arquivos excluídos saem do diff de revisão.
 *   `--model <id>` : Modelo LLM — ID Cursor no engine `cursor-sdk` (`composer-2.5`) ou `provider/model` nos engines `opencode`/`opencode-v2` (`opencode-go/deepseek-v4-flash`). Sobrescreve `AGENTIC_CODE_REVIEWERS_MODEL`.
 *   `--variant <NAME>` ou `--variant=<NAME>` : Variante do modelo / reasoning effort no OpenCode (ex: `none`, `low`, `medium`, `high`, `max`). Sobrescreve `AGENTIC_CODE_REVIEWERS_VARIANT`.
 *   `--engine <name>` : Engine LLM: `cursor-sdk`, `cursor`, `opencode` ou `opencode-v2` (aliases `opencode2`, `opencode-2`). Sobrescreve `AGENTIC_CODE_REVIEWERS_ENGINE`.

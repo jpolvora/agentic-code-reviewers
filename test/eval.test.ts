@@ -903,3 +903,252 @@ describe('Regression: step-7 review round 1 (CR-001..CR-006)', () => {
     }
   });
 });
+
+describe('Regression: step-7 review round 2 (CR-007..CR-011)', () => {
+  function flagValue(argv: string[], flag: string): string | undefined {
+    const index = argv.indexOf(flag);
+    return index >= 0 ? argv[index + 1] : undefined;
+  }
+
+  function preExistingScenario(): any {
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+    return (manifest.scenarios as any[]).find((s) => s.id === 'EVAL-PRE1');
+  }
+
+  it('CR-007: offline scoring reconstructs the scenario diff so unchanged-line findings are gated out', async () => {
+    const runEval = await loadRunEval();
+    const manifest = { version: 1, scenarios: [preExistingScenario()] };
+    const offDiff = capture([finding({ fileName: 'src/legacy.ts', lineNumber: 2, impactPaths: ['src/legacy.ts'] })]);
+    const onDiff = capture([finding({ fileName: 'src/legacy.ts', lineNumber: 6, impactPaths: ['src/legacy.ts'] })]);
+
+    const gated = await runEval({ cwd: ROOT, manifest, outputText: offDiff });
+    assert.equal(gated.results[0]!.falsePositives, 0, 'finding on unchanged src/legacy.ts:2 must be diff-line gated offline');
+    assert.equal(gated.totals.falsePositives, 0);
+
+    const published = await runEval({ cwd: ROOT, manifest, captures: { 'EVAL-PRE1': onDiff } });
+    assert.equal(published.results[0]!.falsePositives, 1, 'finding on the changed line must survive the reconstructed-diff gate');
+
+    const viaObject = await runEval({ cwd: ROOT, manifest, captures: { 'EVAL-PRE1': { output: offDiff } } });
+    assert.equal(viaObject.results[0]!.falsePositives, 0, 'capture objects without diffText must also get the reconstructed diff');
+  });
+
+  it('CR-007: capture-supplied diffText takes precedence over the reconstructed diff', async () => {
+    const runEval = await loadRunEval();
+    const manifest = { version: 1, scenarios: [validScenario({ id: 'CR007-OBJ' })] };
+    const line11 = capture([finding({ lineNumber: 11 })]);
+
+    const asString = await runEval({ cwd: ROOT, manifest, captures: { 'CR007-OBJ': line11 } });
+    assert.equal(asString.results[0]!.posted, 0, 'line 11 is not in the single-line reconstructed diff');
+
+    const asObject = await runEval({
+      cwd: ROOT,
+      manifest,
+      captures: { 'CR007-OBJ': { output: line11, diffText: MULTI_LINE_DIFF } },
+    });
+    assert.equal(asObject.results[0]!.posted, 1, 'explicit capture diffText must win over reconstruction');
+  });
+
+  it('CR-007: scorer rejects findings on an empty diff when safeOutputs requires a diff line', async () => {
+    const { scoreScenario } = await loadScoreModule();
+    const output = capture([finding()]);
+    const gated = scoreScenario(scenario(), { output, diffText: '', scoreMin: 6, safeOutputs: true });
+    assert.equal(gated.posted, 0, 'empty diff + requireDiffLine must not silently skip the gate');
+    assert.equal(gated.falsePositives, 0);
+
+    const ungated = scoreScenario(scenario(), { output, diffText: '', scoreMin: 6, safeOutputs: true, requireDiffLine: false });
+    assert.equal(ungated.posted, 1, 'requireDiffLine:false keeps the legacy empty-diff behaviour');
+  });
+
+  it('CR-008: effective scoreMin follows the review-level preset and is forwarded to live argv', async () => {
+    const runEval = await loadRunEval();
+    const manifest = { version: 1, scenarios: [validScenario({ id: 'CR008-1' })] };
+    const score6 = capture([finding({ score: 6, lineNumber: 1 })]);
+
+    const quick = await runEval({ cwd: ROOT, manifest, captures: { 'CR008-1': score6 }, reviewLevel: 'quick' });
+    assert.equal(quick.scoreMin, 7, 'quick preset scoreMin must be recorded on the report');
+    assert.equal(quick.configurations[0]!.scoreMin, 7);
+    assert.equal(quick.results[0]!.posted, 0, 'score-6 finding must be rejected under the quick preset');
+
+    const standard = await runEval({ cwd: ROOT, manifest, captures: { 'CR008-1': score6 }, reviewLevel: 'standard' });
+    assert.equal(standard.results[0]!.posted, 1);
+
+    const explicit = await runEval({
+      cwd: ROOT,
+      manifest,
+      captures: { 'CR008-1': score6 },
+      reviewLevel: 'quick',
+      scoreMin: 6,
+    });
+    assert.equal(explicit.scoreMin, 6, 'explicit scoreMin wins over the preset');
+    assert.equal(explicit.results[0]!.posted, 1);
+
+    let observedArgv: string[] = [];
+    await runEval({
+      cwd: ROOT,
+      live: true,
+      manifest,
+      reviewLevel: 'quick',
+      reviewRunner: async ({ argv }: { argv: string[] }) => {
+        observedArgv = [...argv];
+        return { output: capture([]) };
+      },
+    });
+    assert.equal(flagValue(observedArgv, '--review-level'), 'quick');
+    assert.equal(flagValue(observedArgv, '--score-min'), '7', 'live argv must forward the effective scoreMin');
+  });
+
+  it('CR-008: host AGENTIC_CODE_REVIEWERS_SCORE_MIN does not leak into offline scoring', async () => {
+    const runEval = await loadRunEval();
+    const previous = process.env.AGENTIC_CODE_REVIEWERS_SCORE_MIN;
+    process.env.AGENTIC_CODE_REVIEWERS_SCORE_MIN = '9';
+    try {
+      const report = await runEval({
+        cwd: ROOT,
+        manifest: { version: 1, scenarios: [validScenario({ id: 'CR008-ENV' })] },
+        captures: { 'CR008-ENV': capture([finding({ score: 6, lineNumber: 1 })]) },
+      });
+      assert.equal(report.scoreMin, 6, 'offline scoring must ignore the inherited host SCORE_MIN env');
+      assert.equal(report.results[0]!.posted, 1);
+    } finally {
+      if (previous === undefined) delete process.env.AGENTIC_CODE_REVIEWERS_SCORE_MIN;
+      else process.env.AGENTIC_CODE_REVIEWERS_SCORE_MIN = previous;
+    }
+  });
+
+  it('CR-009: malformed file entries fail validation before any live run', async () => {
+    const { validateEvalManifest, runEval } = await loadRunEvalModule();
+    const cases: Array<{ name: string; scenario: any; pattern: RegExp }> = [
+      { name: 'empty object entry', scenario: validScenario({ headFiles: [{}] }), pattern: /path|content/i },
+      { name: 'traversal path', scenario: validScenario({ headFiles: [{ path: '../escape.txt', content: 'x' }] }), pattern: /safe relative|path/i },
+      { name: 'absolute path', scenario: validScenario({ headFiles: [{ path: '/tmp/escape.txt', content: 'x' }] }), pattern: /safe relative|path/i },
+      { name: 'missing content', scenario: validScenario({ headFiles: [{ path: 'src/app.ts' }] }), pattern: /content/i },
+      { name: 'non-string content', scenario: validScenario({ headFiles: [{ path: 'src/app.ts', content: 42 }] }), pattern: /content/i },
+      { name: 'string entry', scenario: validScenario({ headFiles: ['src/app.ts'] }), pattern: /path|content|object/i },
+      { name: 'answer-key basename', scenario: validScenario({ headFiles: [{ path: 'src/manifest.json', content: '{}' }] }), pattern: /answer-key/i },
+      {
+        name: 'duplicate path',
+        scenario: validScenario({
+          headFiles: [
+            { path: 'src/app.ts', content: 'a' },
+            { path: 'src/app.ts', content: 'b' },
+          ],
+        }),
+        pattern: /duplicate/i,
+      },
+      { name: 'non-string reviewPolicy', scenario: validScenario({ reviewPolicy: 42 }), pattern: /reviewPolicy/i },
+    ];
+    for (const testCase of cases) {
+      assert.throws(
+        () => validateEvalManifest({ version: 1, scenarios: [testCase.scenario] } as any, 'test'),
+        testCase.pattern,
+        `${testCase.name} must be rejected`,
+      );
+    }
+
+    let runnerCalls = 0;
+    await assert.rejects(
+      runEval({
+        cwd: ROOT,
+        live: true,
+        manifest: {
+          version: 1,
+          scenarios: [validScenario({ id: 'CR009-OK' }), validScenario({ id: 'CR009-BAD', headFiles: [{}] })],
+        },
+        reviewRunner: async () => {
+          runnerCalls++;
+          return { output: capture([]) };
+        },
+      }),
+      /path|content/i,
+    );
+    assert.equal(runnerCalls, 0, 'a malformed later scenario must fail before the valid first scenario runs live');
+  });
+
+  it('CR-010: --exclude-patterns and the eval execution path are documented', () => {
+    const readme = readFileSync(join(ROOT, 'README.md'), 'utf8');
+    assert.ok(readme.includes('--include-patterns'), 'README must keep documenting --include-patterns');
+    assert.ok(readme.includes('--exclude-patterns'), 'README must document --exclude-patterns next to --include-patterns');
+
+    const workflows = readFileSync(join(ROOT, 'docs/workflows.md'), 'utf8');
+    assert.ok(workflows.includes('test:eval'), 'docs/workflows.md must document the eval execution path');
+    assert.ok(workflows.includes('--live'), 'docs/workflows.md eval section must cover --live');
+    assert.ok(workflows.includes('--exclude-patterns'), 'docs/workflows.md eval section must mention --exclude-patterns');
+
+    assert.ok(
+      readFileSync(join(ROOT, 'AGENTS.md'), 'utf8').includes('--exclude-patterns'),
+      'AGENTS.md must mention --exclude-patterns',
+    );
+  });
+
+  it('CR-011: live calibration report records token metrics, wall time, per-scenario runs and a summary table', async () => {
+    const runEval = await loadRunEval();
+    const manifest = {
+      version: 1,
+      scenarios: [
+        validScenario({
+          id: 'CR011-1',
+          expectations: [{ file: 'src/app.ts', line: 1, lineTolerance: 0, mustPost: true }],
+        }),
+      ],
+    };
+    const logged: string[] = [];
+    const originalError = console.error;
+    let report: any;
+    try {
+      console.error = (...args: unknown[]) => {
+        logged.push(args.map(String).join(' '));
+      };
+      report = await runEval({
+        cwd: ROOT,
+        live: true,
+        manifest,
+        reviewRunner: async () => ({
+          output: capture([finding({ lineNumber: 1 })]),
+          metrics: { input_tokens: 120, output_tokens: 30, total_tokens: 150, cache_read_tokens: 10 },
+          wallTimeMs: 42,
+        }),
+      });
+    } finally {
+      console.error = originalError;
+    }
+
+    const entry = report.configurations[0];
+    assert.equal(entry.tokens.inputTokens, 120);
+    assert.equal(entry.tokens.outputTokens, 30);
+    assert.equal(entry.tokens.totalTokens, 150);
+    assert.equal(entry.tokens.cacheReadTokens, 10);
+    assert.equal(entry.metrics.input_tokens, 120);
+    assert.equal(entry.wallTimeMs, 42);
+    assert.equal(entry.scenarios.length, 1);
+    assert.equal(entry.scenarios[0].scenarioId, 'CR011-1');
+    assert.equal(entry.scenarios[0].tokens.totalTokens, 150);
+    assert.equal(report.tokens.totalTokens, 150, 'top-level report must carry the primary configuration tokens');
+    assert.equal(report.wallTimeMs, 42);
+    assert.equal(report.results[0].wallTimeMs, 42);
+    assert.equal(report.results[0].tokens.totalTokens, 150);
+    assert.ok(String(report.summaryTable).includes('totalTokens'), 'summary table must be rendered on the report');
+    assert.ok(String(report.summaryTable).includes('150'), 'summary table must show total tokens');
+    assert.ok(
+      logged.some((line) => line.includes('CR011-1') && line.includes('totalTokens=150') && line.includes('wallTimeMs=42')),
+      `live mode must log scenario id, tokens and wall time per scenario, got: ${logged.join(' | ')}`,
+    );
+
+    const mod = (await import('../src/eval/run-eval.js')) as any;
+    assert.equal(typeof mod.formatEvalReportSummary, 'function', 'run-eval must export the summary formatter');
+    assert.ok(mod.formatEvalReportSummary(report).includes('wallTimeMs'));
+  });
+
+  it('CR-011: offline report carries zeroed token metrics and wall time deterministically', async () => {
+    const runEval = await loadRunEval();
+    const options = {
+      cwd: ROOT,
+      manifest: { version: 1, scenarios: [validScenario({ id: 'CR011-OFF' })] },
+      captures: { 'CR011-OFF': capture([finding()]) },
+    };
+    const first = await runEval(options);
+    const second = await runEval(options);
+    assert.equal(first.tokens.totalTokens, 0);
+    assert.equal(first.wallTimeMs, 0);
+    assert.equal(JSON.stringify(first), JSON.stringify(second), 'offline report must stay byte-identical');
+  });
+});
