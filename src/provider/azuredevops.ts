@@ -12,6 +12,7 @@ import {
 import { parseRoundStateFromThreads, persistRoundState } from '../ado/round-state.js';
 import { emitPipelineReviewOutput } from '../ado/pipeline-logging.js';
 import type { SafeOutputOptions } from '../ado/safe-outputs.js';
+import type { RunSummaryContext } from '../ado/gate.js';
 import type { PlatformProvider } from './types.js';
 import type {
   ActiveThreadInfo,
@@ -143,7 +144,8 @@ export class AdoProvider implements PlatformProvider {
     dryRun: boolean,
     metrics?: Record<string, number>,
     log?: (msg: string) => void,
+    context?: RunSummaryContext,
   ): void {
-    emitPipelineReviewOutput(gate, reviews, dryRun, metrics, log);
+    emitPipelineReviewOutput(gate, reviews, dryRun, metrics, log, context);
   }
 }

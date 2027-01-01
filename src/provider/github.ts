@@ -45,6 +45,7 @@ import {
   hasEngineMetrics,
 } from '../agent/metrics-display.js';
 import { ENGINE_METRIC_KEYS } from '../engine/types.js';
+import { formatWallTimeMs, type RunSummaryContext } from '../ado/gate.js';
 
 export class GithubProvider implements PlatformProvider {
   readonly name = 'github';
@@ -590,6 +591,7 @@ These issues were reported in a previous round and already resolved/closed. Do *
     dryRun: boolean,
     metrics?: Record<string, number>,
     log: (msg: string) => void = console.log,
+    context?: RunSummaryContext,
   ): void {
     for (const r of reviews) {
       const severity = r.severity === 'critical' ? 'error' : 'warning';
@@ -602,53 +604,63 @@ These issues were reported in a previous round and already resolved/closed. Do *
     const summaryFile = process.env.GITHUB_STEP_SUMMARY;
     if (summaryFile) {
       try {
-        const markdown = this.buildGHSummaryMarkdown(gate, reviews, dryRun, metrics);
+        const markdown = buildGHSummaryMarkdown(gate, reviews, dryRun, metrics, context);
         writeFileSync(summaryFile, markdown, { encoding: 'utf8', flag: 'a' });
       } catch (err) {
         log(`Warning: failed to write GITHUB_STEP_SUMMARY: ${String(err)}`);
       }
     }
   }
+}
 
-  private buildGHSummaryMarkdown(
-    gate: GateEvaluation,
-    reviews: CodeReviewItem[],
-    dryRun: boolean,
-    metrics?: Record<string, number>,
-  ): string {
-    const lines: string[] = [];
-    lines.push(`### ${BOT_TAG_PREFIX} Summary`);
-    lines.push('');
-    lines.push(`- **Mode:** ${dryRun ? 'DRY-RUN' : 'PIPELINE'}`);
-    lines.push(`- **Status:** ${gate.shouldFail ? '⚠️ Issues found' : '✅ No issues'}`);
-    lines.push(`- **New reviews:** ${gate.newReviewsCount}`);
-    lines.push(`- **Pending threads:** ${gate.pendingThreadCount}`);
-    lines.push(`- **Resolved threads:** ${gate.resolvedCount}`);
-    lines.push(
-      `- **Severities:** 🛑 ${gate.severities.critical} · ⚠️ ${gate.severities.warning} · 💡 ${gate.severities.suggestion}`,
-    );
-
-    if (hasEngineMetrics(metrics)) {
-      const input = metrics![ENGINE_METRIC_KEYS.inputTokens] ?? 0;
-      const output = metrics![ENGINE_METRIC_KEYS.outputTokens] ?? 0;
-      const total = metrics![ENGINE_METRIC_KEYS.totalTokens] ?? input + output;
-      lines.push(
-        `- **Tokens total:** ${formatTokenCount(total)} (Input: ${formatTokenCount(input)}, Output: ${formatTokenCount(output)})`,
-      );
-    }
-    lines.push('');
-
-    if (reviews.length > 0) {
-      lines.push('#### Posted Reviews');
-      lines.push('');
-      lines.push('| Severity | File & Line | Comment |');
-      lines.push('|---|---|---|');
-      for (const r of reviews) {
-        const file = r.fileName.replace(/^\/+/, '');
-        const summary = r.comment.split('\n').find((l) => l.trim().length > 0) ?? '';
-        lines.push(`| ${r.severity} | \`${file}:${r.lineNumber}\` | ${summary} |`);
-      }
-    }
-    return lines.join('\n');
+function buildGHSummaryMarkdown(
+  gate: GateEvaluation,
+  reviews: CodeReviewItem[],
+  dryRun: boolean,
+  metrics?: Record<string, number>,
+  context?: RunSummaryContext,
+): string {
+  const lines: string[] = [];
+  lines.push(`### ${BOT_TAG_PREFIX} Summary`);
+  lines.push('');
+  lines.push(`- **Mode:** ${dryRun ? 'DRY-RUN' : 'PIPELINE'}`);
+  lines.push(`- **Status:** ${gate.shouldFail ? '⚠️ Issues found' : '✅ No issues'}`);
+  lines.push(`- **New reviews:** ${gate.newReviewsCount}`);
+  lines.push(`- **Pending threads:** ${gate.pendingThreadCount}`);
+  lines.push(`- **Resolved threads:** ${gate.resolvedCount}`);
+  lines.push(
+    `- **Severities:** 🛑 ${gate.severities.critical} · ⚠️ ${gate.severities.warning} · 💡 ${gate.severities.suggestion}`,
+  );
+  if (context?.reviewLevel) {
+    lines.push(`- **Review level:** ${context.reviewLevel}`);
   }
+  if (context?.wallTimeMs != null) {
+    lines.push(`- **Wall time:** ${formatWallTimeMs(context.wallTimeMs)}`);
+  }
+  if (context?.maxTokensPerRun != null && context.maxTokensPerRun > 0) {
+    lines.push(`- **Token budget:** ${formatTokenCount(context.maxTokensPerRun)} tokens`);
+  }
+
+  if (hasEngineMetrics(metrics)) {
+    const input = metrics![ENGINE_METRIC_KEYS.inputTokens] ?? 0;
+    const output = metrics![ENGINE_METRIC_KEYS.outputTokens] ?? 0;
+    const total = metrics![ENGINE_METRIC_KEYS.totalTokens] || input + output;
+    lines.push(
+      `- **Tokens total:** ${formatTokenCount(total)} (Input: ${formatTokenCount(input)}, Output: ${formatTokenCount(output)})`,
+    );
+  }
+  lines.push('');
+
+  if (reviews.length > 0) {
+    lines.push('#### Posted Reviews');
+    lines.push('');
+    lines.push('| Severity | File & Line | Comment |');
+    lines.push('|---|---|---|');
+    for (const r of reviews) {
+      const file = r.fileName.replace(/^\/+/, '');
+      const summary = r.comment.split('\n').find((l) => l.trim().length > 0) ?? '';
+      lines.push(`| ${r.severity} | \`${file}:${r.lineNumber}\` | ${summary} |`);
+    }
+  }
+  return lines.join('\n');
 }

@@ -903,3 +903,311 @@ describe('loadConfig', () => {
     );
   });
 });
+
+describe('review level presets', () => {
+  const BASE_ARGS = ['--dry-run', '--source-branch', 'refs/heads/feature'];
+
+  const PRESET_KNOBS = {
+    quick: { scoreMin: 7, timeoutMs: 300_000, maxRounds: 5, diffMaxBytes: 50_000 },
+    standard: { scoreMin: 6, timeoutMs: 600_000, maxRounds: 10, diffMaxBytes: 100_000 },
+    deep: { scoreMin: 6, timeoutMs: 1_200_000, maxRounds: 10, diffMaxBytes: 200_000 },
+  } as const;
+
+  type ReviewLevel = keyof typeof PRESET_KNOBS;
+  type ResolvedKnobs = {
+    reviewLevel?: string;
+    scoreMin: number;
+    timeoutMs?: number;
+    maxRounds: number;
+    diffMaxBytes: number;
+    maxTokensPerRun?: number;
+  };
+
+  const REVIEW_ENV_KEYS = [
+    'AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL',
+    'AGENTIC_CODE_REVIEWERS_TIMEOUT_MS',
+    'AGENTIC_CODE_REVIEWERS_MAX_ROUNDS',
+    'AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN',
+    'AGENTIC_CODE_REVIEWERS_SCORE_MIN',
+    'AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES',
+  ] as const;
+
+  function withReviewEnv(env: Record<string, string | undefined>, action: () => void): void {
+    const isolated: Record<string, string | undefined> = { ...ISOLATED_CI_ENV };
+    for (const key of REVIEW_ENV_KEYS) {
+      isolated[key] = undefined;
+    }
+    withEnv({ ...isolated, ...env }, action);
+  }
+
+  function loadResolved(argv: string[] = BASE_ARGS): ResolvedKnobs {
+    return loadConfig(argv) as unknown as ResolvedKnobs;
+  }
+
+  function assertKnobs(config: ResolvedKnobs, expected: (typeof PRESET_KNOBS)[ReviewLevel]): void {
+    assert.equal(config.scoreMin, expected.scoreMin);
+    assert.equal(config.timeoutMs, expected.timeoutMs);
+    assert.equal(config.maxRounds, expected.maxRounds);
+    assert.equal(config.diffMaxBytes, expected.diffMaxBytes);
+  }
+
+  it('accepts quick, standard and deep via --review-level', () => {
+    for (const level of ['quick', 'standard', 'deep'] as const) {
+      withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        const config = loadResolved([...BASE_ARGS, '--review-level', level]);
+        assert.equal(config.reviewLevel, level);
+        assertKnobs(config, PRESET_KNOBS[level]);
+      });
+    }
+
+    withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+      assert.equal(loadResolved([...BASE_ARGS, '--review-level=quick']).reviewLevel, 'quick');
+    });
+  });
+
+  it('accepts quick, standard and deep via AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL', () => {
+    for (const level of ['quick', 'standard', 'deep'] as const) {
+      withReviewEnv(
+        { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: level },
+        () => {
+          const config = loadResolved();
+          assert.equal(config.reviewLevel, level);
+          assertKnobs(config, PRESET_KNOBS[level]);
+        },
+      );
+    }
+  });
+
+  it('rejects an unknown review level fail-fast naming quick, standard, deep', () => {
+    const cases: Array<{ label: string; argv: string[]; env: Record<string, string> }> = [
+      {
+        label: 'CLI --review-level turbo',
+        argv: ['--review-level', 'turbo', '--repo-root', 'test-temp-missing-review-level'],
+        env: {},
+      },
+      {
+        label: 'CLI --review-level=turbo',
+        argv: [...BASE_ARGS, '--review-level=turbo'],
+        env: {},
+      },
+      {
+        label: 'AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL=turbo',
+        argv: BASE_ARGS,
+        env: { AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'turbo' },
+      },
+    ];
+
+    for (const { label, argv, env } of cases) {
+      withReviewEnv({ CURSOR_API_KEY: 'cursor_test', ...env }, () => {
+        assert.throws(
+          () => loadConfig(argv),
+          (error: unknown) => {
+            assert.ok(error instanceof Error, label);
+            assert.match(error.message, /Invalid review level "turbo"/, label);
+            for (const level of ['quick', 'standard', 'deep']) {
+              assert.ok(error.message.includes(level), `${label}: missing valid level ${level}`);
+            }
+            return true;
+          },
+        );
+      });
+    }
+  });
+
+  it('prefers CLI --review-level over AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL', () => {
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'deep' },
+      () => {
+        const config = loadResolved([...BASE_ARGS, '--review-level', 'quick']);
+        assert.equal(config.reviewLevel, 'quick');
+        assertKnobs(config, PRESET_KNOBS.quick);
+      },
+    );
+  });
+
+  it('treats an empty --review-level= value as absent and falls through to the env preset', () => {
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'deep' },
+      () => {
+        const config = loadResolved([...BASE_ARGS, '--review-level=']);
+        assert.equal(config.reviewLevel, 'deep');
+        assertKnobs(config, PRESET_KNOBS.deep);
+      },
+    );
+
+    // Whitespace-only and dangling forms are likewise absent, not a silent override.
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'quick' },
+      () => {
+        assert.equal(loadResolved([...BASE_ARGS, '--review-level=   ']).reviewLevel, 'quick');
+        assert.equal(loadResolved([...BASE_ARGS, '--review-level']).reviewLevel, 'quick');
+      },
+    );
+
+    // With no env level either, an empty CLI value leaves the level unset (standard defaults).
+    withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+      const config = loadResolved([...BASE_ARGS, '--review-level=']);
+      assert.equal(config.reviewLevel, undefined);
+      assertKnobs(config, PRESET_KNOBS.standard);
+    });
+
+    // A non-empty invalid CLI value still fails fast instead of falling through to env.
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'deep' },
+      () => {
+        assert.throws(
+          () => loadConfig([...BASE_ARGS, '--review-level=turbo']),
+          /Invalid review level "turbo"/,
+        );
+      },
+    );
+  });
+
+  it('prefers explicit env knobs over preset while keeping unrelated preset knobs', () => {
+    const cases: Array<{
+      label: string;
+      level: ReviewLevel;
+      env: Record<string, string>;
+      overrides: Partial<(typeof PRESET_KNOBS)[ReviewLevel]>;
+    }> = [
+      {
+        label: 'SCORE_MIN beats --review-level quick',
+        level: 'quick',
+        env: { AGENTIC_CODE_REVIEWERS_SCORE_MIN: '6' },
+        overrides: { scoreMin: 6 },
+      },
+      {
+        label: 'TIMEOUT_MS beats --review-level quick',
+        level: 'quick',
+        env: { AGENTIC_CODE_REVIEWERS_TIMEOUT_MS: '450000' },
+        overrides: { timeoutMs: 450_000 },
+      },
+      {
+        label: 'MAX_ROUNDS beats --review-level quick',
+        level: 'quick',
+        env: { AGENTIC_CODE_REVIEWERS_MAX_ROUNDS: '12' },
+        overrides: { maxRounds: 12 },
+      },
+      {
+        label: 'DIFF_MAX_BYTES beats --review-level quick',
+        level: 'quick',
+        env: { AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: '90000' },
+        overrides: { diffMaxBytes: 90_000 },
+      },
+      {
+        label: 'SCORE_MIN beats --review-level deep',
+        level: 'deep',
+        env: { AGENTIC_CODE_REVIEWERS_SCORE_MIN: '9' },
+        overrides: { scoreMin: 9 },
+      },
+    ];
+
+    for (const { label, level, env, overrides } of cases) {
+      withReviewEnv(
+        {
+          CURSOR_API_KEY: 'cursor_test',
+          AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: level,
+          ...env,
+        },
+        () => {
+          const config = loadResolved();
+          assertKnobs(config, { ...PRESET_KNOBS[level], ...overrides });
+        },
+      );
+    }
+  });
+
+  it('prefers explicit CLI knobs over env knobs and preset', () => {
+    withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+      const config = loadResolved([...BASE_ARGS, '--review-level', 'quick', '--score-min', '8']);
+      assertKnobs(config, { ...PRESET_KNOBS.quick, scoreMin: 8 });
+    });
+
+    withReviewEnv(
+      {
+        CURSOR_API_KEY: 'cursor_test',
+        AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'quick',
+        AGENTIC_CODE_REVIEWERS_SCORE_MIN: '4',
+        AGENTIC_CODE_REVIEWERS_TIMEOUT_MS: '450000',
+        AGENTIC_CODE_REVIEWERS_MAX_ROUNDS: '2',
+        AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: '250000',
+      },
+      () => {
+        const config = loadResolved([
+          ...BASE_ARGS,
+          '--review-level',
+          'deep',
+          '--score-min',
+          '8',
+          '--diff-max-bytes',
+          '90000',
+        ]);
+        assert.equal(config.reviewLevel, 'deep');
+        assertKnobs(config, {
+          scoreMin: 8,
+          timeoutMs: 450_000,
+          maxRounds: 2,
+          diffMaxBytes: 90_000,
+        });
+      },
+    );
+  });
+
+  it('reproduces current defaults and config.timeoutMs when no review level is configured', () => {
+    withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+      const config = loadResolved();
+      assertKnobs(config, PRESET_KNOBS.standard);
+      assert.equal(config.maxTokensPerRun, 0);
+    });
+  });
+
+  it('preserves explicit legacy env knobs when no review level is configured', () => {
+    withReviewEnv(
+      {
+        CURSOR_API_KEY: 'cursor_test',
+        AGENTIC_CODE_REVIEWERS_SCORE_MIN: '5',
+        AGENTIC_CODE_REVIEWERS_TIMEOUT_MS: '450000',
+        AGENTIC_CODE_REVIEWERS_MAX_ROUNDS: '7',
+        AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: '80000',
+      },
+      () => {
+        const config = loadResolved();
+        assert.equal(config.scoreMin, 5);
+        assert.equal(config.timeoutMs, 450_000);
+        assert.equal(config.maxRounds, 7);
+        assert.equal(config.diffMaxBytes, 80_000);
+      },
+    );
+  });
+
+  it('propagates the resolved preset scoreMin to the agent prompt', async () => {
+    const { buildAgentPrompt } = await import('../src/agent/prompt.js');
+
+    const promptContext = {
+      workItemContext: '',
+      prDescriptionContext: '',
+      existingReviewContext: '',
+      rulesContext: '',
+      diffSection: { mode: 'empty' as const, content: '', totalBytes: 0, includedFiles: 0, omittedFiles: 0 },
+      diffStats: { fileCount: 1, files: ['src/Foo.cs'] },
+      gitContext: {
+        sourceBranch: 'refs/heads/feature',
+        targetBranch: 'refs/heads/master',
+        diffRange: 'origin/master...origin/feature',
+        includeUncommitted: false,
+      },
+    };
+
+    withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+      const config = loadConfig([...BASE_ARGS, '--review-level', 'quick']);
+      const prompt = buildAgentPrompt(config, promptContext);
+      const scoreLine = prompt.split('\n').find((line) => line.includes('Minimum score for threads'));
+      assert.equal(scoreLine?.includes('**7**'), true, 'quick preset scoreMin must reach the prompt');
+      assert.equal(
+        scoreLine?.includes('**6**'),
+        false,
+        'default scoreMin must not leak into a quick preset prompt',
+      );
+    });
+  });
+});

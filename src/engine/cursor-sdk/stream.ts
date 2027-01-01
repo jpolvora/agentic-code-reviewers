@@ -46,7 +46,12 @@ function buildLocalOptions(config: ReviewerConfig): Required<Pick<LocalAgentOpti
   };
 }
 
-function resolveTimeoutMs(): number {
+function resolveTimeoutMs(config?: ReviewerConfig): number {
+  // `loadConfig` owns the resolved timeout (preset or explicit override);
+  // env/default remain the fallback for configs built outside `loadConfig`.
+  if (config?.timeoutMs != null && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0) {
+    return config.timeoutMs;
+  }
   const envValue = env.timeoutMs()?.trim();
   if (!envValue) return DEFAULT_TIMEOUT_MS;
   const parsed = Number(envValue);
@@ -80,7 +85,7 @@ export async function runAgentStream(
     apiKey: config.cursorApiKey,
   });
   const modelSelection = resolveAgentModelSelection(validatedModelId);
-  const timeoutMs = resolveTimeoutMs();
+  const timeoutMs = resolveTimeoutMs(config);
   logger.info(`Timeout: ${(timeoutMs / 1000).toFixed(0)}s`);
 
   let fullText = '';

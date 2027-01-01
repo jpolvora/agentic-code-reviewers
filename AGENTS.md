@@ -141,6 +141,8 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 | `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` | — | ADO PAT (local) |
 | `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | GitHub token (local); fallback `GITHUB_TOKEN` / `GH_TOKEN` |
 | `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH` | `refs/heads/master` | Diff comparison branch |
+| `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` | — | Review-level preset `quick` \| `standard` \| `deep` (CLI `--review-level` wins); unknown values fail fast naming the valid levels before workspace preparation |
+| `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` | `0` | Optional token budget per run (`0` = disabled). Parallel chunks run sequentially and stop launching further chunks once cumulative tokens exceed the budget (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Include runner in diff (CI of this repo) |
 
 **Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
@@ -151,7 +153,9 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 
 Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/index.md`](docs/index.md).
 
-**Precedence:** CLI flags (`--engine`, `--model`, `--variant`, `--score-min`, `--diff-max-bytes`) > canonical env > default.
+**Review-level presets** (`scoreMin` / `timeoutMs` / `maxRounds` / `diffMaxBytes`): `quick` = `7 / 300000 / 5 / 50000`; `standard` = `6 / 600000 / 10 / 100000` (current defaults; also the level reported in summaries when none is configured); `deep` = `6 / 1200000 / 10 / 200000`. An explicitly configured knob (CLI `--score-min`/`--timeout-ms`/`--max-rounds`/`--diff-max-bytes` or the matching env var) wins over the preset for that knob only. `--max-tokens-per-run` is preset-independent.
+
+**Precedence:** CLI flags (`--engine`, `--model`, `--variant`, `--score-min`, `--diff-max-bytes`, `--review-level`, `--timeout-ms`, `--max-rounds`, `--max-tokens-per-run`) > canonical env > preset > default.
 
 ---
 
@@ -166,7 +170,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/env.ts` | `AGENTIC_CODE_REVIEWERS_*` prefix, unprefixed credentials, `env.*` readers. |
 | `src/engine/` | `ExecutionEngine` interface (incl. `validateModel` capability) + registry-based `getEngine()`/`parseEngineName()` factory (`src/engine/index.ts`). Engines: `cursor-sdk` (default), `opencode` (`@opencode-ai/sdk`), `opencode-v2` (`@opencode/client`, aliases `opencode2`/`opencode-2`); extensible via PR (register implementation + aliases). |
 | `src/engine/stream-watchdog.ts` | Shared SSE watchdog: inactivity/probe resolvers (`OPENCODE_STREAM_INACTIVITY_MS` / `OPENCODE_STREAM_PROBE_MS`, defaults 600000/300000), busy log and typed server-gone error consumed by both OpenCode adapters. |
-| `src/engine/opencode-v2/` | OpenCode 2.x adapter: embedded-only `opencode serve` bootstrap (port fallback, ignores `OPENCODE_URL`) with Basic auth, location-scoped sessions, event mapping and permission auto-reject. |
+| `src/engine/opencode-v2/` | OpenCode 2.x adapter: embedded-only `opencode serve` bootstrap (port fallback, ignores `OPENCODE_URL`) with Basic auth, location-scoped sessions, event mapping and permission auto-reject. `resolveOpencodeV2AssistantTurn` sums token metrics across all assistant messages in `session.context` (final message keeps text, id and status). |
 | `src/engine/opencode/stream.ts` | OpenCode session, prompt, SSE event stream, timeout/abort. |
 | `src/engine/opencode/fetch.ts` | `undici` fetch with `headersTimeout` aligned to `TIMEOUT_MS` + `AbortSignal`. |
 | `src/engine/opencode/server.ts` | `createEmbeddedOpencodeServer` — spawns `opencode serve`; does not reuse an external server without a harness. |

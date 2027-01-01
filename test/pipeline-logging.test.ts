@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import {
   buildReviewSummaryMarkdown,
+  emitPipelineReviewOutput,
   formatLogIssueCommand,
 } from '../src/ado/pipeline-logging.js';
 import { formatCommentForPosting } from '../src/ado/format-thread.js';
 import { BOT_TAG_PREFIX } from '../src/bot-tag.js';
+import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
 import type { CodeReviewItem, GateEvaluation } from '../src/ado/types.js';
+import { assertRunSummaryReports, type RunSummaryContext } from './run-summary-contract.js';
 
 const BOT = `${BOT_TAG_PREFIX} cursor-sdk`;
 
@@ -61,6 +65,45 @@ describe('buildReviewSummaryMarkdown', () => {
     assert.match(md, /# agentic-code-reviewers/);
     assert.match(md, /Com issues/);
     assert.match(md, /\| warning \| 7 \| `src\/Foo\.cs:42`/);
+  });
+});
+
+describe('emitPipelineReviewOutput — Azure DevOps summary cost context', () => {
+  it('reports resolved review level, total tokens and wall time in uploaded summary', () => {
+    const previous = process.env.TF_BUILD;
+    process.env.TF_BUILD = 'True';
+    try {
+      const logs: string[] = [];
+      const metrics = {
+        [ENGINE_METRIC_KEYS.inputTokens]: 1500,
+        [ENGINE_METRIC_KEYS.outputTokens]: 1000,
+        [ENGINE_METRIC_KEYS.totalTokens]: 2500,
+      };
+      const emit = emitPipelineReviewOutput as (
+        g: GateEvaluation,
+        reviews: CodeReviewItem[],
+        dryRun: boolean,
+        m?: Record<string, number>,
+        log?: (msg: string) => void,
+        context?: RunSummaryContext,
+      ) => void;
+      emit(gate, [], false, metrics, (msg) => logs.push(msg), {
+        reviewLevel: 'quick',
+        wallTimeMs: 65_400,
+      });
+
+      const uploadPrefix = '##vso[task.uploadsummary]';
+      const uploadLine = logs.find((line) => line.startsWith(uploadPrefix));
+      assert.ok(uploadLine, 'ADO pipeline must emit an uploadsummary command');
+      assertRunSummaryReports(
+        readFileSync(uploadLine.slice(uploadPrefix.length), 'utf8'),
+        { reviewLevel: 'quick', wallTimeMs: 65_400 },
+        2500,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.TF_BUILD;
+      else process.env.TF_BUILD = previous;
+    }
   });
 });
 

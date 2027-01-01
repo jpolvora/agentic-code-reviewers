@@ -246,7 +246,26 @@ export interface ReviewerConfig {
   autoFixBuildCommand: string | null;
   /** Limite máximo em bytes do diff embutido no prompt do reviewer. */
   diffMaxBytes: number;
+  /** Preset de intensidade resolvido (`quick`/`standard`/`deep`); ausente = defaults legados. */
+  reviewLevel?: ReviewLevel;
+  /** Timeout dos engines em ms — resolvido por `loadConfig` (preset ou override explícito). */
+  timeoutMs?: number;
+  /** Orçamento de tokens por run (0 = desligado); consumido pelas tarefas de guardrail. */
+  maxTokensPerRun?: number;
 }
+
+export const REVIEW_LEVELS = ['quick', 'standard', 'deep'] as const;
+export type ReviewLevel = (typeof REVIEW_LEVELS)[number];
+
+/** Valores de preset por knob; `standard` reproduz os defaults atuais. */
+const REVIEW_LEVEL_PRESETS: Record<
+  ReviewLevel,
+  { scoreMin: number; timeoutMs: number; maxRounds: number; diffMaxBytes: number }
+> = {
+  quick: { scoreMin: 7, timeoutMs: 300_000, maxRounds: 5, diffMaxBytes: 50_000 },
+  standard: { scoreMin: 6, timeoutMs: 600_000, maxRounds: 10, diffMaxBytes: 100_000 },
+  deep: { scoreMin: 6, timeoutMs: 1_200_000, maxRounds: 10, diffMaxBytes: 200_000 },
+};
 
 export interface CliArgs {
   dryRun?: boolean;
@@ -269,6 +288,10 @@ export interface CliArgs {
   includePatterns?: string;
   scoreMin?: number;
   diffMaxBytes?: number;
+  reviewLevel?: string;
+  timeoutMs?: number;
+  maxRounds?: number;
+  maxTokensPerRun?: number;
   engine?: string;
   variant?: string;
   generateCommitMessage?: boolean;
@@ -289,6 +312,8 @@ const BASE_EXCLUDE = ['*/proxy/*', '*/bin/*', '*/obj/*', '*.md', '*.csproj', 'se
 const DEFAULT_MAX_ROUNDS = 10;
 const DEFAULT_ENGINE: ReviewerEngineName = 'cursor-sdk';
 const DEFAULT_SCORE_MIN = 6;
+const DEFAULT_TIMEOUT_MS = 600_000;
+const DEFAULT_MAX_TOKENS_PER_RUN = 0;
 const MAX_SCORE_MIN = 10;
 export const DEFAULT_DIFF_MAX_BYTES = MAX_DIFF_PROMPT_BYTES;
 
@@ -347,6 +372,41 @@ function parseNonNegativeInt(value: string | undefined, fallback: number): numbe
   }
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+/**
+ * Valor explícito válido de um knob (CLI ou env); `undefined` quando ausente,
+ * inválido ou macro ADO não expandida — nesse caso o preset/default prevalece.
+ */
+function parseExplicitInt(
+  value: string | number | undefined,
+  min: number,
+  max: number = Number.POSITIVE_INFINITY,
+): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= min && value <= max ? value : undefined;
+  }
+  const trimmed = value?.trim() ?? '';
+  if (!trimmed || isUnexpandedPipelineMacro(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : undefined;
+}
+
+/** Resolve e valida o preset; nível desconhecido falha rápido nomeando os válidos. */
+function resolveReviewLevel(raw: string | undefined): ReviewLevel | undefined {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed || isUnexpandedPipelineMacro(trimmed)) {
+    return undefined;
+  }
+  const normalized = trimmed.toLowerCase() as ReviewLevel;
+  if (!(REVIEW_LEVELS as readonly string[]).includes(normalized)) {
+    throw new Error(
+      `Invalid review level "${trimmed}": expected one of quick, standard, deep.`,
+    );
+  }
+  return normalized;
 }
 
 function parseCsvPatterns(value: string | undefined): string[] {
@@ -434,6 +494,22 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg.startsWith('--diff-max-bytes=')) {
       args.diffMaxBytes = Number(arg.slice(17));
+      continue;
+    }
+    if (arg.startsWith('--review-level=')) {
+      args.reviewLevel = arg.slice(15);
+      continue;
+    }
+    if (arg.startsWith('--timeout-ms=')) {
+      args.timeoutMs = Number(arg.slice(13));
+      continue;
+    }
+    if (arg.startsWith('--max-rounds=')) {
+      args.maxRounds = Number(arg.slice(13));
+      continue;
+    }
+    if (arg.startsWith('--max-tokens-per-run=')) {
+      args.maxTokensPerRun = Number(arg.slice(21));
       continue;
     }
     if (arg.startsWith('--engine=')) {
@@ -537,6 +613,22 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case '--diff-max-bytes':
         args.diffMaxBytes = Number(next);
+        i++;
+        break;
+      case '--review-level':
+        args.reviewLevel = next;
+        i++;
+        break;
+      case '--timeout-ms':
+        args.timeoutMs = Number(next);
+        i++;
+        break;
+      case '--max-rounds':
+        args.maxRounds = Number(next);
+        i++;
+        break;
+      case '--max-tokens-per-run':
+        args.maxTokensPerRun = Number(next);
         i++;
         break;
       case '--engine':
@@ -661,6 +753,10 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     printHelp();
     process.exit(0);
   }
+
+  // Fail fast on an unknown level before any workspace preparation.
+  const reviewLevel = resolveReviewLevel(cli.reviewLevel) ?? resolveReviewLevel(env.reviewLevel());
+  const preset = reviewLevel ? REVIEW_LEVEL_PRESETS[reviewLevel] : undefined;
 
   const moduleUrl = import.meta.url;
   const repoRootOverride = cli.repoRoot ?? env.repoRoot();
@@ -873,6 +969,32 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
       )
     : null;
 
+  // Per-knob precedence: explicit CLI > explicit env > preset > default.
+  const resolvedScoreMin =
+    parseExplicitInt(cli.scoreMin, 0, MAX_SCORE_MIN) ??
+    parseExplicitInt(env.scoreMin(), 0, MAX_SCORE_MIN) ??
+    preset?.scoreMin ??
+    DEFAULT_SCORE_MIN;
+  const resolvedTimeoutMs =
+    parseExplicitInt(cli.timeoutMs, 1) ??
+    parseExplicitInt(env.timeoutMs(), 1) ??
+    preset?.timeoutMs ??
+    DEFAULT_TIMEOUT_MS;
+  const resolvedMaxRounds =
+    parseExplicitInt(cli.maxRounds, 0) ??
+    parseExplicitInt(env.maxRounds(), 0) ??
+    preset?.maxRounds ??
+    DEFAULT_MAX_ROUNDS;
+  const resolvedDiffMaxBytes =
+    parseExplicitInt(cli.diffMaxBytes, 0) ??
+    parseExplicitInt(env.diffMaxBytes(), 0) ??
+    preset?.diffMaxBytes ??
+    DEFAULT_DIFF_MAX_BYTES;
+  const resolvedMaxTokensPerRun =
+    parseExplicitInt(cli.maxTokensPerRun, 0) ??
+    parseExplicitInt(env.maxTokensPerRun(), 0) ??
+    DEFAULT_MAX_TOKENS_PER_RUN;
+
   return {
     repoRoot,
     runnerRoot: resolvedProject.runnerRoot,
@@ -903,18 +1025,12 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     systemPromptPath: resolvedProject.systemPromptPath,
     projectName: resolvedProject.projectName,
     version: resolvedProject.version,
-    maxRounds: parseNonNegativeInt(env.maxRounds(), DEFAULT_MAX_ROUNDS),
-    scoreMin: parseScoreMin(
-      cli.scoreMin != null && Number.isFinite(cli.scoreMin)
-        ? cli.scoreMin
-        : env.scoreMin(),
-    ),
-    diffMaxBytes: parseDiffMaxBytes(
-      cli.diffMaxBytes != null && Number.isFinite(cli.diffMaxBytes)
-        ? cli.diffMaxBytes
-        : env.diffMaxBytes(),
-      DEFAULT_DIFF_MAX_BYTES,
-    ),
+    maxRounds: resolvedMaxRounds,
+    scoreMin: resolvedScoreMin,
+    diffMaxBytes: resolvedDiffMaxBytes,
+    reviewLevel,
+    timeoutMs: resolvedTimeoutMs,
+    maxTokensPerRun: resolvedMaxTokensPerRun,
     stack: stackConfig.name,
     stackPromptPath,
     stackSource,
@@ -968,6 +1084,10 @@ Opções:
   --include-patterns VAL Lista separada por vírgulas de padrões glob de inclusão (sobrescreve o default da stack)
   --score-min N          Score mínimo (inclusive) para publicar issue como thread (default: 6)
   --diff-max-bytes BYTES Limite de bytes do diff embutido no prompt do reviewer (default: 100000)
+  --review-level LEVEL   Preset de intensidade: quick, standard ou deep (default: standard, sem alterar knobs explícitos)
+  --timeout-ms MS        Timeout dos engines em ms (sobrepõe o preset; default: 600000)
+  --max-rounds N         Máximo de rodadas fix→review (sobrepõe o preset; default: 10)
+  --max-tokens-per-run N Orçamento de tokens por run, 0 = desligado (default: 0)
   --generate-commit-message  Gera mensagem de commit convencional (stdout)
   --generate-pr-description  Gera descrição de PR (stdout)
   --artifacts-only       Gera artefatos sem executar review

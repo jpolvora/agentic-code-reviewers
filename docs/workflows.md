@@ -109,7 +109,9 @@ With `TF_BUILD=true` the runner emits `##vso[task.logissue]` per finding and `##
 
 **Execution mode:** `parallel` by default; `sequential` via `workflow_dispatch` input or repo variable `AGENTIC_CODE_REVIEWERS_EXECUTION_MODE` (`max-parallel: 1`). Each job has its own `concurrency` group (`review-<engine>-#N`) so re-runs of one engine don't cancel the other. All jobs use `continue-on-error: true` — agent failures don't block the merge.
 
-This repo sets `AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'` and `AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'` so the runner reviews itself with the lowest threshold. Consumer repos keep the default **6**.
+This repo sets `AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'` and `AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'` so the runner reviews itself with the lowest threshold. Consumer repos keep the default **6**. An unknown review level (`--review-level` / `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL`) fails fast naming the valid levels (`quick`, `standard`, `deep`) before workspace preparation. When `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` (`--max-tokens-per-run`) is positive, parallel chunks execute sequentially and stop launching further chunks once cumulative tokens exceed the budget (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting.
+
+**Review-level presets** (`scoreMin` / `timeoutMs` — also `--timeout-ms`, `maxRounds` — also `--max-rounds`, `diffMaxBytes`): `quick` = `7 / 300000 / 5 / 50000`; `standard` = `6 / 600000 / 10 / 100000` (current defaults, and the level reported in summaries when none is configured); `deep` = `6 / 1200000 / 10 / 200000`. An explicitly configured knob (CLI or env) wins over the preset for that knob only; `--max-tokens-per-run` is preset-independent.
 
 ### Merge ruleset (`main`)
 
@@ -153,6 +155,15 @@ Required secrets: `CURSOR_API_KEY`, `OPENCODE_API_KEY`. Optional `AGENTIC_CODE_R
 ---
 
 ## 4. GitHub Actions — consumer repos
+
+### Consumer trigger guidance
+
+Filtering belongs at the workflow layer — the runner has no draft/fork/bot flags:
+
+- **Open-only vs every-push:** `types: [opened, reopened]` reviews once per PR (cheapest, but later pushes go unreviewed). Add `synchronize` for every-push coverage so fixes pushed after review are re-reviewed (required for the auto-fix loop in §4.1).
+- **Skip drafts:** guard the job with `if: ${{ !github.event.pull_request.draft }}` so work-in-progress PRs don't burn tokens.
+- **Skip forks:** guard with `if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}` — fork PRs receive no secrets, so the reviewer cannot authenticate there anyway.
+- **Skip bots:** exclude bot actors that would re-trigger the reviewer in a loop (e.g. `if: ${{ github.actor != 'dependabot[bot]' }}`), except the intended auto-fix `synchronize` push from §4.1.
 
 ### Option A — reusable workflow (recommended)
 
@@ -465,7 +476,7 @@ SSE stream surfaces `[status]`, `[tool]`, `[reasoning]` (when the model emits re
 
 ### `opencode-v2`
 
-Adapter for the [OpenCode](https://opencode.ai/) 2.x product line via `@opencode/client`, alongside the v1 `opencode` engine. It spawns an **embedded** `opencode serve` (parsed `server listening on <url>` + `server password <token>`, HTTP Basic `opencode:<password>`), creates sessions scoped to `location: { directory }`, reads the final assistant text from `session.context`, and maps `session.*` events to `[status]`, `[tool]`, `[reasoning]`, `[assistant]`. Permission requests (`permission.asked`) are auto-rejected. Default model: `anthropic/claude-sonnet-4-6`; input accepts `provider/model#variant`.
+Adapter for the [OpenCode](https://opencode.ai/) 2.x product line via `@opencode/client`, alongside the v1 `opencode` engine. It spawns an **embedded** `opencode serve` (parsed `server listening on <url>` + `server password <token>`, HTTP Basic `opencode:<password>`), creates sessions scoped to `location: { directory }`, reads the final assistant text from `session.context` (keeping the final message's text, id and status, while token metrics are summed across all assistant messages in the context), and maps `session.*` events to `[status]`, `[tool]`, `[reasoning]`, `[assistant]`. Permission requests (`permission.asked`) are auto-rejected. Default model: `anthropic/claude-sonnet-4-6`; input accepts `provider/model#variant`.
 
 CLI resolution order: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode` no PATH → `~/.opencode/bin`, requiring `--version` major ≥ 2. Install with `npm i -g @opencode/cli@2.4.6` (provides `opencode2`); `run.sh` installs `@opencode/cli@latest` only when no matching CLI exists. v1 remains selected by `--engine opencode` with `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
 

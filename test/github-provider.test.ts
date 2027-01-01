@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, mock } from 'node:test';
 import {
   filterValidResolvedItems,
@@ -15,10 +18,12 @@ import {
   parseOutOfDiffFallbackLocation,
   RESOLUTION_MARKER,
 } from '../src/git/markers.js';
-import type { ActiveThreadInfo, CodeReviewItem, ResolvedThreadItem } from '../src/ado/types.js';
+import type { ActiveThreadInfo, CodeReviewItem, GateEvaluation, ResolvedThreadItem } from '../src/ado/types.js';
 import { ROUND_STATE_MARKER } from '../src/ado/round-state.js';
+import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
 import { GithubProvider } from '../src/provider/github.js';
 import { buildBotTag } from '../src/bot-tag.js';
+import { assertRunSummaryReports, type RunSummaryContext } from './run-summary-contract.js';
 
 const BOT = buildBotTag('cursor-sdk');
 
@@ -453,5 +458,52 @@ describe('Out-of-diff fallback marker — parsing and dedup seeding', () => {
 
     const context = await provider.getPullRequestReviewContext(BOT, () => {});
     assert.equal(context.existingKeys.get(reviewDedupKey('src/foo.ts', 207)), true);
+  });
+});
+
+describe('GithubProvider — CI step summary cost context', () => {
+  it('reports resolved review level, total tokens and wall time in GITHUB_STEP_SUMMARY', () => {
+    const summaryPath = join(mkdtempSync(join(tmpdir(), 'acr-gh-summary-')), 'summary.md');
+    writeFileSync(summaryPath, '', 'utf8');
+    const previous = process.env.GITHUB_STEP_SUMMARY;
+    process.env.GITHUB_STEP_SUMMARY = summaryPath;
+    try {
+      const gate: GateEvaluation = {
+        shouldFail: false,
+        reason: 'ok',
+        newReviewsCount: 0,
+        resolvedCount: 0,
+        pendingThreadCount: 0,
+        pendingThreads: [],
+        severities: { critical: 0, warning: 0, suggestion: 0 },
+      };
+      const metrics = {
+        [ENGINE_METRIC_KEYS.inputTokens]: 1500,
+        [ENGINE_METRIC_KEYS.outputTokens]: 1000,
+        [ENGINE_METRIC_KEYS.totalTokens]: 2500,
+      };
+      const provider = new GithubProvider();
+      const emit = provider.emitPipelineReviewOutput as (
+        g: GateEvaluation,
+        reviews: CodeReviewItem[],
+        dryRun: boolean,
+        m?: Record<string, number>,
+        log?: (msg: string) => void,
+        context?: RunSummaryContext,
+      ) => void;
+      emit(gate, [], false, metrics, () => {}, {
+        reviewLevel: 'deep',
+        wallTimeMs: 65_400,
+      });
+
+      assertRunSummaryReports(
+        readFileSync(summaryPath, 'utf8'),
+        { reviewLevel: 'deep', wallTimeMs: 65_400 },
+        2500,
+      );
+    } finally {
+      if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+      else process.env.GITHUB_STEP_SUMMARY = previous;
+    }
   });
 });

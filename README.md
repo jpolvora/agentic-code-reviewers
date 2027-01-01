@@ -45,7 +45,7 @@ Para detalhes arquiteturais e teóricos profundos, consulte a pasta [`docs/`](do
 
 ## 🚀 Recursos Principais
 
-*   **🔌 Multi-engine agêntico (`cursor-sdk` | `opencode` | `opencode-v2` | custom):** Mesmo orquestrador (`src/index.ts`), prompt e gate; troca só a camada de execução LLM via `AGENTIC_CODE_REVIEWERS_ENGINE`. Qualquer harness pode implementar `ExecutionEngine`. Métricas de tokens normalizadas entre adapters.
+*   **🔌 Multi-engine agêntico (`cursor-sdk` | `opencode` | `opencode-v2` | custom):** Mesmo orquestrador (`src/index.ts`), prompt e gate; troca só a camada de execução LLM via `AGENTIC_CODE_REVIEWERS_ENGINE`. Qualquer harness pode implementar `ExecutionEngine`. Métricas de tokens normalizadas entre adapters — no `opencode-v2`, somadas de todas as mensagens assistant em `session.context` (a mensagem final mantém texto, id e status).
 *   **🔌 Integração multiprovedor (Azure DevOps & GitHub):** Provedor inferido pelo CI ou forçado com `--ado` / `--gh`.
 *   **🧠 Memória Intra-PR e Agrupamento de Ocorrências (Anti Whack-a-mole):** O agente retém os padrões de erros passados da PR em seu contexto para caçar ativamente falhas recorrentes. Ao encontrar o mesmo erro espalhado pelo diff, ele agrupa as ocorrências (`relatedOccurrences`), sendo desdobradas pela pipeline em múltiplas threads sincronizadas publicadas de uma única vez.
 *   **🗂️ Seleção e Autodetecção de Stacks Tecnológicas:** Permite executar a revisão focando nas extensões de arquivos e com recomendações de boas práticas específicas da stack selecionada (via `--stack` ou env `AGENTIC_CODE_REVIEWERS_STACK`). Caso nenhuma stack seja configurada, o runner tenta autodetectar a tecnologia analisando os arquivos da raiz do projeto (ex.: presença de `artisan`, `next.config.js`, `tsconfig.json` ou arquivos `.sln`/`.csproj`), caindo para `ABP/Angular` como fallback. O log indica explicitamente de onde a definição da stack foi carregada.
@@ -210,6 +210,8 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_ENGINE` | `cursor-sdk` | Engine LLM; define a tag nos comentários (`agentic-code-reviewers v{version} ({engine})`) |
 | `AGENTIC_CODE_REVIEWERS_MAX_ROUNDS` | `10` | Rodadas antes do handoff humano. |
 | `AGENTIC_CODE_REVIEWERS_SCORE_MIN` | `6` | Score mínimo para publicar thread (prompt + gate + Safe Outputs). |
+| `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` | — | Preset `quick` \| `standard` \| `deep` (CLI: `--review-level`, com precedência sobre o env). Valor desconhecido falha rápido nomeando os níveis válidos, antes de qualquer preparação de workspace. |
+| `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` | `0` | Optional token budget per run (`0` = disabled). Parallel chunks run sequentially and stop between chunks when exceeded (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting. |
 | `AGENTIC_CODE_REVIEWERS_AUTO_FIX` | `false` | Ativa modo auto-fix (`--auto-fix`). |
 | `AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND` | auto (`npm test` se `scripts.test`, senão `npm run build`) | Validação pós-commit antes de resolver threads/push; string vazia desabilita. |
 | `AGENTIC_CODE_REVIEWERS_SAFE_OUTPUTS` | `true` | Gate determinístico pós-LLM (diff-line, protected paths, secrets). |
@@ -234,6 +236,18 @@ Defaults sensatos — omita salvo necessidade explícita.
 **Só `run.sh`** (shell; não passam por `env.ts`): `AGENTIC_CODE_REVIEWERS_REPO_URL`, `AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH`, `AGENTIC_CODE_REVIEWERS_LOCAL`, `AGENTIC_CODE_REVIEWERS_USE_TSX`.
 
 **Só workflow CI:** variável de repositório `AGENTIC_CODE_REVIEWERS_EXECUTION_MODE` (`parallel` \| `sequential`); controla a matrix do workflow — **não** é lida pelo runner TypeScript.
+
+#### Review-level presets
+
+`--review-level` / `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` (`quick` \| `standard` \| `deep`) resolve os knobs abaixo; um knob explicitamente configurado via CLI ou env prevalece sobre o preset apenas naquele knob. Sem preset, `standard` reproduz os defaults individuais atuais (e é o nível reportado nos resumos quando nenhum nível é configurado).
+
+| Preset | `scoreMin` | `timeoutMs` | `maxRounds` | `diffMaxBytes` |
+| :--- | :--- | :--- | :--- | :--- |
+| `quick` | `7` | `300000` | `5` | `50000` |
+| `standard` | `6` | `600000` | `10` | `100000` |
+| `deep` | `6` | `1200000` | `10` | `200000` |
+
+`AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` (`--max-tokens-per-run`) é independente do preset: `0` (default) desliga o guardrail; positivo serializa os chunks paralelos com parada entre chunks (`partial`) e, em runs single-session, emite o warning preflight.
 
 ---
 
@@ -264,6 +278,10 @@ npm run review -- [argumentos]
 *   `--verbose` / `--quiet` : Controle de logs (`AGENTIC_CODE_REVIEWERS_VERBOSE`). Com `opencode`/`opencode-v2`, `--quiet` desativa stream `[assistant]`.
 *   `--score-min <N>` ou `--score-min=<N>` : Score mínimo (inclusive) para publicar issue como thread (default: `6`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_SCORE_MIN`. **Opcional** — pipelines e scripts existentes que não passam este parâmetro continuam com limiar 6. Injetado no prompt e aplicado pelo gate TypeScript + Safe Outputs (mesmo valor em `cursor-sdk`, `opencode` e `opencode-v2`).
 *   `--diff-max-bytes <N>` ou `--diff-max-bytes=<N>` : Limite máximo em bytes do git diff embutido no prompt do reviewer (default: `100000` / ~100 KB). Equivalente à variável `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES`. Acima deste limite, arquivos excedentes são omitidos do prompt e inspecionados pelo agente via tools.
+*   `--review-level <LEVEL>` ou `--review-level=<LEVEL>` : Preset `quick` \| `standard` \| `deep` (default reportado: `standard` quando omitido, sem alterar knobs não configurados). Equivalente à variável `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL`, com precedência da CLI. Knobs explícitos (`--score-min`, `--timeout-ms`, `--max-rounds`, `--diff-max-bytes` ou os envs correspondentes) prevalecem sobre o preset por knob. Valor desconhecido falha rápido nomeando os níveis válidos.
+*   `--timeout-ms <N>` ou `--timeout-ms=<N>` : Timeout da sessão do agente em ms (default: `600000`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_TIMEOUT_MS`.
+*   `--max-rounds <N>` ou `--max-rounds=<N>` : Rodadas máximas review↔fix antes do escalonamento para handoff humano (default: `10`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_MAX_ROUNDS`.
+*   `--max-tokens-per-run <N>` ou `--max-tokens-per-run=<N>` : Orçamento de tokens por run, `0` = desligado (default: `0`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN`.
 *   Diff packing priority (3-tier): when the diff exceeds the byte limit, files are packed in priority order — Tier 1 production code and config files first, Tier 2 test files second, and Tier 3 markdown, docs, and specs last — with alphabetical ordering inside each tier. An oversized file is skipped (listed with its size in the diff header) and packing continues with smaller files; diffs that fit keep the full unified diff unchanged.
 *   Prompt log collapsing: in GitHub Actions (`GITHUB_ACTIONS=true`) the emitted prompt is wrapped in collapsible `::group::` / `::endgroup::` markers with English labels; Azure Pipelines keeps `##[group]` / `##[endgroup]`, and local terminal output stays ungrouped.
 *   `--auto-fix` : Modo correção automática — lê threads ativas do bot, aplica fixes via subagentes, commit/push e resolve threads (requer contexto de PR e token com escrita). Equivalente a `AGENTIC_CODE_REVIEWERS_AUTO_FIX=true`. **Mutuamente exclusivo** com o fluxo de review padrão na mesma invocação.

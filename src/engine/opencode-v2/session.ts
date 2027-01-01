@@ -105,7 +105,24 @@ function tokenMetrics(tokens: OpencodeV2TokenUsage | undefined): Record<string, 
   return metrics;
 }
 
-/** Última mensagem assistant do `session.context` → texto final + métricas de tokens. */
+/** Soma input/output/cache de todas as mensagens assistant; turnos sem tokens são ignorados. */
+function summedTokenMetrics(
+  messages: readonly OpencodeV2ContextMessage[],
+): Record<string, number> {
+  const summed: OpencodeV2TokenUsage = { input: 0, output: 0, cache: { read: 0, write: 0 } };
+  let hasTokens = false;
+  for (const message of messages) {
+    if (message.type !== 'assistant' || !message.tokens) continue;
+    hasTokens = true;
+    summed.input += message.tokens.input ?? 0;
+    summed.output += message.tokens.output ?? 0;
+    summed.cache!.read = (summed.cache!.read ?? 0) + (message.tokens.cache?.read ?? 0);
+    summed.cache!.write = (summed.cache!.write ?? 0) + (message.tokens.cache?.write ?? 0);
+  }
+  return hasTokens ? tokenMetrics(summed) : {};
+}
+
+/** Última mensagem assistant do `session.context` → texto final; tokens somados de todos os turnos assistant. */
 export function resolveOpencodeV2AssistantTurn(
   messages: readonly OpencodeV2ContextMessage[],
 ): OpencodeV2AssistantTurn {
@@ -130,6 +147,6 @@ export function resolveOpencodeV2AssistantTurn(
     runId: assistant.id,
     status: assistant.finish ?? 'completed',
     fullText,
-    metrics: tokenMetrics(assistant.tokens),
+    metrics: summedTokenMetrics(messages),
   };
 }

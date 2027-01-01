@@ -45,7 +45,12 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_HOSTNAME = '127.0.0.1';
 const DEFAULT_PORT = 4096;
 
-function resolveTimeoutMs(): number {
+function resolveTimeoutMs(config?: ReviewerConfig): number {
+  // `loadConfig` owns the resolved timeout (preset or explicit override);
+  // env/default remain the fallback for configs built outside `loadConfig`.
+  if (config?.timeoutMs != null && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0) {
+    return config.timeoutMs;
+  }
   const envValue = env.timeoutMs()?.trim();
   if (!envValue) return DEFAULT_TIMEOUT_MS;
   const parsed = Number(envValue);
@@ -85,7 +90,7 @@ export async function runOpencodeV2Stream(
 ): Promise<OpencodeV2RunResult> {
   logger.section(`Agente (OpenCode v2): ${options.name}`);
 
-  const timeoutMs = resolveTimeoutMs();
+  const timeoutMs = resolveTimeoutMs(config);
   const hostname = resolveHostname();
   const port = resolvePort();
   const agent = env.opencodeAgent()?.trim() || undefined;

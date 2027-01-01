@@ -10,6 +10,7 @@ import type {
 } from '../ado/types.js';
 import type { SafeOutputOptions } from '../ado/safe-outputs.js';
 import type { RoundStateLocation, RoundStateCommentInput } from '../ado/round-state.js';
+import type { RunSummaryContext } from '../ado/gate.js';
 
 export interface PlatformProvider {
   readonly name: 'azuredevops' | 'github';
@@ -76,5 +77,6 @@ export interface PlatformProvider {
     dryRun: boolean,
     metrics?: Record<string, number>,
     log?: (msg: string) => void,
+    context?: RunSummaryContext,
   ): void;
 }
