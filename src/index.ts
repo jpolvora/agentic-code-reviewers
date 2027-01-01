@@ -13,7 +13,7 @@ import {
   decideRoundEscalation,
   splitReviewsForEscalation,
 } from './ado/round-state.js';
-import type { CodeReviewItem, PendingPrThread, ReviewContextResult } from './ado/types.js';
+import type { CodeReviewItem, PendingPrThread, ReviewContextResult, ReviewFunnel } from './ado/types.js';
 import { runCodeReviewAgent } from './agent/runner.js';
 import { runReviewArtifacts } from './agent/artifact-runner.js';
 import { EMPTY_METRICS, ENGINE_METRIC_KEYS } from './engine/types.js';
@@ -400,6 +400,11 @@ async function main(): Promise<void> {
     config.scoreMin,
   );
 
+  // Funnel (AC5): clone the deterministic counts from parsing on a copy owned
+  // by this run; dedup/escalation/verification/posted stages fill in below.
+  const funnel: ReviewFunnel = { ...parsed.funnel, dropReasons: { ...parsed.funnel.dropReasons } };
+  funnel.deduped = funnel.publishable - wouldPostReviewsPre.length;
+
   // Frente C — orçamento de rodadas + escalonamento (garantia de convergência).
   const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
   const currentRound = hasContext ? priorRoundState.round + 1 : 0;
@@ -424,6 +429,8 @@ async function main(): Promise<void> {
     );
   }
 
+  funnel.escalationSuppressed = suppressedCount;
+
   let wouldPostReviews = escalate
     ? getNewReviewsFromPlan(
         getCodeReviewPostingPlan(effectiveParsed).reviewsJson,
@@ -431,6 +438,7 @@ async function main(): Promise<void> {
         config.scoreMin,
       )
     : wouldPostReviewsPre;
+  funnel.netNew = wouldPostReviews.length;
 
   // Verification pass (AC1-AC3): opt-in, over net-new findings only, after
   // dedup/escalation and strictly before any thread posting. Zero candidates
@@ -439,6 +447,13 @@ async function main(): Promise<void> {
   if (config.verifyFindings && wouldPostReviews.length > 0) {
     const verification = await verifyReviews(config, engine, logger, wouldPostReviews, promptContext);
     runMetrics = sumRunMetrics(runMetrics, verification.metrics);
+    funnel.verified = verification.confirmed.length;
+    funnel.unverified = verification.unverified.length;
+    funnel.dropped = verification.dropped.length;
+    for (const droppedEntry of verification.dropped) {
+      funnel.dropReasons[droppedEntry.reasonCode] =
+        (funnel.dropReasons[droppedEntry.reasonCode] ?? 0) + 1;
+    }
     if (verification.dropped.length > 0) {
       const droppedIndices = new Set(verification.dropped.map((d) => d.index));
       for (const dropped of verification.dropped) {
@@ -574,6 +589,7 @@ async function main(): Promise<void> {
     resolvedCount,
     pendingThreads: gatePending,
   });
+  funnel.posted = postedReviews.length;
 
   const totalElapsed = performance.now() - startTime;
   logger.section('Concluído');
@@ -583,9 +599,10 @@ async function main(): Promise<void> {
     reviewLevel: config.reviewLevel ?? 'standard',
     wallTimeMs: totalElapsed,
     maxTokensPerRun: config.maxTokensPerRun,
+    funnel,
   };
   console.log(
-    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, runMetrics, summaryContext),
+    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, runMetrics, summaryContext, funnel),
   );
 
   // Visibilidade na build.

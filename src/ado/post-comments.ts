@@ -23,6 +23,7 @@ import type {
   PostedReviewThread,
   PostingPlan,
   ResolvedThreadItem,
+  ReviewFunnel,
 } from './types.js';
 
 function reviewDedupKey(review: Pick<CodeReviewItem, 'fileName' | 'lineNumber'>): string {
@@ -89,12 +90,31 @@ export function parseCodeReviewResponse(
   const reviewSummary = raw.reviewSummary ?? '';
   const hasCriticalReviews = reviews.some((review) => review.severity === 'critical');
 
+  // Deterministic funnel counts (AC5). Downstream stages (dedup, escalation,
+  // verification, posted) start at zero and are filled in by src/index.ts.
+  // Invariant: found - policyRejected - safeOutputsRejected === publishable.
+  const funnel: ReviewFunnel = {
+    found: flattenedIncoming.length,
+    policyRejected: flattenedIncoming.length - publishable.length,
+    safeOutputsRejected: publishable.length - reviews.length,
+    publishable: reviews.length,
+    deduped: 0,
+    escalationSuppressed: 0,
+    netNew: 0,
+    verified: 0,
+    unverified: 0,
+    dropped: 0,
+    dropReasons: {},
+    posted: 0,
+  };
+
   return {
     reviews,
     resolvedThreads,
     reviewSummary,
     hasCriticalReviews,
     reviewsJson: JSON.stringify({ reviews }),
+    funnel,
   };
 }
 

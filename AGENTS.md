@@ -199,7 +199,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/agent/runner.ts` | Builds the prompt and delegates to the injected `ExecutionEngine`. |
 | `src/provider/` | `PlatformProvider` interface + `AdoProvider` and `GithubProvider` implementations. |
 | `src/ado/` | Gate (`gate.ts`), validation (`review-validation.ts`), safe outputs (`safe-outputs.ts`), formatting (`format-thread.ts`), rounds (`round-state.ts`), comment posting (`post-comments.ts`). |
-| `src/orchestrator/` | In-process parallelism (`parallel-runner.ts`), merge (`merge-reviews.ts`), opt-in verification pass (`verification.ts`, `--verify-findings` / `AGENTIC_CODE_REVIEWERS_VERIFY`, default off). |
+| `src/orchestrator/` | In-process parallelism (`parallel-runner.ts`), merge (`merge-reviews.ts`), opt-in verification pass (`verification.ts`, `--verify-findings` / `AGENTIC_CODE_REVIEWERS_VERIFY`, default off; fail-open keeps candidates as unverified). The review funnel (`ReviewFunnel` in `src/ado/types.ts`: found, publishable, net-new, verified, unverified, dropped with reason codes, posted) is populated by `parseCodeReviewResponse` + `src/index.ts` and rendered by the console/CI summaries. |
 | `src/mcp/` | Read-only context tools (`review-tools.ts`) and prompt injection. |
 | `src/project/review-policy.ts` | Base-ref `REVIEW.md`/repo-local `--custom-prompt` loading (`git show` from `targetRef`, 20k cap, SHA-256) and pre-filter policy-change detection. |
 | `skills/stacks/` | Per-stack Markdown recommendations (loaded by the runner). |

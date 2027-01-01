@@ -50,7 +50,7 @@ Exact order in `src/index.ts`:
 | 5 | Resolve engine, build prompt, run agent | `engine/`, `agent/prompt.ts`, `agent/runner.ts` | If `fileCount > 0` |
 | 6 | Parse JSON response | `parser/review-response.ts` | After agent |
 | 7 | Apply publication plan (score, summary) | `ado/post-comments.ts` | Before posting |
-| 7a | Optional verification pass over net-new findings (index-keyed confirm/drop with reason codes; zero candidates skip the engine session) | `orchestrator/verification.ts` | `--verify-findings` / `AGENTIC_CODE_REVIEWERS_VERIFY=true` |
+| 7a | Optional verification pass over net-new findings (index-keyed confirm/drop with reason codes; zero candidates skip the engine session; fail-open keeps all candidates as unverified on engine error or malformed verdicts). Console and provider CI summaries report the review funnel (found → publishable → net-new → verified/unverified/dropped with drop reason codes → posted), with verifier tokens summed into the run totals | `orchestrator/verification.ts`, `ado/gate.ts`, `ado/pipeline-logging.ts`, `provider/github.ts` | `--verify-findings` / `AGENTIC_CODE_REVIEWERS_VERIFY=true` |
 | 8 | Resolve confirmed threads → post new → summary | `ado/post-comments.ts` | Pipeline (not dry-run) |
 | 9 | Summarize open issues (exit 0) | `ado/gate.ts` | End |
 

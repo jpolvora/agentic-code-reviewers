@@ -216,7 +216,7 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND` | auto (`npm test` se `scripts.test`, senão `npm run build`) | Validação pós-commit antes de resolver threads/push; string vazia desabilita. |
 | `AGENTIC_CODE_REVIEWERS_SAFE_OUTPUTS` | `true` | Gate determinístico pós-LLM (diff-line, protected paths, secrets). |
 | `AGENTIC_CODE_REVIEWERS_PARALLEL_CHUNKS` | `1` | Agentes paralelos in-process por chunk de arquivos. |
-| `AGENTIC_CODE_REVIEWERS_VERIFY` | `false` | Opt-in (`--verify-findings`): separate read-only verification session re-checks net-new findings by candidate index before posting; dropped findings carry a reason code. Zero net-new findings skip the session. |
+| `AGENTIC_CODE_REVIEWERS_VERIFY` | `false` | Opt-in (`--verify-findings`): separate read-only verification session re-checks net-new findings by candidate index before posting; dropped findings carry a reason code. Zero net-new findings skip the session. On verifier error or malformed output all candidates are kept as unverified (fail-open). Console and provider CI summaries report the review funnel (found, publishable, net-new, verified, unverified, dropped with reason codes, posted) with verifier tokens included in the run totals. |
 | `AGENTIC_CODE_REVIEWERS_MCP_ENABLED` | `false` | Injeta ferramentas MCP read-only no prompt. |
 | `AGENTIC_CODE_REVIEWERS_PROMPT_MODULES` | auto | Força módulos `skills/tasks/*` (ex. `security,performance`). |
 | `AGENTIC_CODE_REVIEWERS_STACK` | autodetect | Stack, `Custom` ou `none` (genérica, sem prompt de stack). |

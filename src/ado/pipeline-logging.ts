@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatEngineMetricsMarkdownLines, formatTokenCount } from '../agent/metrics-display.js';
 import { BOT_TAG_PREFIX } from '../bot-tag.js';
-import type { CodeReviewItem, GateEvaluation } from './types.js';
-import { formatWallTimeMs, type RunSummaryContext } from './gate.js';
+import type { CodeReviewItem, GateEvaluation, ReviewFunnel } from './types.js';
+import { formatReviewFunnelEntries, formatWallTimeMs, type RunSummaryContext } from './gate.js';
 
 /**
  * Integração com os Azure Pipelines logging commands. Tornam o resultado do
@@ -61,6 +61,7 @@ export function buildReviewSummaryMarkdown(
   dryRun: boolean,
   metrics?: Record<string, number>,
   context?: RunSummaryContext,
+  funnel?: ReviewFunnel,
 ): string {
   const lines: string[] = [];
   lines.push(`# ${BOT_TAG_PREFIX}`);
@@ -84,6 +85,15 @@ export function buildReviewSummaryMarkdown(
   }
 
   lines.push(...formatEngineMetricsMarkdownLines(metrics));
+
+  const resolvedFunnel = funnel ?? context?.funnel;
+  if (resolvedFunnel) {
+    lines.push('');
+    for (const entry of formatReviewFunnelEntries(resolvedFunnel)) {
+      lines.push(`- **${entry.label}:** ${entry.count}`);
+    }
+  }
+
   lines.push('');
   lines.push('> Issues de review **não** bloqueiam a pipeline (exit 0). Trate as threads na PR.');
 
@@ -116,6 +126,7 @@ export function emitPipelineReviewOutput(
   metrics?: Record<string, number>,
   log: (msg: string) => void = console.log,
   context?: RunSummaryContext,
+  funnel?: ReviewFunnel,
 ): void {
   if (!isAzurePipeline()) {
     return;
@@ -126,7 +137,7 @@ export function emitPipelineReviewOutput(
   }
 
   try {
-    const markdown = buildReviewSummaryMarkdown(gate, reviews, dryRun, metrics, context);
+    const markdown = buildReviewSummaryMarkdown(gate, reviews, dryRun, metrics, context, funnel);
     const summaryPath = join(tmpdir(), `agentic-code-reviewers-summary-${process.pid}.md`);
     writeFileSync(summaryPath, markdown, 'utf8');
     log(`##vso[task.uploadsummary]${summaryPath}`);
