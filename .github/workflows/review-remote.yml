@@ -1,7 +1,7 @@
-# Workflow reutilizável — revisão agêntica em repositórios consumidores.
-# Baixa run.sh (branch release por padrão), clona artefatos compilados e revisa o checkout atual.
+# Reusable workflow — agentic review in consumer repositories.
+# Downloads run.sh (release branch by default), clones the compiled artifacts, and reviews the current checkout.
 #
-# Uso no repositório consumidor (.github/workflows/code-review.yml):
+# Usage in the consumer repository (.github/workflows/code-review.yml):
 #
 #   name: Code Review
 #   on:
@@ -25,46 +25,46 @@
 #       secrets:
 #         OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
 #
-# Alternativa sem reusable workflow: examples/consumer-github-workflow.yml
+# Alternative without the reusable workflow: examples/consumer-github-workflow.yml
 name: Review (remote runner)
 
 on:
   workflow_call:
     inputs:
       engine:
-        description: Engine LLM (cursor-sdk ou opencode)
+        description: LLM engine (cursor-sdk, opencode, or opencode-v2)
         type: string
         default: cursor-sdk
       model:
-        description: Modelo LLM (vazio = default da engine)
+        description: LLM model (empty = engine default)
         type: string
         default: composer-2.5
       runner_repository:
-        description: Repositório do runner (owner/repo)
+        description: Runner repository (owner/repo)
         type: string
         default: jpolvora/agentic-code-reviewers
       runner_ref:
-        description: Branch ou tag do run.sh e artefatos release
+        description: Branch or tag of run.sh and the release artifacts
         type: string
         default: release
       source_branch:
-        description: Branch de origem (vazio = head da PR)
+        description: Source branch (empty = PR head)
         type: string
         default: ''
       target_branch:
-        description: Branch de destino (vazio = base da PR ou main)
+        description: Target branch (empty = PR base or main)
         type: string
         default: ''
       pr_number:
-        description: Número da PR (vazio = evento pull_request)
+        description: PR number (empty = pull_request event)
         type: string
         default: ''
       score_min:
-        description: Score mínimo para publicar threads (vazio = default 6)
+        description: Minimum score to publish threads (empty = default 6)
         type: string
         default: ''
       diff_max_bytes:
-        description: Limite máximo em bytes do diff embutido no prompt (vazio = default 100000)
+        description: Maximum diff bytes embedded in the prompt (empty = default 100000)
         type: string
         default: ''
       variant:
@@ -131,6 +131,14 @@ on:
         description: Path of the metadata-only review report JSON (empty = disabled)
         type: string
         default: ''
+      upload_report_artifact:
+        description: Upload the review report artifact when true (requires report_path)
+        type: boolean
+        default: false
+      report_artifact_name:
+        description: Artifact name for the uploaded review report (empty = review-report)
+        type: string
+        default: ''
       skip_on_missing_secrets:
         description: Skip the review cleanly when the required engine secret is absent (fork-friendly)
         type: boolean
@@ -139,6 +147,18 @@ on:
       skipped:
         description: True when the review was skipped because the required engine secret was missing and skip_on_missing_secrets was true
         value: ${{ jobs.review.outputs.skipped }}
+      verdict:
+        description: Review verdict from the report file (clean or issues; empty when no report was produced)
+        value: ${{ jobs.review.outputs.verdict }}
+      open_bot_threads:
+        description: Open bot thread count from the report counts (empty when no report was produced)
+        value: ${{ jobs.review.outputs.open_bot_threads }}
+      open_introduced_important:
+        description: Open introduced important thread count from the report counts (empty when no report was produced)
+        value: ${{ jobs.review.outputs.open_introduced_important }}
+      report_path:
+        description: Path of the review report file (empty when no report was produced)
+        value: ${{ jobs.review.outputs.report_path }}
     secrets:
       CURSOR_API_KEY:
         required: false
@@ -146,7 +166,7 @@ on:
         required: false
       AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN:
         required: false
-        description: PAT com repo/pull_requests write para resolveReviewThread (opcional; default github.token)
+        description: Optional PAT with repo/pull_requests write access for resolveReviewThread (default github.token)
 
 permissions:
   pull-requests: write
@@ -158,6 +178,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       skipped: ${{ steps.validate-secret.outputs.skipped }}
+      verdict: ${{ steps.publish-report.outputs.verdict }}
+      open_bot_threads: ${{ steps.publish-report.outputs.open_bot_threads }}
+      open_introduced_important: ${{ steps.publish-report.outputs.open_introduced_important }}
+      report_path: ${{ steps.publish-report.outputs.report_path }}
 
     steps:
       - uses: actions/checkout@v5
@@ -295,3 +319,23 @@ jobs:
             --pr-id "$PR_NUMBER" \
             --source-branch "$SOURCE_BRANCH" \
             --target-branch "$TARGET_BRANCH"
+
+      - name: Publish review report outputs
+        id: publish-report
+        if: steps.validate-secret.outputs.skipped != 'true'
+        env:
+          REPORT_PATH: ${{ inputs.report_path }}
+        run: |
+          if [ -n "$REPORT_PATH" ] && [ -f "$REPORT_PATH" ]; then
+            echo "verdict=$(jq -r '.verdict // empty' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
+            echo "open_bot_threads=$(jq -r '.counts.openBotTotal // 0' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
+            echo "open_introduced_important=$(jq -r '.counts.openIntroducedImportant // 0' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
+            echo "report_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload review report artifact
+        if: ${{ inputs.upload_report_artifact == true && steps.validate-secret.outputs.skipped != 'true' && steps.publish-report.outputs.report_path != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.report_artifact_name || 'review-report' }}
+          path: ${{ inputs.report_path }}

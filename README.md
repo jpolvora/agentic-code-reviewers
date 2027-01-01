@@ -586,6 +586,8 @@ jobs:
 
 Com **OpenCode**, passe também `with: { engine: opencode, model: opencode-go/deepseek-v4-flash }` e o secret `OPENCODE_API_KEY`. O reusable workflow usa `secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token` internamente.
 
+When `report_path` is set, the reusable workflow also publishes the `verdict`, `open_bot_threads`, `open_introduced_important`, and `report_path` outputs parsed from the report file, and uploads the report artifact when `upload_report_artifact` is `true` (artifact name from `report_artifact_name`, default `review-report`).
+
 **Opção B — `curl` + `run.sh`** (sem reusable workflow):
 
 Exemplo usando **Cursor SDK**:
