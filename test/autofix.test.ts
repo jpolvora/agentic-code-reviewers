@@ -860,6 +860,36 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
     }
   });
 
+  it('auto-fix docs describe non-correctable outcomes and every summary path (CR-002)', () => {
+    const docs = fs.readFileSync(path.join(repoRoot, 'docs', 'auto-fix.md'), 'utf8');
+    assert.ok(
+      !docs.includes("aren't a correctable code issue are ignored by the sub-agent"),
+      'docs/auto-fix.md must not claim non-correctable threads are ignored',
+    );
+    assert.ok(
+      docs.includes('design-level requests get a posted `reply-only` reply and stay open'),
+      'docs/auto-fix.md must describe the reply-only outcome for non-correctable threads',
+    );
+    assert.ok(
+      docs.includes('are pre-filtered with zero engine calls'),
+      'docs/auto-fix.md must describe deterministic pre-filtering',
+    );
+    assert.ok(
+      docs.includes('but reply-only replies and/or a skipped-only auto-fix summary may still be posted'),
+      'docs/auto-fix.md must not claim a no-commit run posts nothing',
+    );
+    const agents = fs.readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8');
+    assert.ok(
+      !agents.includes('on both the mixed-run path after a successful commit/build/push/resolve cycle and the reply-only-without-fixes path'),
+      'AGENTS.md must not omit the skipped-only summary path',
+    );
+    assert.ok(agents.includes('and the skipped-only path (all pre-filtered or agent-skipped)'), 'AGENTS.md must name the skipped-only path');
+    assert.ok(
+      agents.includes('Only summaries for runs that pushed a fix carry the automatic review-round trigger note'),
+      'AGENTS.md must scope the review-round trigger note to pushed runs',
+    );
+  });
+
   it('records one outcome and reason code for every active thread evaluated', async () => {
     const root = setup();
     const config = configFor(root);
@@ -1605,11 +1635,54 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
     assert.equal(provider.replyToThread.mock.callCount(), 0);
     assert.equal(provider.postPrComment.mock.callCount(), 0);
     assert.equal(result.resolvedCount, 0);
+    // CR-001: no reply was posted on this path, so no reply-only outcome may
+    // be returned; the pushed code fix keeps its `fixed` outcome.
+    assert.ok(
+      !result.outcomes.some((o) => o.outcome === 'reply-only'),
+      `incomplete resolution must not record a reply-only outcome: ${JSON.stringify(result.outcomes)}`,
+    );
+    assert.deepEqual(result.outcomes.find((o) => o.threadId === '2'), {
+      threadId: '2',
+      outcome: 'skipped',
+      reasonCode: 'unsafe-fix',
+    });
     assert.notEqual(
       execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(),
       remoteHeadBefore,
       'the verified fix is already pushed when resolution fails; threads stay open for manual resolution',
     );
+  });
+
+  it('records no fixed or reply-only outcome when the local commit fails in a mixed run (CR-001)', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const hookPath = path.join(root, '.git', 'hooks', 'pre-commit');
+    fs.writeFileSync(hookPath, '#!/bin/sh\nexit 1\n', { encoding: 'utf8', mode: 0o755 });
+    fs.chmodSync(hookPath, 0o755);
+    const provider = providerMock([]);
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      mixedRunContext(),
+      provider,
+      mixedRunEngine(),
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(result.resolvedCount, 0);
+    assert.ok(
+      !result.outcomes.some((o) => o.outcome === 'fixed' || o.outcome === 'reply-only'),
+      `commit failure must not record fixed or reply-only outcomes: ${JSON.stringify(result.outcomes)}`,
+    );
+    assert.deepEqual(result.outcomes, [
+      { threadId: '1', outcome: 'skipped', reasonCode: 'unsafe-fix' },
+      { threadId: '2', outcome: 'skipped', reasonCode: 'unsafe-fix' },
+    ]);
+    assert.equal(provider.replyToThread.mock.callCount(), 0);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.equal(provider.postPrComment.mock.callCount(), 0);
+    assert.equal(execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(), remoteHeadBefore);
   });
 
   it('does not fail a completed push when posting a reply-only comment fails', async () => {
@@ -1618,7 +1691,7 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
     provider.replyToThread = mock.fn(async () => false);
     const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
 
-    await runAutoFixFlow(
+    const result = await runAutoFixFlow(
       configFor(root),
       mixedRunContext(),
       provider,
@@ -1635,6 +1708,24 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
       warnings.some((msg) => /reply|comment/i.test(msg)),
       'reply failure must surface as a warning',
     );
+    // CR-001: a reply that returned false was never posted, so the outcome
+    // and the posted summary must not claim it under Replied.
+    assert.ok(
+      !result.outcomes.some((o) => o.outcome === 'reply-only'),
+      `failed reply must not record a reply-only outcome: ${JSON.stringify(result.outcomes)}`,
+    );
+    assert.deepEqual(result.outcomes.find((o) => o.threadId === '2'), {
+      threadId: '2',
+      outcome: 'skipped',
+      reasonCode: 'unsafe-fix',
+    });
+    assert.equal(provider.postPrComment.mock.callCount(), 1);
+    const summary = provider.postPrComment.mock.calls[0].arguments[1] as string;
+    const repliedSection = summary.split('### Replied')[1]?.split('### Skipped')[0] ?? '';
+    const skippedSection = summary.split('### Skipped')[1] ?? '';
+    assert.ok(!repliedSection.includes('`2`'), `failed reply must not appear under Replied: ${repliedSection}`);
+    assert.ok(skippedSection.includes('`2`'), `failed reply must appear under Skipped: ${skippedSection}`);
+    assert.ok(skippedSection.includes('unsafe-fix'), `skipped entry must carry unsafe-fix: ${skippedSection}`);
   });
 
   it('GithubProvider.replyToThread posts the tagged reply without resolving the thread', async () => {
@@ -2170,6 +2261,46 @@ describe('auto-fix summary outcomes and reply-only-without-fixes path (spec 0000
     assert.deepEqual(result.outcomes, [{ threadId: '1', outcome: 'skipped', reasonCode: 'unsafe-fix' }]);
     const summary = summaryBody(provider);
     assert.ok(section(summary, /^Skipped\b/i).includes('unsafe-fix'));
+    assert.ok(!summary.includes('A new code review round will be triggered automatically'));
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+
+  it('downgrades a reply-only outcome to skipped when posting the reply throws in a reply-only run (CR-001)', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock();
+    provider.replyToThread = mock.fn(async () => {
+      throw new Error('provider unavailable');
+    });
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [],
+          resolvedThreads: [],
+          outcomes: [
+            { threadId: '1', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+          ],
+        }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      { fileReviewThreads: [thread()], allThreads: { value: [] }, pendingThreads: [] } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(provider.replyToThread.mock.callCount(), 1);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.deepEqual(result.outcomes, [{ threadId: '1', outcome: 'skipped', reasonCode: 'unsafe-fix' }]);
+    const summary = summaryBody(provider);
+    assert.ok(!section(summary, /^Replied\b/i).includes('`1`'), 'thrown reply must not appear under Replied');
+    const skipped = section(summary, /^Skipped\b/i);
+    assert.ok(skipped.includes('`1`') && skipped.includes('unsafe-fix'), `skipped section must list thread 1: ${skipped}`);
     assert.ok(!summary.includes('A new code review round will be triggered automatically'));
     assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
   });

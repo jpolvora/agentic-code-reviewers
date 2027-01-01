@@ -595,7 +595,9 @@ function assembleOutcomes(
 /**
  * Posts drafted replies for `reply-only` outcomes (spec 00008 AC4/AC5),
  * tagged with `AUTO_FIX_REPLY_ONLY_MARKER` and leaving threads unresolved.
- * Failures surface as warnings only — they never fail a completed push.
+ * Failures surface as warnings only — they never fail a completed push —
+ * but a reply that was not posted is downgraded to `skipped`/`unsafe-fix`
+ * so neither the returned outcomes nor the summary claim it was replied.
  * Callers must invoke this only after commit/build/push/resolve succeed on
  * mixed runs (AC6), or directly when no thread was fixed.
  */
@@ -607,17 +609,30 @@ async function postReplyOnlyOutcomes(
   logger: Logger,
 ): Promise<void> {
   const replyOutcomes = [...outcomeByThreadId.values()].filter(
-    (outcome) => outcome.outcome === 'reply-only' && outcome.replyBody,
+    (outcome) => outcome.outcome === 'reply-only',
   );
+  const markReplyNotPosted = (threadId: string): void => {
+    outcomeByThreadId.set(threadId, {
+      threadId,
+      outcome: 'skipped',
+      reasonCode: 'unsafe-fix',
+    });
+  };
   for (const outcome of replyOutcomes) {
     const thread = activeThreads.find((t) => String(t.threadId) === outcome.threadId);
-    if (!thread) continue;
+    if (!thread || !outcome.replyBody) {
+      logger.warn(
+        `Reply-only comment failed for thread ${outcome.threadId} — no thread or drafted reply to post; marking skipped (warning only).`,
+      );
+      markReplyNotPosted(outcome.threadId);
+      continue;
+    }
     if (config.dryRun) {
       logger.info(`[dry-run] Reply-only comment would be posted on thread ${outcome.threadId}.`);
       continue;
     }
-    const markedBody = outcome.replyBody!.includes(AUTO_FIX_REPLY_ONLY_MARKER)
-      ? outcome.replyBody!
+    const markedBody = outcome.replyBody.includes(AUTO_FIX_REPLY_ONLY_MARKER)
+      ? outcome.replyBody
       : `${AUTO_FIX_REPLY_ONLY_MARKER}\n\n${outcome.replyBody}`;
     try {
       const posted = await provider.replyToThread?.(
@@ -630,11 +645,13 @@ async function postReplyOnlyOutcomes(
         logger.warn(
           `Reply-only comment failed for thread ${outcome.threadId} — warning only; the completed push is not failed.`,
         );
+        markReplyNotPosted(outcome.threadId);
       }
     } catch (err: any) {
       logger.warn(
         `Reply-only comment failed for thread ${outcome.threadId}: ${err instanceof Error ? err.message : String(err)} — warning only; the completed push is not failed.`,
       );
+      markReplyNotPosted(outcome.threadId);
     }
   }
 }
@@ -932,11 +949,12 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
   const commitSuccess = await commitAutoFixChanges(config, logger, modifiedFiles, resolvedThreadIds);
   if (!commitSuccess) {
     logger.info('Commit local não realizado; abortando build, resolução e push.');
-    // No commit/push/resolution happened: recorded `fixed` outcomes would
-    // falsely claim the thread was fixed. Drop them so `assembleOutcomes`
-    // falls back to skipped/unsafe-fix for those threads.
+    // No commit/push/resolution happened and no reply was posted: recorded
+    // `fixed`/`reply-only` outcomes would falsely claim delivery. Drop them
+    // so `assembleOutcomes` falls back to skipped/unsafe-fix for those
+    // threads; `skipped` classifications needed no delivery and stand.
     for (const [id, outcome] of outcomeByThreadId) {
-      if (outcome.outcome === 'fixed') outcomeByThreadId.delete(id);
+      if (outcome.outcome !== 'skipped') outcomeByThreadId.delete(id);
     }
     return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
   }
@@ -983,6 +1001,12 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
         'Gate cooperativo: resolução incompleta após push bem-sucedido — replies e sumário abortados. ' +
           'O commit já está no remoto; corrija token/permissões ou resolva manualmente (skill solve-pr).',
       );
+      // The push delivered the code fix, so `fixed` stands; but no reply-only
+      // reply was posted on this path, so drop those outcomes to fall back
+      // to skipped/unsafe-fix instead of claiming a reply that never posted.
+      for (const [id, outcome] of outcomeByThreadId) {
+        if (outcome.outcome === 'reply-only') outcomeByThreadId.delete(id);
+      }
       return { resolvedCount, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
     }
 
