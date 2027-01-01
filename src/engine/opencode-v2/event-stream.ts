@@ -137,7 +137,8 @@ export function mapOpencodeV2Event(event: unknown): OpencodeV2LogEntry | undefin
     case 'session.tool.called':
     case 'session.tool.success':
     case 'session.tool.failed': {
-      const callID = typeof data.id === 'string' ? data.id : 'unknown';
+      const rawCallID = typeof data.id === 'string' ? sanitizeSummaryText(data.id) : '';
+      const callID = rawCallID || 'unknown';
       const phase = parsed.type.slice('session.tool.'.length);
       const rawToolName =
         typeof data.tool === 'string' ? data.tool : typeof data.name === 'string' ? data.name : undefined;

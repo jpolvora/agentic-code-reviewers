@@ -120,6 +120,8 @@ The runner tracks iterations via the `<!-- reviewer-round-state -->` marker. Whe
 
 The runner excludes itself from the diff by default (avoids loops). Set `AGENTIC_CODE_REVIEWERS_REVIEW_SELF=true` to review the runner's own codebase — includes the runner folder in the diff and merges `**/*.yml`, `**/*.yaml`, `**/*.sh` into the stack includes (unless `INCLUDE_PATTERNS` is explicitly set).
 
+**Diff packing and prompt log collapsing:** when the diff exceeds `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES` (default `100000`), `buildDiffPromptSection` (`src/git/diff-prompt.ts`) packs files in 3-tier priority order — Tier 1 production code and config files first, Tier 2 test files second, and Tier 3 markdown, docs, and specs last — with alphabetical ordering inside each tier. An oversized file is skipped, listed with its patch size in the English diff header, and packing continues with smaller files; diffs that fit keep the full unified diff unchanged. `logAgentPromptBeforeSend` (`src/agent/log-prompt.ts`) wraps the emitted prompt in collapsible `::group::` / `::endgroup::` markers with English labels on GitHub Actions (`GITHUB_ACTIONS=true`), keeps `##[group]` / `##[endgroup]` on Azure Pipelines, and stays ungrouped on a local terminal.
+
 ### Environment Variables
 
 All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except credentials **`CURSOR_API_KEY`** and **`OPENCODE_API_KEY`** (no prefix; `OPENCODE_API_KEY` is read by `run.sh`/CI, **not** by `env.*`). TypeScript reader: `src/env.ts` (`readEnv`, `ENV`, `env.*`).

@@ -58,7 +58,8 @@ Exact order in `src/index.ts`:
 
 - **Range:** `target...HEAD` (local) or `origin/target...origin/source` (CI).
 - **In the prompt:** source/target branch, `diffRange`, count and list of eligible paths (up to 30).
-- **Embedded diff:** `buildDiffPromptSection` injects a unified diff (small PRs) or per-file content up to the configured byte limit (default ~100 KB / `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES`, CLI `--diff-max-bytes`); the agent uses it in Phase 1 without depending solely on `git diff` via tools.
+- **Embedded diff:** `buildDiffPromptSection` injects a unified diff (small PRs) or per-file content up to the configured byte limit (default ~100 KB / `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES`, CLI `--diff-max-bytes`); the agent uses it in Phase 1 without depending solely on `git diff` via tools. When the diff exceeds the limit, files pack in 3-tier priority order — Tier 1 production code and config files first, Tier 2 test files second, and Tier 3 markdown, docs, and specs last — with alphabetical ordering inside each tier; an oversized file is skipped, listed with its patch size in the English diff header, and packing continues with smaller files, while diffs that fit keep the full unified diff unchanged.
+- **Prompt log collapsing:** `logAgentPromptBeforeSend` wraps the emitted prompt in collapsible `::group::` / `::endgroup::` markers with English labels on GitHub Actions (`GITHUB_ACTIONS=true`), keeps `##[group]` / `##[endgroup]` on Azure Pipelines, and stays ungrouped on a local terminal.
 - **Pre-mapped rules:** `buildRulesMap` resolves `.cursor/rules/*.mdc` by glob of changed files + `alwaysApply`.
 - **Patch summary log:** per eligible file (name + size in KB via `getDiffFileSummaries`).
 - **Path filter:** `getDiffFileSummaries` / `getDiffPatch` limit scope to post-include/exclude files (`buildPathArgs` + `filterFilesByScope`).
