@@ -9,8 +9,11 @@ import {
   splitReviewsForEscalation,
 } from '../src/ado/round-state.js';
 import { buildBotTag } from '../src/bot-tag.js';
+import { loadConfig } from '../src/config.js';
 import { formatFindingMetaMarker, parseFindingMetaMarker } from '../src/git/markers.js';
 import * as roundStateModule from '../src/ado/round-state.js';
+import * as postCommentsModule from '../src/ado/post-comments.js';
+import { reviewDedupKey } from '../src/ado/utils.js';
 import type {
   AdoThreadsResponse,
   CodeReviewItem,
@@ -285,5 +288,147 @@ describe('round counting rules (AC3, AC4)', () => {
       /if\s*\(\s*currentRound > 0 && \(hasOpenIssues \|\| escalate\)\s*\)/.test(indexSource),
       'persisted round state must remain gated on hasOpenIssues',
     );
+  });
+});
+
+interface MinorCapResult {
+  reviews: CodeReviewItem[];
+  suppressedMinorCount: number;
+}
+
+function applyMinorCap(
+  reviews: readonly CodeReviewItem[],
+  maxMinor: number,
+): MinorCapResult {
+  const fn = (postCommentsModule as Record<string, unknown>).applyMinorCap;
+  assert.equal(typeof fn, 'function', 'src/ado/post-comments.ts must export applyMinorCap (AC5)');
+  return (fn as (r: readonly CodeReviewItem[], cap: number) => MinorCapResult)(reviews, maxMinor);
+}
+
+function minorFinding(
+  score: number,
+  fileName: string,
+  lineNumber: number,
+  overrides: Partial<CodeReviewItem> = {},
+): CodeReviewItem {
+  return review({
+    severity: 'suggestion',
+    comment: 'minor finding',
+    score,
+    fileName,
+    lineNumber,
+    impactPaths: [fileName],
+    origin: 'introduced',
+    kind: 'minor',
+    ...overrides,
+  });
+}
+
+function withEnv(env: Record<string, string | undefined>, action: () => void): void {
+  const previous = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(env)) {
+    previous.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    action();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+describe('minor cap counting rules (AC5)', () => {
+  it('keeps highest-score net-new minors by (score desc, fileName asc, lineNumber asc) and records suppressed count (AC5)', () => {
+    const importantCritical = review({
+      severity: 'critical',
+      fileName: '/src/Z.cs',
+      lineNumber: 1,
+      score: 6,
+      origin: 'introduced',
+    });
+    const importantWarning = review({
+      severity: 'warning',
+      fileName: '/src/Y.cs',
+      lineNumber: 1,
+      score: 6,
+      origin: 'pre-existing',
+      kind: 'important',
+    });
+    const netNew = [
+      minorFinding(8, '/src/B.cs', 5),
+      minorFinding(8, '/src/A.cs', 30),
+      minorFinding(8, '/src/A.cs', 20, { origin: 'pre-existing' }),
+      minorFinding(9, '/src/A.cs', 10),
+      minorFinding(7, '/src/C.cs', 1, { kind: undefined }),
+      importantCritical,
+      importantWarning,
+    ];
+
+    const result = applyMinorCap(netNew, 2);
+
+    assert.deepEqual(
+      result.reviews.map((r) => `${r.fileName}:${r.lineNumber}`).sort(),
+      ['/src/A.cs:10', '/src/A.cs:20', '/src/Y.cs:1', '/src/Z.cs:1'],
+    );
+    assert.equal(result.suppressedMinorCount, 3);
+  });
+
+  it('keeps all findings when cap is 0 (unlimited) or larger than the minor count (AC5)', () => {
+    const netNew = [
+      minorFinding(7, '/src/A.cs', 1),
+      minorFinding(9, '/src/B.cs', 2),
+      review({ severity: 'critical', fileName: '/src/C.cs', lineNumber: 3, score: 10 }),
+    ];
+
+    assert.deepEqual(applyMinorCap(netNew, 0), { reviews: netNew, suppressedMinorCount: 0 });
+    assert.deepEqual(applyMinorCap(netNew, 5), { reviews: netNew, suppressedMinorCount: 0 });
+  });
+
+  it('caps only net-new minors after deduplication against existingKeys (AC5)', () => {
+    const duplicate = minorFinding(10, '/src/Dup.cs', 1);
+    const existingKeys = new Map<string, boolean>([
+      [reviewDedupKey(duplicate.fileName, duplicate.lineNumber), true],
+    ]);
+    const plan = postCommentsModule.getCodeReviewPostingPlan(
+      postCommentsModule.parseCodeReviewResponse({
+        reviews: [duplicate, minorFinding(8, '/src/Keep.cs', 2), minorFinding(6, '/src/Drop.cs', 3)],
+        resolvedThreads: [],
+        reviewSummary: '',
+      }),
+    );
+    const netNew = postCommentsModule.getNewReviewsFromPlan(plan.reviewsJson, existingKeys);
+
+    assert.equal(netNew.length, 2);
+    const result = applyMinorCap(netNew, 1);
+    assert.deepEqual(result.reviews.map((r) => r.fileName), ['/src/Keep.cs']);
+    assert.equal(result.suppressedMinorCount, 1);
+  });
+
+  it('resolves --max-minor and AGENTIC_CODE_REVIEWERS_MAX_MINOR with CLI precedence and unlimited default (AC5)', () => {
+    const isolated = {
+      CURSOR_API_KEY: 'cursor_test',
+      GITHUB_ACTIONS: undefined,
+      GITHUB_REPOSITORY: undefined,
+      GITHUB_REF: undefined,
+      GITHUB_TOKEN: undefined,
+      GH_TOKEN: undefined,
+      TF_BUILD: undefined,
+      SYSTEM_COLLECTIONURI: undefined,
+      AGENTIC_CODE_REVIEWERS_MAX_MINOR: undefined,
+    };
+    const args = ['--dry-run', '--source-branch', 'refs/heads/feature'];
+
+    withEnv(isolated, () => {
+      assert.equal((loadConfig(args) as Record<string, unknown>).maxMinor, 0);
+      assert.equal((loadConfig([...args, '--max-minor', '-1']) as Record<string, unknown>).maxMinor, 0);
+    });
+    withEnv({ ...isolated, AGENTIC_CODE_REVIEWERS_MAX_MINOR: '2' }, () => {
+      assert.equal((loadConfig(args) as Record<string, unknown>).maxMinor, 2);
+      assert.equal((loadConfig([...args, '--max-minor', '3']) as Record<string, unknown>).maxMinor, 3);
+    });
   });
 });

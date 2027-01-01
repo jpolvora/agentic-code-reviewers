@@ -167,4 +167,25 @@ describe('parseAgentReviewOutput', () => {
     );
     assert.equal(filterPublishableReviews(parsed.reviews).length, 3);
   });
+
+  it('derives important kind for critical findings and rejects explicit critical+minor through the publishable gate (AC6)', () => {
+    const parsed = parseAgentReviewOutput(
+      '```json\n{"reviews":[' +
+        '{"fileName":"/src/A.cs","lineNumber":10,"severity":"critical","comment":"a","score":9,"developerAction":"fix-code","analysis":"a","impactPaths":["/src/A.cs"]},' +
+        '{"fileName":"/src/B.cs","lineNumber":20,"severity":"critical","comment":"b","score":9,"kind":"minor","developerAction":"fix-code","analysis":"b","impactPaths":["/src/B.cs"]},' +
+        '{"fileName":"/src/C.cs","lineNumber":30,"severity":"warning","comment":"c","score":7,"kind":"minor","developerAction":"fix-code","analysis":"c","impactPaths":["/src/C.cs"]}' +
+        '],"resolvedThreads":[],"reviewSummary":""}\n```',
+    );
+
+    assert.equal(parsed.reviews[0]!.kind, 'important');
+    assert.equal(parsed.reviews[1]!.kind, 'minor');
+    assert.equal(parsed.reviews[2]!.kind, 'minor');
+    assert.deepEqual(
+      filterPublishableReviews(parsed.reviews).map((r) => [r.severity, r.kind]),
+      [
+        ['critical', 'important'],
+        ['warning', 'minor'],
+      ],
+    );
+  });
 });

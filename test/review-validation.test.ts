@@ -72,6 +72,24 @@ describe('isPublishableReview', () => {
     assert.deepEqual(filterPublishableReviews([badOrigin, badKind]), []);
   });
 
+  it('rejects minor findings paired with critical severity (AC6)', () => {
+    const minorCritical = validReview({ severity: 'critical', kind: 'minor' });
+    const preExistingMinorCritical = validReview({
+      severity: 'critical',
+      kind: 'minor',
+      origin: 'pre-existing',
+    });
+
+    assert.equal(isPublishableReview(minorCritical), false);
+    assert.equal(isPublishableReview(preExistingMinorCritical), false);
+    assert.equal(isPublishableReview(validReview({ severity: 'critical', kind: 'important' })), true);
+    assert.equal(isPublishableReview(validReview({ severity: 'warning', kind: 'minor' })), true);
+    assert.equal(isPublishableReview(validReview({ severity: 'suggestion', kind: 'minor' })), true);
+
+    const accepted = validReview({ severity: 'warning', kind: 'minor' });
+    assert.deepEqual(filterPublishableReviews([minorCritical, accepted]), [accepted]);
+  });
+
   it('accepts omitted origin/kind and pins derived defaults in the posted marker (AC3)', () => {
     assert.equal(isPublishableReview(validReview({ origin: undefined, kind: undefined })), true);
 
