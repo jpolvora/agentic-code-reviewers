@@ -1433,3 +1433,409 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
     assert.equal(posts.filter((entry) => entry.method === 'PATCH').length, 0);
   });
 });
+
+describe('auto-fix summary outcomes and reply-only-without-fixes path (spec 00008 AC7-AC8)', () => {
+  const botTag = 'Agentic Code Reviewer test';
+  const draftedReply = 'This changes the public API; please confirm the intended design first.';
+  const secondReply = 'Renaming the table requires a migration plan before a local fix.';
+  const tempDirs: string[] = [];
+  const logger = {
+    info: () => {},
+    error: () => {},
+    warn: () => {},
+    debug: () => {},
+    section: () => {},
+  } as any;
+
+  afterEach(() => {
+    while (tempDirs.length) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function setup(files: Record<string, string>): { root: string; remote: string } {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autofix-summary-'));
+    const remote = fs.mkdtempSync(path.join(os.tmpdir(), 'autofix-summary-remote-'));
+    tempDirs.push(root, remote);
+    fs.mkdirSync(path.join(root, 'skills'));
+    fs.writeFileSync(path.join(root, 'skills', 'AUTO_FIX.md'), 'dummy prompt');
+    for (const [name, content] of Object.entries(files)) {
+      fs.writeFileSync(path.join(root, name), content);
+    }
+    execSync('git init -b master', { cwd: root, stdio: 'ignore' });
+    execSync('git init --bare', { cwd: remote, stdio: 'ignore' });
+    execSync(`git remote add origin "${remote}"`, { cwd: root, stdio: 'ignore' });
+    execSync('git config user.name "test"', { cwd: root, stdio: 'ignore' });
+    execSync('git config user.email "test@example.com"', { cwd: root, stdio: 'ignore' });
+    execSync('git add . && git commit -m "initial"', { cwd: root, stdio: 'ignore' });
+    execSync('git push -u origin master', { cwd: root, stdio: 'ignore' });
+    return { root, remote };
+  }
+
+  function configFor(root: string, overrides: Record<string, unknown> = {}): any {
+    return {
+      repoRoot: root,
+      runnerRoot: root,
+      dryRun: false,
+      autoFix: true,
+      provider: 'github',
+      organization: 'o',
+      repositoryName: 'r',
+      pullRequestId: 1,
+      project: '',
+      botTag,
+      autoFixBuildCommand: null,
+      ...overrides,
+    };
+  }
+
+  function changedFiles(files: string[]): any {
+    return Object.assign([...files], { allChangedFiles: files });
+  }
+
+  function thread(overrides: Record<string, unknown> = {}): any {
+    return {
+      threadId: '1',
+      filePath: '/file.txt',
+      lineNumber: 1,
+      status: 'active',
+      summary: 'Missing null guard',
+      description: 'Missing null guard on line 1.',
+      botCommentId: 100,
+      hasResolutionReply: false,
+      origin: 'introduced',
+      kind: 'important',
+      ...overrides,
+    };
+  }
+
+  function jsonResponse(payload: Record<string, unknown>): string {
+    return `\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
+  }
+
+  function providerMock(): any {
+    return {
+      resolvePullRequestReviewThreads: mock.fn(async () => 1),
+      postPrComment: mock.fn(async () => true),
+      replyToThread: mock.fn(async () => true),
+    };
+  }
+
+  function summaryBody(provider: any): string {
+    assert.equal(provider.postPrComment.mock.callCount(), 1, 'expected exactly one auto-fix summary post');
+    const body = provider.postPrComment.mock.calls[0].arguments[1] as string;
+    assert.ok(body.includes(AUTO_FIX_SUMMARY_MARKER), 'summary must carry AUTO_FIX_SUMMARY_MARKER');
+    return body;
+  }
+
+  function sectionsOf(summary: string): Array<{ heading: string; body: string }> {
+    const sections: Array<{ heading: string; body: string }> = [];
+    let current: { heading: string; body: string } | undefined;
+    for (const line of summary.split(/\r?\n/)) {
+      const match = line.match(/^#{2,4}\s+(.+?)\s*$/);
+      if (match) {
+        current = { heading: match[1], body: '' };
+        sections.push(current);
+      } else if (current) {
+        current.body += `${line}\n`;
+      }
+    }
+    return sections;
+  }
+
+  function section(summary: string, heading: RegExp): string {
+    const sections = sectionsOf(summary);
+    const match = sections.find((entry) => heading.test(entry.heading));
+    assert.ok(
+      match,
+      `expected summary section ${heading}; got [${sections.map((entry) => entry.heading).join(' | ')}]\n${summary}`,
+    );
+    return match.body;
+  }
+
+  function assertNoGitMutation(root: string, remote: string, headBefore: string, remoteHeadBefore: string): void {
+    assert.equal(execSync('git status --porcelain', { cwd: root, encoding: 'utf8' }).trim(), '');
+    assert.equal(execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim(), headBefore);
+    assert.equal(execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(), remoteHeadBefore);
+    assert.doesNotMatch(execSync('git log -1 --format=%s', { cwd: root, encoding: 'utf8' }), /auto-fix issues from review threads/);
+  }
+
+  it('posts every drafted reply and the auto-fix summary in a reply-only run without creating a commit or pushing', async () => {
+    const { root, remote } = setup({
+      'file.txt': 'line 1\nline 2\nline 3',
+      'design.txt': 'design draft\n',
+    });
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async (_config: any, task: any) => ({
+        fullText: task.name.includes('design.txt')
+          ? jsonResponse({
+              replacements: [],
+              resolvedThreads: [],
+              outcomes: [
+                { threadId: '2', outcome: 'reply-only', reasonCode: 'design-level', replyBody: secondReply },
+              ],
+            })
+          : jsonResponse({
+              replacements: [],
+              resolvedThreads: [],
+              outcomes: [
+                { threadId: '1', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+              ],
+            }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [
+          thread({ threadId: '1', filePath: '/file.txt', lineNumber: 1, summary: 'Redesign the API' }),
+          thread({ threadId: '2', filePath: '/design.txt', lineNumber: 1, summary: 'Rename the table' }),
+          thread({ threadId: '3', origin: 'pre-existing', kind: 'important' }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt', 'design.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 2);
+    assert.equal(provider.replyToThread.mock.callCount(), 2);
+    const sentReplies = provider.replyToThread.mock.calls
+      .map((call) => [call.arguments[0], call.arguments[2]].filter((v): v is string => typeof v === 'string').join('\n'))
+      .join('\n');
+    assert.ok(sentReplies.includes(AUTO_FIX_REPLY_ONLY_MARKER));
+    assert.ok(sentReplies.includes(draftedReply));
+    assert.ok(sentReplies.includes(secondReply));
+    assert.ok(summaryBody(provider).includes(AUTO_FIX_SUMMARY_MARKER));
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.equal(result.resolvedCount, 0);
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+
+  it('posts no replies or summary and leaves git untouched in a dry-run reply-only run', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [],
+          resolvedThreads: [],
+          outcomes: [
+            { threadId: '1', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+          ],
+        }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    await runAutoFixFlow(
+      configFor(root, { dryRun: true }),
+      { fileReviewThreads: [thread()], allThreads: { value: [] }, pendingThreads: [] } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(provider.replyToThread.mock.callCount(), 0);
+    assert.equal(provider.postPrComment.mock.callCount(), 0);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+
+  it('summary in a mixed run lists Fixed, Replied, and Skipped threads with their reason codes and open reply state', async () => {
+    const { root, remote } = setup({
+      'file.txt': 'line 1\nline 2\nline 3',
+      'design.txt': 'design draft\n',
+    });
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async (_config: any, task: any) => ({
+        fullText: task.name.includes('design.txt')
+          ? jsonResponse({
+              replacements: [],
+              resolvedThreads: [],
+              outcomes: [
+                { threadId: '2', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+              ],
+            })
+          : jsonResponse({
+              replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+              resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+              outcomes: [{ threadId: '1', outcome: 'fixed' }],
+            }),
+      })),
+    } as any;
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [
+          thread({ threadId: '1', filePath: '/file.txt', lineNumber: 1 }),
+          thread({ threadId: '2', filePath: '/design.txt', lineNumber: 1, summary: 'Redesign the API' }),
+          thread({ threadId: '3', filePath: '/file.txt', lineNumber: 2, origin: 'pre-existing', kind: 'important' }),
+          thread({ threadId: '4', filePath: '/file.txt', lineNumber: 3, origin: 'introduced', kind: 'minor' }),
+          thread({ threadId: '5', filePath: '/outside.txt', lineNumber: 1 }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt', 'design.txt']),
+    );
+
+    assert.notEqual(
+      execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(),
+      remoteHeadBefore,
+      'an unresolved reply-only thread must not block pushing verified fixed threads',
+    );
+    const resolvedItems = provider.resolvePullRequestReviewThreads.mock.calls[0].arguments[2] as any[];
+    assert.deepEqual(resolvedItems.map((item) => String(item.threadId)), ['1']);
+
+    const summary = summaryBody(provider);
+    const fixed = section(summary, /^Fixed\b/i);
+    const replied = section(summary, /^Replied\b/i);
+    const skipped = section(summary, /^Skipped\b/i);
+
+    assert.match(fixed, /\b1\b/);
+    assert.ok(!/\b[2-5]\b/.test(fixed), `fixed section must list only fixed threads: ${fixed}`);
+    assert.match(replied, /\b2\b/);
+    assert.ok(replied.includes('design-level'), `replied section should include design-level: ${replied}`);
+    assert.match(replied, /\b(open|unresolved)\b/i, 'replied section must make the open state explicit');
+    for (const [id, reasonCode] of [
+      ['3', 'pre-existing'],
+      ['4', 'minor'],
+      ['5', 'cause-outside-diff'],
+    ]) {
+      assert.match(skipped, new RegExp(`\\b${id}\\b`), `skipped section must list thread ${id}: ${skipped}`);
+      assert.ok(skipped.includes(reasonCode), `skipped section must include ${reasonCode}: ${skipped}`);
+    }
+  });
+
+  it('summary in a reply-only run without fixes lists Fixed, Replied, and Skipped sections with reason codes', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [],
+          resolvedThreads: [],
+          outcomes: [
+            { threadId: '1', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+          ],
+        }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [
+          thread({ threadId: '1', summary: 'Redesign the API' }),
+          thread({ threadId: '2', lineNumber: 2, origin: 'pre-existing', kind: 'important' }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(provider.replyToThread.mock.callCount(), 1);
+    assert.equal(result.resolvedCount, 0);
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+
+    const summary = summaryBody(provider);
+    const fixed = section(summary, /^Fixed\b/i);
+    const replied = section(summary, /^Replied\b/i);
+    const skipped = section(summary, /^Skipped\b/i);
+    assert.ok(!/\b1\b/.test(fixed) && !/\b2\b/.test(fixed), 'no thread should be listed as fixed');
+    assert.match(replied, /\b1\b/);
+    assert.ok(replied.includes('design-level'), `replied section should include design-level: ${replied}`);
+    assert.match(replied, /\b(open|unresolved)\b/i);
+    assert.ok(!/\b2\b/.test(replied), `replied section must list only replied threads: ${replied}`);
+    assert.match(skipped, /\b2\b/);
+    assert.ok(skipped.includes('pre-existing'), `skipped section should include pre-existing: ${skipped}`);
+  });
+
+  it('AdoProvider reply-only run posts tagged thread replies and the outcome summary without resolving threads or pushing', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = new AdoProvider();
+    const config = configFor(root, {
+      provider: 'azuredevops',
+      project: 'p',
+      repositoryName: 'r',
+      adoAccessToken: 'token',
+    });
+    await provider.initialize(config, logger);
+    const posts: Array<{ path: string; body: any }> = [];
+    const patch = mock.fn(async () => {
+      throw new Error('reply-only run must not PATCH thread status');
+    });
+    (provider as any).ado.post = async (postPath: string, body: unknown) => {
+      posts.push({ path: postPath, body });
+      return { id: 1 };
+    };
+    (provider as any).ado.patch = patch;
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [],
+          resolvedThreads: [],
+          outcomes: [
+            { threadId: '1', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+          ],
+        }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    await runAutoFixFlow(
+      config,
+      {
+        fileReviewThreads: [
+          thread({ threadId: '1', summary: 'Redesign the API', botCommentId: 200 }),
+          thread({ threadId: '2', lineNumber: 2, origin: 'pre-existing', kind: 'important' }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    const replyPost = posts.find((entry) => /\/threads\/1\/comments\?api-version=7\.1$/.test(entry.path));
+    assert.ok(replyPost, `expected a thread comment reply post; got ${posts.map((p) => p.path).join(', ')}`);
+    assert.ok(replyPost.body.content.includes(AUTO_FIX_REPLY_ONLY_MARKER));
+    assert.ok(replyPost.body.content.includes(draftedReply));
+    assert.equal(replyPost.body.parentCommentId, 200);
+    const summaryPost = posts.find((entry) => /\/pullRequests\/1\/threads\?api-version=7\.1$/.test(entry.path));
+    assert.ok(summaryPost, 'expected a summary post on the PR');
+    const summary = summaryPost.body.comments[0].content as string;
+    assert.ok(summary.includes(AUTO_FIX_SUMMARY_MARKER));
+    const fixed = section(summary, /^Fixed\b/i);
+    assert.ok(!/\b1\b/.test(fixed) && !/\b2\b/.test(fixed), 'no thread should be listed as fixed');
+    assert.ok(section(summary, /^Replied\b/i).includes('design-level'));
+    assert.ok(section(summary, /^Skipped\b/i).includes('pre-existing'));
+    assert.equal(patch.mock.callCount(), 0);
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+});
