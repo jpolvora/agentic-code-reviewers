@@ -344,7 +344,7 @@
       "ship": {
         "model": "opencode-go/claude-haiku-5-5",
         "effort": "low",
-        "agent": "opencode"
+        "agent": "claude"
       },
       "retro": {
         "model": "gemini-helium-medium",
