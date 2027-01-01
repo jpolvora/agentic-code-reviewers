@@ -109,6 +109,7 @@
     "opencode-go/subq-savant-1.4-free",
     "claude-opus-5-5-high",
     "claude-sonnet-5-5-medium",
+    "claude-haiku-5-5",
     "gemini-4-hydrogen-low",
     "gemini-4-neon-high",
     "gemini-helium-high",
@@ -342,9 +343,9 @@
         "agent": "opencode"
       },
       "ship": {
-        "model": "opencode-go/beam-contributor",
+        "model": "claude-haiku-5-5",
         "effort": "low",
-        "agent": "opencode"
+        "agent": "claude"
       },
       "retro": {
         "model": "gemini-helium-medium",
