@@ -6,7 +6,7 @@ source: github
 sourceIssue: 40
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/40
 type: feature
-status: awaiting-approval
+status: implemented
 specDate: 2027-01-01
 priority: high
 ---
