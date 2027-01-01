@@ -14,7 +14,7 @@ import { formatFindingMetaMarker, parseFindingMetaMarker } from '../src/git/mark
 import * as roundStateModule from '../src/ado/round-state.js';
 import * as postCommentsModule from '../src/ado/post-comments.js';
 import { reviewDedupKey } from '../src/ado/utils.js';
-import { getPullRequestReviewContext } from '../src/ado/review-context.js';
+import { filterGatePendingThreads, getPullRequestReviewContext } from '../src/ado/review-context.js';
 import { GithubProvider } from '../src/provider/github.js';
 import type {
   AdoThreadsResponse,
@@ -399,6 +399,74 @@ describe('round counting rules (AC3, AC4)', () => {
     );
     assert.equal(controlOnly.pendingThreads.length, 0);
     assert.equal(hasIntroducedOpenIssues([], controlOnly.pendingThreads), false);
+  });
+
+  it('keeps a file finding that quotes the round-state marker in pending threads (CR-001)', async () => {
+    const quotedBody = `${BOT}\n⚠️ **WARNING:** this finding quotes ${ROUND_STATE_MARKER} in its prose\n\n${formatFindingMetaMarker({ origin: 'introduced', kind: 'important', severity: 'warning' })}`;
+    const context = await getPullRequestReviewContext(
+      {
+        get: async () => ({
+          value: [
+            {
+              id: 12,
+              status: 'active',
+              threadContext: { filePath: '/src/Quoted.cs', rightFileStart: { line: 7 } },
+              comments: [{ id: 1200, parentCommentId: 0, content: quotedBody, commentType: 1 }],
+            },
+          ],
+        }),
+      } as never,
+      7,
+      BOT,
+      () => {},
+    );
+    assert.equal(context.pendingThreads.length, 1);
+    assert.equal(context.pendingThreads[0].filePath, '/src/Quoted.cs');
+    assert.equal(context.pendingThreads[0].origin, 'introduced');
+    assert.equal(context.pendingThreads[0].kind, 'important');
+    assert.equal(filterGatePendingThreads(context.pendingThreads).length, 1);
+    assert.equal(context.fileReviewThreads.length, 1);
+    assert.equal(hasIntroducedOpenIssues([], context.pendingThreads), true);
+  });
+
+  it('documents introduced-only round counting and logs the pre-existing skip (CR-002)', () => {
+    const indexSource = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    assert.ok(
+      /Round \$\{currentRound\} not incremented: only pre-existing findings\/threads are open\./.test(indexSource),
+      'src/index.ts must log when round persistence is skipped because only pre-existing findings/threads are open',
+    );
+    assert.ok(
+      /wouldPostReviewsPre\.length > 0 \|\| gatePendingBeforePost\.length > 0/.test(indexSource),
+      'the skip log must fire only when pre-existing candidates exist',
+    );
+
+    const flowAnalysis = readFileSync(new URL('../docs/flow-analysis.md', import.meta.url), 'utf8');
+    assert.ok(
+      flowAnalysis.includes('introduced net-new findings or introduced open pending bot threads'),
+      'docs/flow-analysis.md must describe introduced-only escalation/persistence counting',
+    );
+    assert.ok(
+      flowAnalysis.includes('legacy markerless thread or an omitted `origin` counts as introduced'),
+      'docs/flow-analysis.md must state legacy markerless/omitted origin counts as introduced',
+    );
+    assert.ok(
+      !flowAnalysis.includes('there are new reviews or pending bot threads'),
+      'docs/flow-analysis.md must not describe escalation on generic new reviews/pending threads',
+    );
+
+    const scoreCalc = readFileSync(new URL('../docs/score_calc.md', import.meta.url), 'utf8');
+    assert.ok(
+      scoreCalc.includes('introduced net-new findings or introduced open pending bot threads'),
+      'docs/score_calc.md must describe introduced-only escalation counting',
+    );
+    assert.ok(
+      scoreCalc.includes('legacy markerless/omitted `origin` counts as introduced'),
+      'docs/score_calc.md must state legacy markerless/omitted origin counts as introduced',
+    );
+    assert.ok(
+      /not `nit`/.test(scoreCalc) && scoreCalc.includes('discards true nits'),
+      'docs/score_calc.md must document the important/minor vocabulary rationale vs the discarded nit tier',
+    );
   });
 });
 

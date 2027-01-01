@@ -627,6 +627,13 @@ async function main(): Promise<void> {
           `[dry-run] Rodada ${currentRound}${config.maxRounds > 0 ? `/${config.maxRounds}` : ''}` +
             (escalate ? ` — ESCALONAMENTO (suprimiria ${suppressedCount} não-crítico(s); revisão humana).` : '.'),
         );
+      } else if (
+        currentRound > 0 &&
+        !hasOpenIssues &&
+        !escalate &&
+        (wouldPostReviewsPre.length > 0 || gatePendingBeforePost.length > 0)
+      ) {
+        logger.info(`[dry-run] Round ${currentRound} not incremented: only pre-existing findings/threads are open.`);
       }
     }
   } else if (hasContext) {
@@ -692,6 +699,13 @@ async function main(): Promise<void> {
         priorRoundState,
         (msg) => logger.info(msg),
       );
+    } else if (
+      currentRound > 0 &&
+      !hasOpenIssues &&
+      !escalate &&
+      (wouldPostReviewsPre.length > 0 || gatePendingBeforePost.length > 0)
+    ) {
+      logger.info(`Round ${currentRound} not incremented: only pre-existing findings/threads are open.`);
     }
   }
 

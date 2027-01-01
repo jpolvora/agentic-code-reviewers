@@ -65,8 +65,10 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
 
     const rawContent = firstComment.content;
     // The round-state control thread is runner bookkeeping, not a finding:
-    // never count it as a pending (introduced) thread.
-    if (commentHasRoundStateMarker(rawContent)) {
+    // never count it as a pending (introduced) thread. Restrict to general
+    // threads (no filePath) so a genuine file finding quoting the marker in
+    // its prose is not dropped.
+    if (!thread.threadContext?.filePath && commentHasRoundStateMarker(rawContent)) {
       continue;
     }
     const isBot = isAgenticReviewerComment(rawContent);

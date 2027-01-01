@@ -289,9 +289,9 @@ Guarantees termination of the **fix ↔ review** loop (manual, `sdw-fixer`, or C
 
 - **Persistent state:** general thread (no `filePath`) with marker `<!-- reviewer-round-state -->` and `Rodada: N`. Read via `parseRoundStateFromThreads` (from `allThreads`), updated via PATCH (a single thread, no spam).
 - **Current round** = previous rounds + 1 (only with ADO context).
-- **Escalation** (`decideRoundEscalation`): when `currentRound > maxRounds` (`AGENTIC_CODE_REVIEWERS_MAX_ROUNDS`, default 10; `0` disables) **and** there are new reviews or pending bot threads.
+- **Escalation** (`decideRoundEscalation`): when `currentRound > maxRounds` (`AGENTIC_CODE_REVIEWERS_MAX_ROUNDS`, default 10; `0` disables) **and** there are introduced open issues — introduced net-new findings or introduced open pending bot threads (`hasIntroducedOpenIssues`). Only `pre-existing` findings/threads are excluded; a legacy markerless thread or an omitted `origin` counts as introduced.
 - **In escalation:** `splitReviewsForEscalation` keeps only `critical`; warnings/suggestions are suppressed; `persistRoundState` writes the **human review recommended** notice. Confirmed thread resolution proceeds normally.
-- **Persistence:** only when the round had issues (`hasOpenIssues || escalate`). Dry-run just logs the decision (no POST/PATCH).
+- **Persistence:** only when the round had introduced open issues (`hasOpenIssues || escalate`, where `hasOpenIssues` counts only introduced net-new findings and introduced open pending bot threads; legacy markerless/omitted origin counts as introduced). When every candidate is pre-existing, persistence is skipped and the run log states the round was not incremented because only pre-existing findings/threads are open. Dry-run just logs the decision (no POST/PATCH).
 
 This complements the recall of round 1 (completeness mandate in `SYSTEM_PROMPT.md` + the class-generalization step 2.5): round 1 tends to find everything; the budget ensures residual rounds don't generate infinite findings.
 
