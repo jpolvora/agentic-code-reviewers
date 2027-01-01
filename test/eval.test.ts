@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,13 @@ import { describe, it } from 'node:test';
 // - src/eval/run-eval.ts exports runEval(options); offline (default, no --live)
 //   needs no credentials and never invokes an engine; --live accepts an injectable
 //   reviewRunner for isolated temp git repo dry-runs.
+// - Calibration report records engine, model, variant, reviewLevel, promptHash
+//   (SHA-256 of skills/SYSTEM_PROMPT.md + skills/CODE_REVIEW.md) and per-class
+//   precision/recall per measured configuration (AC4).
+// - Manifest validation rejects malformed JSON or missing mandatory expectations
+//   before any live reviewRunner/agent invocation (AC5).
+// - Scorer applies declared line tolerance (per expectation or per scenario) when
+//   matching findings on the expected file (AC6, INV1).
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST_PATH = join(ROOT, 'fixtures/eval/manifest.json');
 const SCHEMA_PATH = join(ROOT, 'fixtures/eval/schema.json');
@@ -333,5 +341,311 @@ describe('AC3 + INV2: offline default and isolated live dry-runs', () => {
       '',
       'host repository must remain clean after an interrupted live run',
     );
+  });
+});
+
+const MULTI_LINE_DIFF =
+  '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,0 +1,40 @@\n' +
+  Array.from({ length: 40 }, () => '+line').join('\n') +
+  '\n';
+
+const SYSTEM_PROMPT = readFileSync(join(ROOT, 'skills/SYSTEM_PROMPT.md'), 'utf8');
+const CODE_REVIEW_PROMPT = readFileSync(join(ROOT, 'skills/CODE_REVIEW.md'), 'utf8');
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+const PROMPT_HASHES = new Set([sha256(SYSTEM_PROMPT + CODE_REVIEW_PROMPT), sha256(`${SYSTEM_PROMPT}\n${CODE_REVIEW_PROMPT}`)]);
+
+function validScenario(overrides: Record<string, unknown> = {}): any {
+  return scenario({
+    baseFiles: [{ path: 'src/app.ts', content: 'export const value = 1;\n' }],
+    headFiles: [{ path: 'src/app.ts', content: 'export const value = 2;\n' }],
+    ...overrides,
+  });
+}
+
+function configOf(report: any): any {
+  return Array.isArray(report?.configurations) ? report.configurations[0] : report;
+}
+
+function classBuckets(entry: any): Record<string, any> {
+  return entry?.perClass ?? entry?.classes ?? entry?.byClass ?? {};
+}
+
+describe('AC4: calibration report', () => {
+  it('records engine, model, variant, review level, prompt hash and per-class precision/recall', async () => {
+    const runEval = await loadRunEval();
+    const manifest = {
+      scenarios: [
+        validScenario({ id: 'AC4-BUG-1', expectations: [{ file: 'src/app.ts', line: 10, lineTolerance: 2, mustPost: true }] }),
+        validScenario({ id: 'AC4-BUG-2', expectations: [{ file: 'src/app.ts', line: 20, lineTolerance: 2, mustPost: true }] }),
+        validScenario({
+          id: 'AC4-BAIT-1',
+          class: 'false-positive-bait',
+          expectations: [{ file: 'src/app.ts', line: 5, lineTolerance: 0, mustNotPost: true }],
+        }),
+        validScenario({
+          id: 'AC4-BAIT-2',
+          class: 'false-positive-bait',
+          expectations: [{ file: 'src/app.ts', line: 6, lineTolerance: 0, mustNotPost: true }],
+        }),
+      ],
+    };
+    const captures = {
+      'AC4-BUG-1': { output: capture([finding({ lineNumber: 11 })]), diffText: MULTI_LINE_DIFF },
+      'AC4-BUG-2': { output: capture([]), diffText: MULTI_LINE_DIFF },
+      'AC4-BAIT-1': { output: capture([finding({ lineNumber: 5 })]), diffText: MULTI_LINE_DIFF },
+      'AC4-BAIT-2': { output: capture([finding({ score: 4, lineNumber: 6 })]), diffText: MULTI_LINE_DIFF },
+    };
+
+    const report = await runEval({
+      cwd: ROOT,
+      manifest,
+      captures,
+      engine: 'opencode-v2',
+      model: 'opencode-go/hy4-flash',
+      variant: 'high',
+      reviewLevel: 'deep',
+    });
+    const config = configOf(report);
+    assert.equal(config.engine, 'opencode-v2');
+    assert.equal(config.model, 'opencode-go/hy4-flash');
+    assert.equal(config.variant, 'high');
+    assert.equal(config.reviewLevel, 'deep');
+    assert.ok(
+      PROMPT_HASHES.has(config.promptHash),
+      `promptHash must be SHA-256 of skills/SYSTEM_PROMPT.md + skills/CODE_REVIEW.md, got ${config.promptHash}`,
+    );
+
+    const classes = classBuckets(config);
+    assert.equal(classes['introduced-bug'].precision, 1, 'TP=1, FP=0 -> precision 1');
+    assert.equal(classes['introduced-bug'].recall, 0.5, 'TP=1, FN=1 -> recall 0.5');
+    assert.equal(classes['introduced-bug'].missed, 1, 'missed introduced-bug stays counted');
+    assert.equal(classes['false-positive-bait'].precision, 0, 'publishable bait finding -> precision 0');
+    assert.equal(classes['false-positive-bait'].falsePositives, 1);
+  });
+
+  it('orders measured configurations and scenarios deterministically with per-config precision/recall', async () => {
+    const runEval = await loadRunEval();
+    const base = {
+      cwd: ROOT,
+      manifest: {
+        scenarios: [
+          validScenario({ id: 'AC4-Z', expectations: [{ file: 'src/app.ts', line: 3, lineTolerance: 1, mustPost: true }] }),
+          validScenario({ id: 'AC4-A', expectations: [{ file: 'src/app.ts', line: 1, lineTolerance: 1, mustPost: true }] }),
+        ],
+      },
+      captures: {
+        'AC4-Z': { output: capture([finding({ lineNumber: 3 })]), diffText: MULTI_LINE_DIFF },
+        'AC4-A': { output: capture([finding({ lineNumber: 1 })]), diffText: MULTI_LINE_DIFF },
+      },
+      configurations: [
+        { engine: 'opencode-v2', model: 'z-model', variant: 'high', reviewLevel: 'deep' },
+        { engine: 'cursor-sdk', model: 'a-model', variant: 'low', reviewLevel: 'quick' },
+      ],
+    };
+
+    const report = await runEval(base);
+    assert.ok(Array.isArray(report?.configurations), 'report must list every measured configuration');
+    assert.equal(report.configurations.length, 2);
+    assert.equal(report.configurations[0].engine, 'cursor-sdk');
+    assert.equal(report.configurations[0].model, 'a-model');
+    assert.equal(report.configurations[0].reviewLevel, 'quick');
+    assert.equal(report.configurations[1].engine, 'opencode-v2');
+    assert.equal(report.configurations[1].model, 'z-model');
+    assert.equal(report.configurations[1].reviewLevel, 'deep');
+    for (const entry of report.configurations) {
+      assert.ok(PROMPT_HASHES.has(entry.promptHash), 'each configuration must record the runtime prompt hash');
+      assert.equal(classBuckets(entry)['introduced-bug'].precision, 1);
+      assert.equal(classBuckets(entry)['introduced-bug'].recall, 1);
+      assert.deepEqual(
+        (entry.results ?? []).map((r: any) => r.scenarioId),
+        ['AC4-A', 'AC4-Z'],
+        'scenario results must sort by scenario id',
+      );
+    }
+    assert.equal(JSON.stringify(report), JSON.stringify(await runEval(base)), 'report ordering must be deterministic');
+  });
+});
+
+describe('AC5: fail-closed manifest validation before live runs', () => {
+  it('rejects malformed JSON and missing mandatory expectations without invoking a reviewRunner', async () => {
+    const runEval = await loadRunEval();
+    const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-manifest-'));
+    try {
+      const badJsonPath = join(tempDir, 'malformed.json');
+      writeFileSync(badJsonPath, '{ "scenarios": [');
+      const baselineScenario = validScenario();
+      const cases: Array<{ name: string; options: Record<string, unknown> }> = [
+        { name: 'malformed JSON', options: { manifestPath: badJsonPath } },
+        {
+          name: 'expectation missing file',
+          options: { manifest: { scenarios: [validScenario({ expectations: [{ lineTolerance: 2, mustPost: true }] })] } },
+        },
+        {
+          name: 'expectation missing lineTolerance',
+          options: { manifest: { scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', mustPost: true }] })] } },
+        },
+        {
+          name: 'expectation missing mustPost and mustNotPost',
+          options: { manifest: { scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: 2 }] })] } },
+        },
+        {
+          name: 'introduced-bug missing mandatory mustPost',
+          options: {
+            manifest: {
+              scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: 2, mustNotPost: true }] })],
+            },
+          },
+        },
+        {
+          name: 'invalid later scenario after a valid scenario',
+          options: {
+            manifest: {
+              scenarios: [
+                baselineScenario,
+                validScenario({ id: 'eval-invalid', expectations: [{ file: 'src/app.ts', lineTolerance: 2 }] }),
+              ],
+            },
+          },
+        },
+      ];
+
+      for (const testCase of cases) {
+        let runnerCalls = 0;
+        await assert.rejects(
+          runEval({
+            cwd: ROOT,
+            live: true,
+            ...testCase.options,
+            reviewRunner: async () => {
+              runnerCalls++;
+              return { output: capture([]) };
+            },
+          }),
+          /invalid|malformed|mandatory|expectation|mustpost/i,
+          `${testCase.name}: must fail before any live run`,
+        );
+        assert.equal(runnerCalls, 0, `${testCase.name}: live agent must never be invoked`);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI --live with malformed manifest fails closed before the reviewer runs', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-cli-'));
+    try {
+      const badJsonPath = join(tempDir, 'malformed.json');
+      writeFileSync(badJsonPath, '{ "scenarios": [');
+      assert.throws(
+        () =>
+          execFileSync(
+            'npx',
+            ['--no-install', 'tsx', join(ROOT, 'src/eval/run-eval.ts'), '--live', '--manifest', badJsonPath],
+            { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+          ),
+        (error: any) =>
+          /invalid eval manifest/i.test(String(error.stderr ?? '') + String(error.stdout ?? '')),
+        'CLI must reject a malformed manifest before launching a live review',
+      );
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('AC6 + INV1: line tolerance matching', () => {
+  it('AC6: matches expected file within declared line tolerance and rejects drift beyond it', async () => {
+    const { scoreScenario } = await loadScoreModule();
+    const target = scenario({
+      expectations: [{ file: 'src/app.ts', line: 10, lineTolerance: 3, mustPost: true }],
+    });
+
+    for (const lineNumber of [7, 10, 13]) {
+      const result = scoreScenario(target, {
+        output: capture([finding({ lineNumber })]),
+        diffText: MULTI_LINE_DIFF,
+        scoreMin: 6,
+        safeOutputs: true,
+      });
+      assert.equal(result.posted, 1, `line ${lineNumber} is within tolerance 3`);
+      assert.equal(result.missed, 0);
+      assert.equal(result.falsePositives, 0);
+    }
+
+    for (const lineNumber of [6, 14]) {
+      const result = scoreScenario(target, {
+        output: capture([finding({ lineNumber })]),
+        diffText: MULTI_LINE_DIFF,
+        scoreMin: 6,
+        safeOutputs: true,
+      });
+      assert.equal(result.posted, 0, `line ${lineNumber} is outside tolerance 3`);
+      assert.equal(result.missed, 1, 'outside tolerance must be a miss, not a match');
+      assert.equal(result.falsePositives, 1, 'unmatched publishable finding is a false positive');
+    }
+
+    const wrongFile = scoreScenario(target, {
+      output: capture([finding({ fileName: 'src/other.ts', lineNumber: 10, impactPaths: ['src/other.ts'] })]),
+      diffText: MULTI_LINE_DIFF.replaceAll('src/app.ts', 'src/other.ts'),
+      scoreMin: 6,
+      safeOutputs: true,
+    });
+    assert.equal(wrongFile.posted, 0, 'finding on a different file must not match');
+    assert.equal(wrongFile.missed, 1);
+    assert.equal(wrongFile.falsePositives, 1);
+
+    const zeroTolerance = scoreScenario(scenario({
+      expectations: [{ file: 'src/app.ts', lineNumber: 10, lineTolerance: 0, mustPost: true }],
+    }), {
+      output: capture([finding({ lineNumber: 11 })]),
+      diffText: MULTI_LINE_DIFF,
+      scoreMin: 6,
+      safeOutputs: true,
+    });
+    assert.equal(zeroTolerance.posted, 0, 'lineTolerance 0 requires an exact line match');
+    assert.equal(zeroTolerance.missed, 1);
+  });
+
+  it('INV1 (AC6): scenario-declared line tolerance prevents false misses from line drift', async () => {
+    const { scoreScenario } = await loadScoreModule();
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+    const seedB1 = (manifest.scenarios as any[]).find((s) => s.id === 'SEED-B1');
+    assert.ok(seedB1?.expectations?.[0]?.lineTolerance > 0, 'manifest must declare line tolerance');
+
+    const withinManifest = scoreScenario(seedB1, {
+      output: capture([finding({
+        fileName: seedB1.expectations[0].file,
+        lineNumber: seedB1.expectations[0].line + seedB1.expectations[0].lineTolerance,
+        impactPaths: [seedB1.expectations[0].file],
+      })]),
+      diffText: MULTI_LINE_DIFF.replaceAll('src/app.ts', seedB1.expectations[0].file),
+      scoreMin: 6,
+      safeOutputs: true,
+    });
+    assert.equal(withinManifest.posted, 1, 'upper tolerance boundary from manifest must match');
+    assert.equal(withinManifest.missed, 0);
+
+    const scenarioTolerance = scenario({
+      lineTolerance: 4,
+      expectations: [{ file: 'src/app.ts', line: 12, mustPost: true }],
+    });
+    const within = scoreScenario(scenarioTolerance, {
+      output: capture([finding({ lineNumber: 16 })]),
+      diffText: MULTI_LINE_DIFF,
+      scoreMin: 6,
+      safeOutputs: true,
+    });
+    assert.equal(within.posted, 1, 'scenario-level lineTolerance must be applied to line drift');
+    assert.equal(within.missed, 0);
+    assert.equal(within.falsePositives, 0);
+
+    const beyond = scoreScenario(scenarioTolerance, {
+      output: capture([finding({ lineNumber: 17 })]),
+      diffText: MULTI_LINE_DIFF,
+      scoreMin: 6,
+      safeOutputs: true,
+    });
+    assert.equal(beyond.posted, 0, 'drift beyond scenario-level lineTolerance must not match');
+    assert.equal(beyond.missed, 1);
   });
 });
