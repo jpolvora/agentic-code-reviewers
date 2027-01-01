@@ -131,6 +131,14 @@ on:
         description: Path of the metadata-only review report JSON (empty = disabled)
         type: string
         default: ''
+      skip_on_missing_secrets:
+        description: Skip the review cleanly when the required engine secret is absent (fork-friendly)
+        type: boolean
+        default: false
+    outputs:
+      skipped:
+        description: True when the review was skipped because the required engine secret was missing and skip_on_missing_secrets was true
+        value: ${{ jobs.review.outputs.skipped }}
     secrets:
       CURSOR_API_KEY:
         required: false
@@ -148,6 +156,8 @@ jobs:
   review:
     name: Review (${{ inputs.engine }})
     runs-on: ubuntu-latest
+    outputs:
+      skipped: ${{ steps.validate-secret.outputs.skipped }}
 
     steps:
       - uses: actions/checkout@v5
@@ -159,28 +169,44 @@ jobs:
           node-version: 22
 
       - name: Validate engine secret
+        id: validate-secret
         env:
           ENGINE_INPUT: ${{ inputs.engine }}
           CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          SKIP_ON_MISSING_SECRETS: ${{ inputs.skip_on_missing_secrets }}
         run: |
           case "$ENGINE_INPUT" in
             cursor|cursor-sdk)
               if [ -z "$CURSOR_API_KEY" ]; then
+                if [ "$SKIP_ON_MISSING_SECRETS" = "true" ]; then
+                  echo "::notice::Skipping review: CURSOR_API_KEY secret is missing and skip_on_missing_secrets is true."
+                  echo "skipped=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
                 echo "::error::Secret CURSOR_API_KEY is required for engine $ENGINE_INPUT."
                 exit 1
               fi
               ;;
             opencode|opencode-v2|opencode2|opencode-2)
               if [ -z "$OPENCODE_API_KEY" ]; then
+                if [ "$SKIP_ON_MISSING_SECRETS" = "true" ]; then
+                  echo "::notice::Skipping review: OPENCODE_API_KEY secret is missing and skip_on_missing_secrets is true."
+                  echo "skipped=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
                 echo "::error::Secret OPENCODE_API_KEY is required for engine $ENGINE_INPUT (opencode, opencode-v2, opencode2, opencode-2)."
                 exit 1
               fi
               ;;
           esac
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
 
       - name: Run code reviewer
+        if: steps.validate-secret.outputs.skipped != 'true'
         env:
+          GH_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
+          REPOSITORY: ${{ github.repository }}
           AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
           AGENTIC_CODE_REVIEWERS_ENGINE: ${{ inputs.engine }}
           AGENTIC_CODE_REVIEWERS_SCORE_MIN: ${{ inputs.score_min }}
@@ -206,11 +232,33 @@ jobs:
           MAX_TOKENS_PER_RUN: ${{ inputs.max_tokens_per_run }}
           REPORT_PATH: ${{ inputs.report_path }}
           PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_SOURCE_BRANCH: ${{ inputs.source_branch }}
+          INPUT_TARGET_BRANCH: ${{ inputs.target_branch }}
           SOURCE_BRANCH: ${{ inputs.source_branch || github.head_ref }}
           TARGET_BRANCH: ${{ inputs.target_branch || github.event.pull_request.base.ref || 'main' }}
           RUNNER_SCRIPT_URL: https://raw.githubusercontent.com/${{ inputs.runner_repository }}/${{ inputs.runner_ref }}/run.sh
           RUNNER_MODEL: ${{ inputs.model }}
         run: |
+          if [ -n "$PR_NUMBER" ]; then
+            case "$PR_NUMBER" in
+              ''|*[!0-9]*)
+                echo "::error::inputs.pr_number must be numeric (got '$PR_NUMBER')."
+                exit 1
+                ;;
+            esac
+          fi
+
+          if [ -n "$PR_NUMBER" ] && [ -n "$INPUT_PR_NUMBER" ] && { [ -z "$SOURCE_BRANCH" ] || [ -z "$TARGET_BRANCH" ] || [ -z "$INPUT_SOURCE_BRANCH" ] || [ -z "$INPUT_TARGET_BRANCH" ]; }; then
+            PR_JSON="$(gh pr view "$PR_NUMBER" --repo "$REPOSITORY" --json headRefName,baseRefName)"
+            if [ -z "$SOURCE_BRANCH" ] || [ -z "$INPUT_SOURCE_BRANCH" ]; then
+              SOURCE_BRANCH="$(printf '%s' "$PR_JSON" | jq -r .headRefName)"
+            fi
+            if [ -z "$TARGET_BRANCH" ] || [ -z "$INPUT_TARGET_BRANCH" ]; then
+              TARGET_BRANCH="$(printf '%s' "$PR_JSON" | jq -r .baseRefName)"
+            fi
+          fi
+
           MODEL_ARGS=()
           if [ -n "$RUNNER_MODEL" ]; then
             MODEL_ARGS=(--model "$RUNNER_MODEL")
