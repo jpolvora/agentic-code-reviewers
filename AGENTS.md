@@ -142,6 +142,7 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 | `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | GitHub token (local); fallback `GITHUB_TOKEN` / `GH_TOKEN` |
 | `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH` | `refs/heads/master` | Diff comparison branch |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` | — | Review-level preset `quick` \| `standard` \| `deep` (CLI `--review-level` wins); unknown values fail fast naming the valid levels before workspace preparation |
+| `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` | `0` | Optional token budget per run (`0` = disabled). Parallel chunks run sequentially and stop launching further chunks once cumulative tokens exceed the budget (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Include runner in diff (CI of this repo) |
 
 **Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.

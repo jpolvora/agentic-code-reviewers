@@ -109,7 +109,7 @@ With `TF_BUILD=true` the runner emits `##vso[task.logissue]` per finding and `##
 
 **Execution mode:** `parallel` by default; `sequential` via `workflow_dispatch` input or repo variable `AGENTIC_CODE_REVIEWERS_EXECUTION_MODE` (`max-parallel: 1`). Each job has its own `concurrency` group (`review-<engine>-#N`) so re-runs of one engine don't cancel the other. All jobs use `continue-on-error: true` — agent failures don't block the merge.
 
-This repo sets `AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'` and `AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'` so the runner reviews itself with the lowest threshold. Consumer repos keep the default **6**. An unknown review level (`--review-level` / `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL`) fails fast naming the valid levels (`quick`, `standard`, `deep`) before workspace preparation.
+This repo sets `AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'` and `AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'` so the runner reviews itself with the lowest threshold. Consumer repos keep the default **6**. An unknown review level (`--review-level` / `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL`) fails fast naming the valid levels (`quick`, `standard`, `deep`) before workspace preparation. When `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` (`--max-tokens-per-run`) is positive, parallel chunks execute sequentially and stop launching further chunks once cumulative tokens exceed the budget (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting.
 
 ### Merge ruleset (`main`)
 

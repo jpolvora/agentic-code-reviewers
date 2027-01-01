@@ -211,6 +211,7 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_MAX_ROUNDS` | `10` | Rodadas antes do handoff humano. |
 | `AGENTIC_CODE_REVIEWERS_SCORE_MIN` | `6` | Score mínimo para publicar thread (prompt + gate + Safe Outputs). |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` | — | Preset `quick` \| `standard` \| `deep` (CLI: `--review-level`, com precedência sobre o env). Valor desconhecido falha rápido nomeando os níveis válidos, antes de qualquer preparação de workspace. |
+| `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` | `0` | Optional token budget per run (`0` = disabled). Parallel chunks run sequentially and stop between chunks when exceeded (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting. |
 | `AGENTIC_CODE_REVIEWERS_AUTO_FIX` | `false` | Ativa modo auto-fix (`--auto-fix`). |
 | `AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND` | auto (`npm test` se `scripts.test`, senão `npm run build`) | Validação pós-commit antes de resolver threads/push; string vazia desabilita. |
 | `AGENTIC_CODE_REVIEWERS_SAFE_OUTPUTS` | `true` | Gate determinístico pós-LLM (diff-line, protected paths, secrets). |
