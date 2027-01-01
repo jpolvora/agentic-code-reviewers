@@ -48,7 +48,7 @@ Inspecting real CI run logs from `jpolvora/spec-driven-workflow` PR #579 (`53072
 4. Update `README.md`, `AGENTS.md`, and `docs/flow-analysis.md` to document the 3-tier diff packing priority and GitHub Actions collapsible prompt logs.
    Done when: `npm test` and `npm run build` pass and docs reflect the English-only packing and log behaviour.
 
-Exact files and symbols: `src/git/diff-prompt.ts` `buildDiffPromptSection`, `src/agent/log-prompt.ts` `logAgentPromptBeforeSend`, `src/engine/opencode-v2/event-stream.ts` `mapOpencodeV2Event` / `consumeOpencodeV2EventStream`, `test/diff-prompt.test.ts`, `test/opencode-v2.test.ts`, `README.md`, `AGENTS.md`, `docs/flow-analysis.md`.
+Exact files and symbols: `src/git/diff-prompt.ts` `buildDiffPromptSection`, `src/agent/log-prompt.ts` `logAgentPromptBeforeSend`, `src/engine/opencode-v2/event-stream.ts` `mapOpencodeV2Event` / `consumeOpencodeV2EventStream`, `test/diff-prompt.test.ts`, `test/opencode-v2.test.ts`, `docs/flow-analysis.md`.
 
 ## Acceptance Criteria
 

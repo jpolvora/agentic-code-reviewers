@@ -43,7 +43,7 @@ Claude Ship reads `REVIEW.md` from the base/default branch rather than from PR h
 4. In `src/index.ts`, load `REVIEW.md` (and any repo-local `--custom-prompt`) right after `prepareLocalReviewWorkspace` using `gitContext.targetRef`, log the policy source ref and short SHA-256 hash at startup, and inspect `diffStats.allChangedFiles` (pre-filter!) to warn in logs and summaries whenever `REVIEW.md`, a configured repo-local `--custom-prompt` path, `AGENTS.md`, or `.cursor/rules/**` was modified in the PR. Document the policy model, precedence, boundary vs deterministic `excludePatterns`/`protectedPatterns`, and a ready-to-copy `REVIEW.md` calibration template in `skills/SYSTEM_PROMPT.md`, `README.md`, `AGENTS.md`, and `docs/`.
    Done when: a temp-repo test where the PR edits `REVIEW.md` (even with default `*.md` excluded from `filteredFiles`) emits the policy-change warning and still injects the base-ref `REVIEW.md` content.
 
-Exact files and symbols: new `src/project/review-policy.ts` `loadReviewPolicy` / `loadBaseRefFile`, `src/git/diff.ts` `runGit` / `prepareLocalReviewWorkspace`, `src/config.ts` `loadConfig` / `getStackConfig` / `resolveCustomPromptContent`, `src/env.ts` `ENV` / `env`, `src/agent/prompt.ts` `buildAgentPrompt`, `src/index.ts` `main`, `skills/SYSTEM_PROMPT.md`, `README.md`, `docs/workflows.md`.
+Exact files and symbols: new `src/project/review-policy.ts` `loadReviewPolicy` / `loadBaseRefFile`, `src/git/diff.ts` `runGit` / `prepareLocalReviewWorkspace`, `src/config.ts` `loadConfig` / `getStackConfig` / `resolveCustomPromptContent`, `src/env.ts` `ENV` / `env`, `src/agent/prompt.ts` `buildAgentPrompt`, `src/index.ts` `main`, `skills/SYSTEM_PROMPT.md`, `docs/workflows.md`.
 
 ## Acceptance Criteria
 

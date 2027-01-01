@@ -38,7 +38,7 @@
   "branching": {
     "strategy": "github",
     "featurePrefix": "feature/",
-    "workBranch": "main",
+    "workBranch": "develop",
     "integrationBranch": "main",
     "updateWorkBranch": true,
     "syncWorkBranchAfterMerge": true,

@@ -51,7 +51,7 @@ Inspecting `jpolvora/spec-driven-workflow/.github/workflows/agentic-code-review.
 4. Add `test/consumer-workflow.test.ts` validating `.github/workflows/review-remote.yml` and `.github/workflows/release.yml` contracts deterministically in `npm test` without external dependencies.
    Done when: `npm test` passes including all new consumer workflow contract assertions.
 
-Exact files and symbols: `.github/workflows/review-remote.yml`, `.github/workflows/release.yml`, `examples/consumer-github-workflow.yml`, `README.md`, `AGENTS.md`, `docs/workflows.md`, new `test/consumer-workflow.test.ts`.
+Exact files and symbols: `.github/workflows/review-remote.yml`, `.github/workflows/release.yml`, `examples/consumer-github-workflow.yml`, `docs/workflows.md`, new `test/consumer-workflow.test.ts`.
 
 ## Acceptance Criteria
 

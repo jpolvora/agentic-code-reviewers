@@ -44,7 +44,7 @@ Source analysis: GitHub issue #35 (`Borrow Claude Ship patterns`), P3 eval-corpu
 4. Emit a calibration report (JSON to stdout or `--report <path>` plus a human summary table): per `engine`, `model`, `variant`, `reviewLevel`, `promptHash` (SHA-256 of `skills/SYSTEM_PROMPT.md` + `skills/CODE_REVIEW.md`), and optional `policyHash`, showing per-class precision/recall, threads posted/dropped, token metrics, and wall time when recorded.
    Done when: report tests verify deterministic ordering and distinguish a dropped `false-positive-bait` scenario from a missed `introduced-bug` by class.
 
-Exact files and symbols: `fixtures/seed/expected-scenarios.json`, `src/seed/evaluate-response.ts`, `src/parser/review-response.ts` `parseAgentReviewOutput`, `src/ado/post-comments.ts` `parseCodeReviewResponse`, `src/ado/safe-outputs.ts` `buildSafeOutputOptions`, `package.json`, new `fixtures/eval/manifest.json`, new `fixtures/eval/schema.json`, new `src/eval/score.ts` `scoreScenario`, new `src/eval/run-eval.ts` `runEval`, new `test/eval.test.ts`.
+Exact files and symbols: `fixtures/seed/expected-scenarios.json`, `src/seed/evaluate-response.ts`, `src/parser/review-response.ts` `parseAgentReviewOutput`, `src/ado/post-comments.ts` `parseCodeReviewResponse`, `src/ado/safe-outputs.ts` `buildSafeOutputOptions`, new `fixtures/eval/manifest.json`, new `fixtures/eval/schema.json`, new `src/eval/score.ts` `scoreScenario`, new `src/eval/run-eval.ts` `runEval`, new `test/eval.test.ts`.
 
 ## Acceptance Criteria
 
