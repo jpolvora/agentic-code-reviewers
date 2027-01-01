@@ -472,12 +472,17 @@ async function main(): Promise<void> {
   logger.section('Concluído');
   logger.info(`Agent: ${agentResult.sessionId} | Run: ${agentResult.runId}`);
   logger.info(`Tempo total: ${formatElapsedMs(totalElapsed)}`);
+  const summaryContext = {
+    reviewLevel: config.reviewLevel,
+    wallTimeMs: totalElapsed,
+    maxTokensPerRun: config.maxTokensPerRun,
+  };
   console.log(
-    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, agentResult.metrics),
+    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, agentResult.metrics, summaryContext),
   );
 
   // Visibilidade na build.
-  provider.emitPipelineReviewOutput(gate, postedReviews, isDryRunOrNoContext, agentResult.metrics);
+  provider.emitPipelineReviewOutput(gate, postedReviews, isDryRunOrNoContext, agentResult.metrics, undefined, summaryContext);
 }
 
 main()
