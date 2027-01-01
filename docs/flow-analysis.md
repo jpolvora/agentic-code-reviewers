@@ -229,7 +229,7 @@ Include in `reviews` only if **all** are true:
 
 In `ado/review-validation.ts` + `post-comments.ts`, `isPublishableReview(review, scoreMin)` requires **all** of:
 
-`score` finite, **AGENTIC_CODE_REVIEWERS_SCORE_MIN ≤ score ≤ 10** (default 6–10; configurable via env `AGENTIC_CODE_REVIEWERS_SCORE_MIN` or `--score-min`); non-empty `fileName`; `lineNumber` integer > 0; valid `severity` (`critical`/`warning`/`suggestion`); non-empty `comment` and `analysis`; non-empty `impactPaths` with non-empty paths; `developerAction` ∈ {`fix-code`, `escalate`} (never `resolve-comment`). `suggestedFix` is **optional**. **Omitting** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` keeps the default **6** — existing pipelines without the variable need no change.
+`score` finite, **AGENTIC_CODE_REVIEWERS_SCORE_MIN ≤ score ≤ 10** (default 6–10; configurable via env `AGENTIC_CODE_REVIEWERS_SCORE_MIN` or `--score-min`); non-empty `fileName`; `lineNumber` integer > 0; valid `severity` (`critical`/`warning`/`suggestion`); valid `origin` (`introduced`/`pre-existing`, omitted = `introduced`) and `kind` (`important`/`minor`, omitted = severity-derived: `suggestion` → `minor`, otherwise `important`) when present, with **`kind: minor` rejected when paired with `critical` severity**; non-empty `comment` and `analysis`; non-empty `impactPaths` with non-empty paths; `developerAction` ∈ {`fix-code`, `escalate`} (never `resolve-comment`). `suggestedFix` is **optional**. **Omitting** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` keeps the default **6** — existing pipelines without the variable need no change.
 
 Reviews outside this contract are **discarded** before posting. The authoritative filter runs once in `parseCodeReviewResponse`; `setPullRequestComments` keeps a defensive filter at the ADO POST boundary. Double protection: prompt + code.
 
@@ -256,6 +256,8 @@ Exit codes:
 ## Post-parse publication policies
 
 **Review threads:** `score_min` (`AGENTIC_CODE_REVIEWERS_SCORE_MIN`) defines what becomes a thread — only reviews with `score >= scoreMin` pass `parseCodeReviewResponse` and are posted via `setPullRequestComments`. Findings below the threshold do not become threads (auto-fix won't see them).
+
+**Minor cap:** when a positive cap is configured (`--max-minor`, precedence over `AGENTIC_CODE_REVIEWERS_MAX_MINOR`; `0` = unlimited, the default), `applyMinorCap` in `src/ado/post-comments.ts` trims **net-new** minors (after dedup against existing open threads and round escalation, before verification/posting): keeps the highest-score minors by `score` desc, then `fileName` asc, then `lineNumber` asc, and records the suppressed count in the run log and the review report (`counts.suppressedMinorCount`). A finding counts as minor via its explicit `kind: minor`, or — when `kind` is omitted — via the severity-derived default (`suggestion` → `minor`).
 
 **Out-of-diff findings (GitHub):** GitHub only accepts inline review threads on lines inside the PR diff hunk. When the inline POST is rejected with `422` (`pull_request_review_thread.line: could not be resolved`), the runner retries the same finding as a **PR-level comment** prefixed with `<!-- agentic-code-reviewers:out-of-diff -->` and the `file:line` location, instead of failing the run with zero comments posted. The fallback finding still counts as posted (gate, step summary, pipeline annotations). On later runs, dedup keys are seeded from those marker comments so the same out-of-diff finding is not re-posted on every push. Any other posting error (5xx, auth, or the fallback itself failing) still fails the run.
 
@@ -287,9 +289,9 @@ Guarantees termination of the **fix ↔ review** loop (manual, `sdw-fixer`, or C
 
 - **Persistent state:** general thread (no `filePath`) with marker `<!-- reviewer-round-state -->` and `Rodada: N`. Read via `parseRoundStateFromThreads` (from `allThreads`), updated via PATCH (a single thread, no spam).
 - **Current round** = previous rounds + 1 (only with ADO context).
-- **Escalation** (`decideRoundEscalation`): when `currentRound > maxRounds` (`AGENTIC_CODE_REVIEWERS_MAX_ROUNDS`, default 10; `0` disables) **and** there are new reviews or pending bot threads.
+- **Escalation** (`decideRoundEscalation`): when `currentRound > maxRounds` (`AGENTIC_CODE_REVIEWERS_MAX_ROUNDS`, default 10; `0` disables) **and** there are introduced open issues — introduced net-new findings or introduced open pending bot threads (`hasIntroducedOpenIssues`). Only `pre-existing` findings/threads are excluded; a legacy markerless thread or an omitted `origin` counts as introduced.
 - **In escalation:** `splitReviewsForEscalation` keeps only `critical`; warnings/suggestions are suppressed; `persistRoundState` writes the **human review recommended** notice. Confirmed thread resolution proceeds normally.
-- **Persistence:** only when the round had issues (`hasOpenIssues || escalate`). Dry-run just logs the decision (no POST/PATCH).
+- **Persistence:** only when the round had introduced open issues (`hasOpenIssues || escalate`, where `hasOpenIssues` counts only introduced net-new findings and introduced open pending bot threads; legacy markerless/omitted origin counts as introduced). When every candidate is pre-existing, persistence is skipped and the run log states the round was not incremented because only pre-existing findings/threads are open. Dry-run just logs the decision (no POST/PATCH).
 
 This complements the recall of round 1 (completeness mandate in `SYSTEM_PROMPT.md` + the class-generalization step 2.5): round 1 tends to find everything; the budget ensures residual rounds don't generate infinite findings.
 

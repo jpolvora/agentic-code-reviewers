@@ -1,7 +1,9 @@
-import type { CodeReviewItem, DeveloperAction, ReviewSeverity } from './types.js';
+import type { CodeReviewItem, DeveloperAction, FindingKind, FindingOrigin, ReviewSeverity } from './types.js';
 
 const VALID_SEVERITIES = new Set<ReviewSeverity>(['critical', 'warning', 'suggestion']);
 const VALID_ACTIONS = new Set<DeveloperAction>(['fix-code', 'resolve-comment', 'escalate']);
+const VALID_ORIGINS = new Set<FindingOrigin>(['introduced', 'pre-existing']);
+const VALID_KINDS = new Set<FindingKind>(['important', 'minor']);
 
 export const DEFAULT_SCORE_MIN = 6;
 /** @deprecated Prefer {@link DEFAULT_SCORE_MIN} */
@@ -26,6 +28,15 @@ export function isPublishableReview(
     return false;
   }
   if (!VALID_SEVERITIES.has(review.severity)) {
+    return false;
+  }
+  if (review.origin != null && !VALID_ORIGINS.has(review.origin)) {
+    return false;
+  }
+  if (review.kind != null && !VALID_KINDS.has(review.kind)) {
+    return false;
+  }
+  if (review.kind === 'minor' && review.severity === 'critical') {
     return false;
   }
   if (!review.comment?.trim()) {

@@ -23,7 +23,11 @@ import {
 import { setPullRequestComments } from '../src/ado/post-comments.js';
 import { runAutoFixFlow } from '../src/orchestrator/autofix-runner.js';
 import { GithubProvider } from '../src/provider/github.js';
-import { OUT_OF_DIFF_FALLBACK_MARKER } from '../src/git/markers.js';
+import {
+  formatFindingMetaMarker,
+  OUT_OF_DIFF_FALLBACK_MARKER,
+  parseFindingMetaMarker,
+} from '../src/git/markers.js';
 
 // Contract exercised here (spec 00009 Step 1):
 //   buildReviewReport(params): pure schema-v1 builder.
@@ -605,7 +609,7 @@ describe('review report — production metadata plumbing (CR-001)', () => {
     return `\`\`\`json\n${JSON.stringify({ reviews, resolvedThreads: [], reviewSummary: '' })}\n\`\`\``;
   }
 
-  it('parser preserves agent origin/kind and defaults omitted/unknown values by severity', () => {
+  it('parser preserves agent origin/kind (including unknown values for downstream validation) and defaults omitted values by severity', () => {
     const [explicit] = parseAgentReviewOutput(
       agentOutput([
         { fileName: 'a.ts', lineNumber: 1, severity: 'suggestion', comment: 'x', score: 6, origin: 'pre-existing', kind: 'minor' },
@@ -624,26 +628,73 @@ describe('review report — production metadata plumbing (CR-001)', () => {
     assert.deepEqual(defaults.map((r) => [r.origin, r.kind]), [
       ['introduced', 'minor'],
       ['introduced', 'important'],
-      ['introduced', 'important'],
+      ['bogus', 'nit'],
     ]);
   });
 
-  it('marker codec round-trips and ignores unknown or missing fields', async () => {
-    const mod = await loadReportModule();
-    const marker = mod.formatFindingMetaMarker({ origin: 'pre-existing', kind: 'minor', severity: 'suggestion' });
+  it('marker codec (src/git/markers.ts) round-trips and ignores unknown or missing fields', async () => {
+    const marker = formatFindingMetaMarker({ origin: 'pre-existing', kind: 'minor', severity: 'suggestion' });
     assert.equal(marker, '<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->');
-    assert.deepEqual(mod.parseFindingMetaMarker(`body ${marker} tail`), {
+    assert.deepEqual(parseFindingMetaMarker(`body ${marker} tail`), {
       origin: 'pre-existing',
       kind: 'minor',
       severity: 'suggestion',
     });
     assert.deepEqual(
-      mod.parseFindingMetaMarker('<!-- acr-meta: origin=bogus kind=minor -->'),
+      parseFindingMetaMarker('<!-- acr-meta: origin=bogus kind=minor -->'),
       { origin: undefined, kind: 'minor', severity: undefined },
     );
-    assert.equal(mod.parseFindingMetaMarker('no marker here'), undefined);
+    assert.equal(parseFindingMetaMarker('no marker here'), undefined);
     // Suggestion without explicit kind formats as minor (same default as the report).
-    assert.match(mod.formatFindingMetaMarker({ severity: 'suggestion' }), /kind=minor/);
+    assert.match(formatFindingMetaMarker({ severity: 'suggestion' }), /kind=minor/);
+    // The report module re-exports the same codec functions (no duplicate implementation).
+    const mod = await loadReportModule();
+    assert.equal(mod.formatFindingMetaMarker, formatFindingMetaMarker);
+    assert.equal(mod.parseFindingMetaMarker, parseFindingMetaMarker);
+  });
+
+  it('shared codec round-trips through both ADO and GitHub readers (CR-002)', async () => {
+    const marker = formatFindingMetaMarker({ origin: 'pre-existing', kind: 'minor', severity: 'suggestion' });
+    const body = `${BOT_TAG}\n⚠️ **WARNING:** pre-existing minor\n\n${marker}`;
+
+    const adoClient = {
+      get: async () => ({
+        value: [
+          {
+            id: 55,
+            status: 'active',
+            threadContext: { filePath: '/src/Old.cs', rightFileStart: { line: 4 } },
+            comments: [{ id: 1, parentCommentId: 0, commentType: 1, content: body, author: { displayName: 'bot' } }],
+          },
+        ],
+      }),
+    } as never;
+    const adoContext = await getAdoReviewContext(adoClient, 46, BOT_TAG, () => {});
+
+    const provider = new GithubProvider() as never as Record<string, unknown>;
+    provider.config = { pullRequestId: 46, organization: 'o', repositoryName: 'r' };
+    provider.client = {
+      fetchPullRequestContextData: async () => ({
+        headRefOid: 'abc123',
+        reviewThreads: [
+          {
+            id: 'T1',
+            path: 'src/Old.cs',
+            line: 4,
+            isResolved: false,
+            comments: [{ body, databaseId: 11, author: { login: 'bot' } }],
+          },
+        ],
+        prComments: [],
+      }),
+    };
+    const ghContext = await (provider as unknown as GithubProvider).getPullRequestReviewContext(BOT_TAG, () => {});
+
+    for (const pending of [adoContext.pendingThreads[0], ghContext.pendingThreads[0]]) {
+      assert.equal(pending.origin, 'pre-existing');
+      assert.equal(pending.kind, 'minor');
+      assert.equal(pending.severity, 'suggestion');
+    }
   });
 
   it('ADO thread reader parses acr-meta into PendingPrThread/ActiveThreadInfo feeding the report', async () => {
@@ -740,6 +791,8 @@ describe('review report — ADO marker emission round-trip (CR-001 round 2)', ()
     assert.ok(capturedBody);
     const postedContent = capturedBody.comments[0].content;
     assert.match(postedContent, /<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->/);
+    // CR-001: formatCommentForPosting is the single emitter — exactly one marker, no duplicate append.
+    assert.equal((postedContent.match(/<!--\s*acr-meta:/g) ?? []).length, 1);
 
     const readerClient = {
       get: async () => ({
@@ -1486,12 +1539,11 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
   });
 
   it('parseFindingMetaMarker prefers the last appended marker over a quoted literal (CR-001 round 5)', async () => {
-    const mod = await loadReportModule();
     const body = [
       'Example literal in comment: <!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->',
       '<!-- acr-meta: origin=introduced kind=important severity=critical -->',
     ].join('\n\n');
-    assert.deepEqual(mod.parseFindingMetaMarker(body), {
+    assert.deepEqual(parseFindingMetaMarker(body), {
       origin: 'introduced',
       kind: 'important',
       severity: 'critical',

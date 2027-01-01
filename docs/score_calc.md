@@ -227,6 +227,8 @@ export const MAX_PUBLISHABLE_SCORE = 10;
 | `fileName` | Non-empty |
 | `lineNumber` | Integer **> 0** |
 | `severity` | `critical` \| `warning` \| `suggestion` |
+| `origin` | Optional: `introduced` (default when omitted) \| `pre-existing`; unknown values rejected |
+| `kind` | Optional: `important` \| `minor`; omitted derives from severity (`critical`/`warning` → `important`, `suggestion` → `minor`); **`minor` paired with `critical` severity is rejected** |
 | `comment` | Non-empty |
 | `analysis` | Non-empty |
 | `impactPaths` | Non-empty array; each path non-empty |
@@ -238,6 +240,10 @@ Reviews that fail are discarded in `parseCodeReviewResponse` **before** the ADO 
 > Policy: N review(s) discarded — score < AGENTIC_CODE_REVIEWERS_SCORE_MIN, missing required fields or invalid contract.
 
 (With the default, equivalent to `score < 6`.)
+
+### Finding kind and the minor cap (spec 00006)
+
+`kind: minor` never pairs with `severity: critical` — `isPublishableReview` rejects that combination regardless of `origin`. The vocabulary is `important` / `minor`, not `nit` (the discarded tier in Claude Ship's Important / Nit / Pre-existing tags): this runner's Phase 1 discards true nits, so `kind: nit` would mislabel its proven `suggestion` tier, which defaults to `minor`. When a positive minor cap is configured (`--max-minor` CLI, precedence over `AGENTIC_CODE_REVIEWERS_MAX_MINOR` env; `0` = unlimited, the default), the runner applies the cap to **net-new** minor findings only (after deduplication against existing open threads): it keeps the highest-score minors ordered by `score` descending, then `fileName` ascending, then `lineNumber` ascending, and records the suppressed count in the run log and in the review report (`counts.suppressedMinorCount`). Findings without an explicit `kind` count as minor only when their severity derives minor (`suggestion`); explicit `kind: important` is never capped.
 
 ### Parser normalization
 
@@ -255,7 +261,7 @@ In `src/parser/review-response.ts`:
 | **Thread body** | `format-thread.ts` — prefix by severity + `<details>` block with `Score: N/10` |
 | **Azure DevOps pipeline** | `pipeline-logging.ts` — `critical` → `##vso[task.logissue type=error]`; others → `type=warning` |
 | **Positive summary** | At end of review, only if zero bot active/pending threads; fixed runner message |
-| **Escalation** | `currentRound > AGENTIC_CODE_REVIEWERS_MAX_ROUNDS` (default 10) + open issues → publishes **only** `critical`; suppresses new `warning`/`suggestion` |
+| **Escalation** | `currentRound > AGENTIC_CODE_REVIEWERS_MAX_ROUNDS` (default 10) + introduced open issues (introduced net-new findings or introduced open pending bot threads; legacy markerless/omitted `origin` counts as introduced) → publishes **only** `critical`; suppresses new `warning`/`suggestion` |
 | **Dedup** | Key `normalizedFile\|line:N` — same line does not generate a duplicate thread |
 
 ---

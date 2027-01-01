@@ -2,15 +2,16 @@ import { AdoClient } from './client.js';
 import { canonicalFilePath, normalizeFilePath, stripHtml } from './utils.js';
 import {
   commentBodyHasResolutionReply,
+  parseFindingMetaMarker,
   RESOLUTION_MARKER,
   REVIEW_SUMMARY_MARKER,
 } from '../git/markers.js';
 import {
+  commentHasRoundStateMarker,
   extractAgenticBotTagLine,
   isAgenticReviewerComment,
   stripAgenticBotTags,
 } from '../bot-tag.js';
-import { parseFindingMetaMarker } from './review-report.js';
 
 import type {
   ActiveThreadInfo,
@@ -63,6 +64,13 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
     }
 
     const rawContent = firstComment.content;
+    // The round-state control thread is runner bookkeeping, not a finding:
+    // never count it as a pending (introduced) thread. Restrict to general
+    // threads (no filePath) so a genuine file finding quoting the marker in
+    // its prose is not dropped.
+    if (!thread.threadContext?.filePath && commentHasRoundStateMarker(rawContent)) {
+      continue;
+    }
     const isBot = isAgenticReviewerComment(rawContent);
     const detectedBotTag = isBot ? extractAgenticBotTagLine(rawContent) : null;
     const summary = getReviewSummaryFromComment(rawContent, botTag);
@@ -77,8 +85,8 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
       isBot,
       botTag: detectedBotTag,
       summary: summary || stripHtml(rawContent).replace(/\s+/g, ' ').slice(0, 160),
-      origin: meta?.origin,
-      kind: meta?.kind,
+      origin: meta?.origin ?? 'introduced',
+      kind: meta?.kind ?? 'important',
       severity: meta?.severity,
     });
 
@@ -170,8 +178,8 @@ export async function getPullRequestReviewContext(
           description: getThreadDescription(rootComment.content, botTag),
           botCommentId: rootComment.id,
           hasResolutionReply,
-          origin: meta?.origin,
-          kind: meta?.kind,
+          origin: meta?.origin ?? 'introduced',
+          kind: meta?.kind ?? 'important',
           severity: meta?.severity,
         });
       } else {

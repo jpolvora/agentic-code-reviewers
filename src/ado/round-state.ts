@@ -1,7 +1,7 @@
 import { isAgenticReviewerComment } from '../bot-tag.js';
 import { ROUND_STATE_MARKER } from '../git/markers.js';
 import { AdoClient } from './client.js';
-import type { AdoThreadsResponse, CodeReviewItem } from './types.js';
+import type { AdoThreadsResponse, CodeReviewItem, PendingPrThread } from './types.js';
 
 export { ROUND_STATE_MARKER };
 
@@ -63,6 +63,22 @@ export function parseRoundStateFromThreads(
   }
 
   return empty;
+}
+
+/**
+ * True when any net-new finding or open pending bot thread counts toward the
+ * round budget. Only `pre-existing` findings/threads are excluded (AC4);
+ * an omitted origin defaults to `introduced` (AC3), so legacy markerless
+ * threads (`origin === undefined`) still count.
+ */
+export function hasIntroducedOpenIssues(
+  netNewReviews: readonly Pick<CodeReviewItem, 'origin'>[],
+  pendingBotThreads: readonly Pick<PendingPrThread, 'origin'>[],
+): boolean {
+  return (
+    netNewReviews.some((review) => review.origin !== 'pre-existing') ||
+    pendingBotThreads.some((thread) => thread.origin !== 'pre-existing')
+  );
 }
 
 /**

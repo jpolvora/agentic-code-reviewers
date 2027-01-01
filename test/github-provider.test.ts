@@ -352,6 +352,8 @@ describe('GithubProvider — setPullRequestComments out-of-diff fallback', () =>
     assert.match(posts[1].body.body, /`src\/foo\.ts:207`/);
     assert.match(posts[1].body.body, /Neighboring unchanged line carries the bug\./);
     assert.match(posts[1].body.body, /WARNING/);
+    // CR-001: the fallback wraps the inline body — exactly one acr-meta marker total.
+    assert.equal((posts[1].body.body.match(/<!--\s*acr-meta:/g) ?? []).length, 1);
     assert.match(logs.join('\n'), /outside PR diff/);
     assert.match(logs.join('\n'), /PR comment instead/);
   });
@@ -417,6 +419,8 @@ describe('GithubProvider — setPullRequestComments out-of-diff fallback', () =>
     assert.equal(posts.length, 1);
     assert.equal(posts[0].body.line, 207);
     assert.equal(posts[0].body.path, 'src/foo.ts');
+    // CR-001: exactly one acr-meta marker on the inline POST body.
+    assert.equal((posts[0].body.body.match(/<!--\s*acr-meta:/g) ?? []).length, 1);
   });
 });
 

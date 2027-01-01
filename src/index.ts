@@ -1,5 +1,6 @@
 import { evaluateGate, formatGateSummary } from './ado/gate.js';
 import {
+  applyMinorCap,
   getCodeReviewPostingPlan,
   getNewReviewsFromPlan,
   parseCodeReviewResponse,
@@ -12,6 +13,7 @@ import { filterGatePendingThreads } from './ado/review-context.js';
 import { buildReviewReport, writeReviewReport } from './ado/review-report.js';
 import {
   decideRoundEscalation,
+  hasIntroducedOpenIssues,
   splitReviewsForEscalation,
 } from './ado/round-state.js';
 import type { CodeReviewItem, GateEvaluation, PendingPrThread, ReviewContextResult, ReviewFunnel } from './ado/types.js';
@@ -493,7 +495,7 @@ async function main(): Promise<void> {
   // Frente C — orçamento de rodadas + escalonamento (garantia de convergência).
   const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
   const currentRound = hasContext ? priorRoundState.round + 1 : 0;
-  const hasOpenIssues = wouldPostReviewsPre.length > 0 || gatePendingBeforePost.length > 0;
+  const hasOpenIssues = hasIntroducedOpenIssues(wouldPostReviewsPre, gatePendingBeforePost);
   const escalate = decideRoundEscalation({ currentRound, maxRounds: config.maxRounds, hasOpenIssues });
 
   let effectiveParsed = parsed;
@@ -528,6 +530,25 @@ async function main(): Promise<void> {
       )
     : wouldPostReviewsPre;
   funnel.netNew = wouldPostReviews.length;
+
+  // Minor cap (spec 00006 AC5): trim net-new minors after dedup/escalation,
+  // before verification and posting; suppressed minors are recorded in the
+  // report's suppressedMinorCount (same counter as escalation suppression).
+  const minorCapResult = applyMinorCap(wouldPostReviews, config.maxMinor ?? 0);
+  if (minorCapResult.suppressedMinorCount > 0) {
+    suppressedMinorCount += minorCapResult.suppressedMinorCount;
+    logger.warn(
+      `Minor cap: suppressed ${minorCapResult.suppressedMinorCount} net-new minor finding(s) (maxMinor=${config.maxMinor ?? 0}).`,
+    );
+    wouldPostReviews = minorCapResult.reviews;
+    funnel.netNew = wouldPostReviews.length;
+    effectiveParsed = {
+      ...effectiveParsed,
+      reviews: minorCapResult.reviews,
+      reviewsJson: JSON.stringify({ reviews: minorCapResult.reviews }),
+      hasCriticalReviews: minorCapResult.reviews.some((review) => review.severity === 'critical'),
+    };
+  }
 
   // Verification pass (AC1-AC3): opt-in, over net-new findings only, after
   // dedup/escalation and strictly before any thread posting. Zero candidates
@@ -606,6 +627,13 @@ async function main(): Promise<void> {
           `[dry-run] Rodada ${currentRound}${config.maxRounds > 0 ? `/${config.maxRounds}` : ''}` +
             (escalate ? ` — ESCALONAMENTO (suprimiria ${suppressedCount} não-crítico(s); revisão humana).` : '.'),
         );
+      } else if (
+        currentRound > 0 &&
+        !hasOpenIssues &&
+        !escalate &&
+        (wouldPostReviewsPre.length > 0 || gatePendingBeforePost.length > 0)
+      ) {
+        logger.info(`[dry-run] Round ${currentRound} not incremented: only pre-existing findings/threads are open.`);
       }
     }
   } else if (hasContext) {
@@ -671,6 +699,13 @@ async function main(): Promise<void> {
         priorRoundState,
         (msg) => logger.info(msg),
       );
+    } else if (
+      currentRound > 0 &&
+      !hasOpenIssues &&
+      !escalate &&
+      (wouldPostReviewsPre.length > 0 || gatePendingBeforePost.length > 0)
+    ) {
+      logger.info(`Round ${currentRound} not incremented: only pre-existing findings/threads are open.`);
     }
   }
 

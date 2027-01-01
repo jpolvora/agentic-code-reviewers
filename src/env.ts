@@ -75,6 +75,7 @@ export const ENV = {
   REVIEW_LEVEL: primaryKey('REVIEW_LEVEL'),
   REVIEW_POLICY_REF: primaryKey('REVIEW_POLICY_REF'),
   MAX_TOKENS_PER_RUN: primaryKey('MAX_TOKENS_PER_RUN'),
+  MAX_MINOR: primaryKey('MAX_MINOR'),
   REPORT_PATH: primaryKey('REPORT_PATH'),
 } as const;
 
@@ -138,5 +139,6 @@ export const env = {
   reviewLevel: () => readEnv('REVIEW_LEVEL'),
   reviewPolicyRef: () => readEnv('REVIEW_POLICY_REF'),
   maxTokensPerRun: () => readEnv('MAX_TOKENS_PER_RUN'),
+  maxMinor: () => readEnv('MAX_MINOR'),
   reportPath: () => readEnv('REPORT_PATH'),
 } as const;
