@@ -67,6 +67,7 @@ Para detalhes arquiteturais e teóricos profundos, consulte a pasta [`docs/`](do
     *   **`sdw-code-review` / `sdw-fixer` / `sdw-ship-pr`** — Revisão profunda, correção cirúrgica e publicação de PR com convergência de threads.
     *   **`sdw-config` / `sdw-doctor` / `sdw-security-checks` / `sdw-memory` / `sdw-retro` / `sdw-changelog`** — Configuração, saúde da instalação, segredos, memória, retrospectiva e changelog.
     *   **`sdw-monitor` / `sdw-verify` / `sdw-watch-verify` / `sdw-yolo`** — Monitoramento somente leitura de runs, verificação adversarial, probes em PRs mergeadas e modo rápido com confirmação explícita.
+    *   **`sdw-cleanup`** — Varredura de higiene da working tree e limpeza reversível confirmada (stashes, branches mergeadas, worktrees).
 
 ---
 

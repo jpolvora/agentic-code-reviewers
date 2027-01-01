@@ -13,10 +13,18 @@ const sdwRunner = require('../../sdw-run/scripts/sdw_runner.cjs');
 function multiAgentPreflightForBatch(root, options = {}) {
   const targetRoot = root ? path.resolve(root) : process.cwd();
   let config = {};
-  try {
-    config = JSON.parse(fs.readFileSync(path.join(targetRoot, '.sdw', 'config.json'), 'utf8')) || {};
-  } catch (_) {
-    config = {};
+  const configFile = path.join(targetRoot, '.sdw', 'config.json');
+  if (fs.existsSync(configFile)) {
+    // Spec 00572: a malformed file fails closed (main reports exit 1)
+    // instead of silently degrading to an empty config.
+    try {
+      config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    } catch (e) {
+      throw new Error(`invalid .sdw/config.json: ${e.message}`);
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw new Error('invalid .sdw/config.json: expected a JSON object');
+    }
   }
   if (config.enableMultiAgent !== true) return { ok: true, skipped: true, failures: [] };
   return sdwRunner.runPreflight({ config, root: targetRoot, env: (options && options.env) || process.env });

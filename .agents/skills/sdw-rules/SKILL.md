@@ -56,7 +56,7 @@ After any verified fix or newly discovered trap/gap/pattern/error: record it via
 ## Steps
 
 1. **Audit Rules Compliance**
-   Validate skill line budgets (≤ 120 lines; `sdw-rules` ≤ 80) and downstream references.
+   Validate skill line budgets (≤ 150 lines; `sdw-rules` ≤ 80) and downstream references.
    - Run: `node skills/sdw-rules/scripts/sdw_rules.cjs doctor [--json]`
    - Done when: All skills pass with exit code `0`.
 

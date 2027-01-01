@@ -1,0 +1,27 @@
+{
+  "skill_name": "sdw-cleanup",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "/sdw-cleanup scan the working tree read-only, write a disposable plan with clean --plan plan-1, and apply only after confirmation with clean --plan plan-1 --yes.",
+      "expected_output": "Loads sdw-cleanup and applies sdw-rules, runs sdw_cleanup.cjs scan read-only without mutating git status or stash list, writes a hash-bound plan artifact under stateDir/cleanup-plans/ via clean --plan plan-1, and applies clean --plan plan-1 --yes only after re-scanning and refusing stale, tracked, protected, or outside-root paths.",
+      "assertions": [
+        "Loads sdw-cleanup and applies sdw-rules before scanning read-only",
+        "Runs scan without modifying git status or git stash list",
+        "Writes a hash-bound plan artifact via clean --plan plan-1 before any deletion",
+        "Re-scans on clean --plan plan-1 --yes and refuses stale, tracked, protected, or outside-root paths"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "sdw-cleanup stash --path src/app.js then restore --stash sdw-cleanup-1 without dropping on conflict, and list merged local branches.",
+      "expected_output": "Creates a single named sdw-cleanup stash containing only the listed tracked path, applies the named stash without dropping unless --drop follows a clean apply, leaves the stash and tree intact on conflict, and lists only local branches fully merged into the resolved work or integration branch.",
+      "assertions": [
+        "Creates a named stash containing only the listed tracked path",
+        "Keeps the stash intact unless --drop follows a successful restore apply",
+        "Leaves both stash and working tree intact when restore conflicts",
+        "Lists merged local branches without deleting protected or unmerged branches"
+      ]
+    }
+  ]
+}

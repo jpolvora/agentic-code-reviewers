@@ -46,6 +46,7 @@
     "worktrees": []
   },
   "sandboxes": [],
+  "runners": [],
   "processes": {
     "heuristic": true,
     "available": true,
@@ -58,6 +59,7 @@
 - `runs`: normalized `*.state.json` entries sorted by `updatedAt` descending (`runId` tie-break).
 - `batches`: normalized `batch-*.json` manifests sorted by `updatedAt` descending (`batchId` tie-break).
 - `processes.heuristic`: always `true`. Process matching inspects command names/args for `node`, `opencode`, `agy`, and `cursor` as best-effort operator hints only.
+- `runners`: `{stateDir}/runner/*.json` records with a computed `stale` flag and a normalized `dispatchChannel` (Spec 00515): `host-subagent` records carry no PID semantics and are stale only when their timeout elapses or their step is no longer awaiting them (terminal native records are never stale); records without `dispatchChannel` read as legacy `cli-runner` and keep PID-based stale logic. The table view surfaces the channel beside each record.
 
 ## Lifecycle Events (`--ndjson` / `--until`)
 

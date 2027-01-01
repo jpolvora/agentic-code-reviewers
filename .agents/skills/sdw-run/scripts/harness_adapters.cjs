@@ -1,58 +1,48 @@
 'use strict';
 
-const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const sandbox = require('./sandbox.cjs');
+const runnerRegistry = require('./runners/registry.cjs');
+const {
+  VALID_EFFORTS,
+  EFFORT_RANK,
+  escapeDoubleQuotedShell,
+  taskRoleToLlmRole
+} = require('./runners/base_runner.cjs');
 
-const VALID_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
-const AGY_VALID_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-const AGY_EFFORT_SUFFIX_RE = /-(?:none|low|medium|high|xhigh|max)$/;
-const AGY_ROLE_MODES = {
-  judge: 'plan',
-  reviewer: 'plan',
-  implement: 'accept-edits',
-  test: 'accept-edits',
-  fixer: 'accept-edits'
-};
-const AGY_SESSION_ENV_VARS = new Set([
-  'ANTIGRAVITY_CONVERSATION_ID',
-  'ANTIGRAVITY_ROOT_CONVERSATION_ID',
-  'ANTIGRAVITY_TRAJECTORY_ID',
-  'ANTIGRAVITY_AGENT'
-]);
-const EFFORT_RANK = ['low', 'medium', 'high', 'xhigh', 'max'];
-
-// One declarative adapter registry (spec 00133): canonical ids in precedence
-// order (most specific first; generic is the fallback), registered aliases,
-// and env prefixes per adapter. VALID_ADAPTERS, alias resolution, and
-// detection all read this table.
-const ADAPTER_REGISTRY = [
-  { id: 'antigravity', aliases: ['agy'], envPrefixes: ['ANTIGRAVITY_', 'AGY_'] },
-  { id: 'dsh', aliases: ['deepseek-harness'], envPrefixes: [] },
-  { id: 'claude-code', aliases: ['claude'], envPrefixes: ['CLAUDE_'] },
-  { id: 'cursor-sdk', aliases: ['cursor-sdk-engine'], envPrefixes: ['CURSOR_SDK_'] },
-  { id: 'cursor', aliases: ['cursor-cli', 'grok'], envPrefixes: ['CURSOR_', 'GROK_'] },
-  { id: 'opencode', aliases: ['opencode2'], envPrefixes: ['OPENCODE_'] },
-  { id: 'muse', aliases: ['meta-muse'], envPrefixes: ['MUSE_'] },
-  { id: 'generic', aliases: ['unknown'], envPrefixes: [] }
-];
-const CANONICAL_ADAPTERS = ADAPTER_REGISTRY.map((entry) => entry.id);
-const ADAPTER_ALIASES = {};
-for (const entry of ADAPTER_REGISTRY) {
-  for (const alias of entry.aliases) ADAPTER_ALIASES[alias] = entry.id;
+function parseDshModelRef(model) {
+  return runnerRegistry.createRunner('dsh', {}).parseModelRef(model);
 }
-const VALID_ADAPTERS = [
-  'auto',
-  ...CANONICAL_ADAPTERS,
-  ...ADAPTER_REGISTRY.flatMap((entry) => entry.aliases)
-];
+
+function buildDshPatchYaml(input, maybeEffort) {
+  return runnerRegistry.createRunner('dsh', {}).buildPatchYaml(input, maybeEffort);
+}
+
+// Facade snapshot derived from the leaf runner registry (spec 00573).
+// Live resolution below reads the registry on every call so test-registered
+// runners resolve without editing this facade.
+const ADAPTER_REGISTRY = runnerRegistry.RUNNER_REGISTRY.map((RunnerClass) => {
+  const descriptor = RunnerClass.descriptor || {};
+  return {
+    id: descriptor.id,
+    aliases: [...(descriptor.aliases || [])],
+    envPrefixes: [...(descriptor.envPrefixes || [])]
+  };
+});
+const CANONICAL_ADAPTERS = ADAPTER_REGISTRY.map((entry) => entry.id);
+const ADAPTER_ALIASES = runnerRegistry.getAdapterAliases();
+const VALID_ADAPTERS = runnerRegistry.getValidAdapters();
 
 function resolveCanonicalAdapter(name) {
   if (typeof name !== 'string') return null;
   if (name === 'auto') return 'auto';
-  if (CANONICAL_ADAPTERS.includes(name)) return name;
-  return ADAPTER_ALIASES[name] || null;
+  const resolved = runnerRegistry.resolveCanonicalAgent(name);
+  if (resolved) return resolved;
+  try {
+    return runnerRegistry.getRunnerClass(name).descriptor.id;
+  } catch (_) {
+    return null;
+  }
 }
 
 // Single sandbox-root flag shared by every follow-up command emitter
@@ -60,98 +50,24 @@ function resolveCanonicalAdapter(name) {
 // root is a sandbox clone (CR-002: one copy, no drift).
 function followUpRootFlag(root) {
   try {
-    return root && sandbox.readMarker(root) ? ` --root "${sandbox.normalizePath(path.resolve(root))}"` : '';
+    return root && sandbox.readMarker(root)
+      ? ` --root "${escapeDoubleQuotedShell(sandbox.normalizePath(path.resolve(root)))}"`
+      : '';
   } catch (_) {
     return '';
   }
 }
 
-function fsExists(targetPath) {
-  try {
-    return fs.existsSync(targetPath);
-  } catch (_) {
-    return false;
-  }
-}
-
-// A session identifier (OPENCODE_SESSION_ID, AGY_SESSION_ID, ...) is direct
-// evidence of the harness running this session. Ambient env markers and
-// filesystem markers only show that a harness is installed.
 function isSessionEvidence(marker) {
-  return /^[A-Z][A-Z0-9_]*SESSION_ID$/.test(marker) || AGY_SESSION_ENV_VARS.has(marker);
+  return runnerRegistry.isSessionEvidence(marker);
 }
 
-// Collects every adapter whose markers match, ordered by evidence strength:
-// session identifiers first, then the remaining markers in registry
-// (precedence) order. Detection is a pure function of the passed env/homedir.
 function collectHarnessMatches(env, options = {}) {
-  if (!env || typeof env !== 'object') {
-    return [];
-  }
-  const homedir = options.homedir || (env === process.env ? os.homedir() : (env.HOME || env.USERPROFILE));
-  const sessionMatches = [];
-  const otherMatches = [];
-  for (const entry of ADAPTER_REGISTRY) {
-    if (entry.id === 'generic') continue;
-    const markers = [];
-    if (entry.id === 'dsh') {
-      if (typeof env.DSH_USER_AGENT_SUFFIX === 'string' && env.DSH_USER_AGENT_SUFFIX.startsWith('dsh-profile/')) {
-        markers.push('DSH_USER_AGENT_SUFFIX');
-      }
-      if (typeof env.DSH_HOME === 'string' && env.DSH_HOME) {
-        markers.push('DSH_HOME');
-      }
-    } else if (entry.envPrefixes.length > 0) {
-      for (const key of Object.keys(env)) {
-        if (!env[key]) continue;
-        // CURSOR_SDK_* belongs to cursor-sdk, not the broader CURSOR_* prefix.
-        if (entry.id === 'cursor' && key.startsWith('CURSOR_SDK_')) continue;
-        if (entry.envPrefixes.some((prefix) => key.startsWith(prefix))) {
-          markers.push(key);
-        }
-      }
-    }
-    if (homedir) {
-      if (entry.id === 'antigravity' && fsExists(path.join(homedir, '.gemini', 'antigravity'))) {
-        markers.push('~/.gemini/antigravity');
-      }
-      if (entry.id === 'dsh' && fsExists(path.join(homedir, '.dsh', 'profiles'))) {
-        markers.push('~/.dsh/profiles');
-      }
-      if (entry.id === 'muse' && fsExists(path.join(homedir, '.config', 'muse'))) {
-        markers.push('~/.config/muse');
-      }
-    }
-    if (entry.id === 'dsh' && typeof env.DSH_HOME === 'string' && env.DSH_HOME
-      && fsExists(path.join(env.DSH_HOME, 'profiles'))) {
-      markers.push('$DSH_HOME/profiles');
-    }
-    if (entry.id === 'muse' && typeof env.XDG_CONFIG_HOME === 'string' && env.XDG_CONFIG_HOME
-      && fsExists(path.join(env.XDG_CONFIG_HOME, 'muse'))) {
-      markers.push('$XDG_CONFIG_HOME/muse');
-    }
-    if (markers.length > 0) {
-      const match = { adapter: entry.id, markers };
-      (markers.some(isSessionEvidence) ? sessionMatches : otherMatches).push(match);
-    }
-  }
-  return sessionMatches.concat(otherMatches);
+  return runnerRegistry.collectHarnessMatches(env, options);
 }
 
-// Every marker detection inspects, derived from the registry prefixes plus
-// the special env/fs markers collectHarnessMatches checks per adapter.
 function inspectedHarnessMarkers() {
-  const markers = [];
-  for (const entry of ADAPTER_REGISTRY) {
-    if (entry.id === 'generic') continue;
-    for (const prefix of entry.envPrefixes) markers.push(`${prefix}*`);
-    if (entry.id === 'antigravity') markers.push('~/.gemini/antigravity');
-    if (entry.id === 'dsh') {
-      markers.push('DSH_USER_AGENT_SUFFIX', 'DSH_HOME', '~/.dsh/profiles', '$DSH_HOME/profiles');
-    }
-    if (entry.id === 'muse') markers.push('~/.config/muse', '$XDG_CONFIG_HOME/muse');
-  }
-  return markers;
+  return runnerRegistry.inspectedHarnessMarkers();
 }
 
 /**
@@ -170,12 +86,15 @@ function inspectedHarnessMarkers() {
  */
 function diagnoseHarness(env = process.env, options = {}) {
   const matches = collectHarnessMatches(env, options);
-  const adapter = matches.length > 0 ? matches[0].adapter : 'generic';
+  // Spec 00515 AC3: only direct session evidence selects a host; ambient
+  // and filesystem install matches stay listed for diagnostics but never win.
+  const sessionMatches = matches.filter((match) => match.markers.some(isSessionEvidence));
+  const adapter = sessionMatches.length > 0 ? sessionMatches[0].adapter : 'generic';
   const diagnostics = {
     adapter,
     matches,
     inspectedMarkers: inspectedHarnessMarkers(),
-    marker: matches.length > 0 ? matches[0].markers[0] : null
+    marker: sessionMatches.length > 0 ? sessionMatches[0].markers.find(isSessionEvidence) || null : null
   };
   if (options.taskContext) {
     const { taskContext, ...dispatchOptions } = options;
@@ -184,29 +103,10 @@ function diagnoseHarness(env = process.env, options = {}) {
   return diagnostics;
 }
 
-/**
- * Detects the active runtime agent harness by inspecting environment variables and process markers (AC2).
- *
- * @param {object} [env=process.env]
- * @param {object} [options={}]
- * @returns {string} One of the canonical adapter ids in ADAPTER_REGISTRY
- */
+/** Detects the active runtime agent harness from session evidence. */
 function detectHarness(env = process.env, options = {}) {
-  return diagnoseHarness(env, options).adapter;
-}
-
-// Spec 00080 AC3: map dispatch task roles to llmConfig roles.
-function taskRoleToLlmRole(role) {
-  if (!role || typeof role !== 'string') return null;
-  const normalized = role.trim().toLowerCase();
-  if (normalized === 'implementation' || normalized === 'implement' || normalized === 'implementation worker' || normalized === 'implementation_worker') return 'implement';
-  if (normalized === 'test_author' || normalized === 'test' || normalized === 'test author') return 'test';
-  if (normalized === 'conformance_judge' || normalized === 'judge' || normalized === 'conformance judge') return 'judge';
-  if (normalized === 'code_reviewer' || normalized === 'reviewer' || normalized === 'code reviewer') return 'reviewer';
-  if (normalized === 'review_fixer' || normalized === 'fixer' || normalized === 'fix' || normalized === 'review fixer') return 'fixer';
-  const known = ['implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
-  if (known.includes(normalized)) return normalized;
-  return null;
+  void options;
+  return runnerRegistry.detectSessionHarness(env);
 }
 
 function effortVariantList(model, config) {
@@ -325,6 +225,8 @@ function resolveDispatchModel(taskContext = {}, options = {}) {
   const model = taskContext.model || resolvedModel || subagentDefaults.defaultModel || 'flash';
   const requestedEffort = taskContext.requestedEffort
     || taskContext.effort
+    || options.requestedEffort
+    || options.effort
     || resolvedEffort
     || subagentDefaults.defaultEffort
     || 'low';
@@ -339,20 +241,61 @@ function resolveDispatchModel(taskContext = {}, options = {}) {
   };
 }
 
+function mapClaudeHostModel(model, role) {
+  return runnerRegistry.createRunner('claude-code', {}).mapClaudeHostModel(model, role);
+}
+
+// Claude effort is forwarded only when explicitly provided (context/options)
+// or configured via llmConfig/harness defaults; the resolveDispatchModel
+// built-in 'low' fallback is not explicit configuration and emits no flag.
+function configuredClaudeEffort(options, llmRole) {
+  const config = options && options.config;
+  if (!config || !llmRole) return null;
+  let configured = null;
+  try {
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmMod && typeof llmMod.resolveLlmConfig === 'function') {
+      const res = llmMod.resolveLlmConfig(config, llmRole);
+      if (res && typeof res.effort === 'string') configured = res.effort.trim().toLowerCase();
+    }
+  } catch (_) {
+    // fall through to harness defaults
+  }
+  if (!configured && config.harness && config.harness.subagent
+    && typeof config.harness.subagent.defaultEffort === 'string') {
+    configured = config.harness.subagent.defaultEffort.trim().toLowerCase();
+  }
+  return configured && EFFORT_RANK.includes(configured) ? configured : null;
+}
+
+function claudeEffortFlag(contextLike, options, llmRole, effectiveEffort) {
+  const ctx = contextLike && typeof contextLike === 'object' ? contextLike : {};
+  const opts = options && typeof options === 'object' ? options : {};
+  const raw = [ctx.effort, ctx.requestedEffort, opts.effort].find((value) => value !== undefined);
+  const effective = typeof effectiveEffort === 'string' ? effectiveEffort.trim().toLowerCase() : '';
+  if (raw !== undefined) {
+    if (typeof raw !== 'string') return null;
+    const lower = raw.trim().toLowerCase();
+    if (!EFFORT_RANK.includes(lower)) return null;
+    return EFFORT_RANK.includes(effective) ? effective : lower;
+  }
+  const configured = configuredClaudeEffort(opts, llmRole);
+  if (!configured) return null;
+  return EFFORT_RANK.includes(effective) ? effective : configured;
+}
+
 /**
- * Formats a task dispatch envelope or command tailored to the targeted harness adapter (AC3, AC4, AC5).
- *
- * @param {string} adapterName - Configured or detected adapter name
- * @param {object} taskContext - Task metadata (taskId, title, role, promptFile, promptContent, model, effort)
- * @param {object} [options={}] - Additional execution options
- * @returns {object} Dispatch envelope
+ * Formats a task dispatch envelope tailored to the targeted harness adapter.
+ * Delegates argv/shell rendering to the registered runner (spec 00573);
+ * model/effort resolution stays here because it reads llmConfig.
  */
 function formatDispatch(adapterName, taskContext = {}, options = {}) {
+  const context = taskContext && typeof taskContext === 'object' ? taskContext : {};
+  const opts = options && typeof options === 'object' ? options : {};
   let target = adapterName;
   if (!target || target === 'auto') {
-    target = detectHarness(options.env || process.env, options);
+    target = detectHarness(opts.env || process.env, opts);
   }
-
   const canonical = resolveCanonicalAdapter(target);
   if (!canonical || canonical === 'auto') {
     console.warn(`[sdw-harness] Warning: Unrecognized harness adapter "${target}". Falling back to generic.`);
@@ -360,179 +303,153 @@ function formatDispatch(adapterName, taskContext = {}, options = {}) {
   } else {
     target = canonical;
   }
-
-  const promptFile = taskContext.promptFile || '';
+  const promptFile = context.promptFile || '';
   const promptText = promptFile
     ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
-    : (taskContext.promptContent || '');
-  const { model, modelRef, effort, requestedEffort, effectiveEffort, llmRole } = resolveDispatchModel(taskContext, options);
-  // Escape order matters: backslash first, then the characters that stay
-  // shell-active inside double quotes (" $ `), so the quoted argument is inert.
-  const escapedPromptText = promptText
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\$/g, '\\$')
-    .replace(/`/g, '\\`');
-  // "current" is an inherit marker, not a harness model id: omit it so the
-  // harness keeps its own model.
+    : (context.promptContent || '');
+  const { model, modelRef, effort, requestedEffort, effectiveEffort, llmRole } = resolveDispatchModel(context, opts);
   const modelFlagValue = model && model !== 'current' ? model : null;
   const effortFlagValue = VALID_EFFORTS.includes(effort) ? effort : null;
-
-  switch (target) {
-    case 'antigravity': {
-      const modelHasEffortSuffix = Boolean(modelFlagValue && AGY_EFFORT_SUFFIX_RE.test(modelFlagValue));
-      const agyEffortFlagValue = !modelHasEffortSuffix && AGY_VALID_EFFORTS.includes(effort) ? effort : null;
-      const agyModeFlagValue = llmRole && AGY_ROLE_MODES[llmRole] ? AGY_ROLE_MODES[llmRole] : null;
-      const hasTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0;
-      const printTimeoutFlag = hasTimeout ? ` --print-timeout ${Math.ceil(options.timeoutMs / 1000)}s` : '';
-      const command = `agy -p "${escapedPromptText}"`
-        + ' --disable-slash-commands'
-        + (agyModeFlagValue ? ` --mode ${agyModeFlagValue}` : '')
-        + (modelFlagValue ? ` --model ${modelFlagValue}` : '')
-        + (agyEffortFlagValue ? ` --effort ${agyEffortFlagValue}` : '')
-        + printTimeoutFlag;
-      return {
-        harness: 'antigravity',
-        mode: 'cli',
-        command,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'opencode': {
-      const opencodeModel = modelFlagValue && effortFlagValue && effortFlagValue !== 'default' && !modelFlagValue.includes('#')
-        ? `${modelFlagValue}#${effortFlagValue}`
-        : modelFlagValue;
-      const command = 'opencode run'
-        + (opencodeModel ? ` -m ${opencodeModel}` : '')
-        + ` "${escapedPromptText}"`;
-      return {
-        harness: 'opencode',
-        mode: 'cli',
-        command,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'dsh': {
-      const command = `dsh headless "${escapedPromptText}"`;
-      return {
-        harness: 'dsh',
-        mode: 'cli',
-        command,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'claude-code': {
-      const command = `claude -p "${escapedPromptText}"`
-        + (modelFlagValue ? ` --model ${modelFlagValue}` : '');
-      return {
-        harness: 'claude-code',
-        mode: 'cli',
-        command,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'cursor': {
-      const command = 'agent -p --trust --force'
-        + (modelFlagValue ? ` --model ${modelFlagValue}` : '')
-        + ` "${escapedPromptText}"`;
-      return {
-        harness: 'cursor',
-        mode: 'cli',
-        command,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'muse': {
-      const command = 'muse exec'
-        + (modelFlagValue ? ` --model ${modelFlagValue}` : '')
-        + (effortFlagValue ? ` --reasoning-effort ${effortFlagValue}` : '')
-        + ` "${escapedPromptText}"`;
-      return {
-        harness: 'muse',
-        mode: 'cli',
-        command,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'cursor-sdk': {
-      const instruction = promptFile
-        ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
-        : (promptText || `Execute task: ${taskContext.taskId || 'unspecified'}`);
-      return {
-        harness: 'cursor-sdk',
-        mode: 'instruction',
-        instruction,
-        promptFile,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
-
-    case 'generic':
-    default: {
-      const instruction = promptFile
-        ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
-        : (promptText || `Execute task: ${taskContext.taskId || 'unspecified'}`);
-      return {
-        harness: 'generic',
-        mode: 'instruction',
-        instruction,
-        promptFile,
-        model,
-        modelRef,
-        effort,
-        requestedEffort,
-        effectiveEffort
-      };
-    }
+  let runner = null;
+  try {
+    runner = runnerRegistry.createRunner(target, {});
+  } catch (_) {
+    runner = null;
   }
+  if (runner && runner.descriptor && runner.descriptor.binary) {
+    const runnerEffort = typeof runner.resolveExplicitEffort === 'function'
+      ? claudeEffortFlag(context, opts, llmRole, effectiveEffort)
+      : effort;
+    const patchPath = (opts.patchPath || opts.patchFile) || context.patchPath || context.patchFile || null;
+    const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : undefined;
+    const finalCommand = runner.formatShellCommand({
+      role: context.role,
+      model: modelFlagValue,
+      effort: runnerEffort,
+      promptText,
+      promptFile,
+      patchFile: patchPath,
+      patchPath,
+      timeoutMs,
+      nonInteractive: false
+    });
+    return {
+      harness: target,
+      mode: 'cli',
+      command: finalCommand,
+      model,
+      modelRef,
+      effort,
+      requestedEffort,
+      effectiveEffort
+    };
+  }
+  const instruction = promptFile
+    ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
+    : (promptText || `Execute task: ${context.taskId || 'unspecified'}`);
+  return {
+    harness: target,
+    mode: 'instruction',
+    instruction,
+    promptFile,
+    model,
+    modelRef,
+    effort,
+    requestedEffort,
+    effectiveEffort
+  };
 }
 
 /**
- * Returns user confirmation modality based on harness adapter (AC9).
- *
- * @param {string} adapterName
- * @param {object} [promptContext={}]
- * @param {object} [options={}]
- * @returns {object}
+ * Formats a host-native subagent dispatch block via the registered runner.
+ * Model/effort resolution (including the Claude explicit-effort rule)
+ * stays here because it reads llmConfig; instruction text comes from the runner.
  */
-function formatConfirmation(adapterName, promptContext = {}, options = {}) {
+function formatHostNativeDispatch(adapterName, taskContext = {}, options = {}) {
+  const context = taskContext && typeof taskContext === 'object' ? taskContext : {};
+  const opts = options && typeof options === 'object' ? options : {};
   let target = adapterName;
   if (!target || target === 'auto') {
-    target = detectHarness(options.env || process.env, options);
+    target = detectHarness(opts.env || process.env, opts);
+  }
+  const canonical = resolveCanonicalAdapter(target);
+  const harness = canonical || (typeof target === 'string' && target.trim() ? target.trim() : 'generic');
+  const role = context.role || opts.role || null;
+  let model = context.model || opts.model || null;
+  let effort = context.effort || context.requestedEffort || opts.effort || null;
+  if (!model || !effort) {
+    const resolved = resolveDispatchModel(context, opts);
+    model = model || resolved.model || 'current';
+    effort = effort || resolved.effort || 'default';
+  }
+  const promptFile = context.promptFile || opts.promptFile || '';
+  const promptText = promptFile
+    ? `Read ${promptFile} and execute it exactly as written, then report back per its report contract.`
+    : (context.promptContent || context.instruction || opts.promptContent || '');
+  let runner = null;
+  if (canonical) {
+    try {
+      runner = runnerRegistry.createRunner(canonical, {});
+    } catch (_) {
+      runner = null;
+    }
+  }
+  if (runner) {
+    const roleLabel = role || 'implement';
+    const hasExplicitEffortHook = typeof runner.resolveExplicitEffort === 'function';
+    const runnerEffort = hasExplicitEffortHook
+      ? claudeEffortFlag(context, opts, taskRoleToLlmRole(roleLabel) || roleLabel, effort)
+      : effort;
+    const result = runner.formatHostNative(
+      {
+        role,
+        model,
+        effort: runnerEffort,
+        requestedEffort: hasExplicitEffortHook ? undefined : effort,
+        promptFile,
+        promptText,
+        promptContent: promptText
+      },
+      hasExplicitEffortHook ? { effort: runnerEffort, requestedEffort: runnerEffort } : {}
+    );
+    const resultObject = result && typeof result === 'object' ? result : { instruction: String(result || '') };
+    return {
+      ...resultObject,
+      harness,
+      promptFile,
+      model,
+      effort,
+      requestedEffort: effort,
+      effectiveEffort: effort
+    };
+  }
+  const instruction = `Dispatch this task through the native subagent mechanism of host harness "${harness}".`
+    + ` Use model "${model}" with effort "${effort}" for role ${role || 'implement'} where the host supports subagent model/effort selection.`
+    + ` No CLI runner command is used for this role. Hand the worker this prompt: ${promptText}`;
+  return {
+    harness,
+    dispatchChannel: 'host-subagent',
+    mode: 'host-subagent',
+    instruction,
+    block: instruction,
+    text: instruction,
+    promptFile,
+    model,
+    effort,
+    requestedEffort: effort,
+    effectiveEffort: effort
+  };
+}
+
+/** Returns user confirmation modality via the registered runner. */
+function formatConfirmation(adapterName, promptContext = {}, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const ctx = promptContext && typeof promptContext === 'object' ? promptContext : {};
+  let target = adapterName;
+  if (!target || target === 'auto') {
+    target = detectHarness(opts.env || process.env, opts);
   } else {
     const canonical = resolveCanonicalAdapter(target);
     if (!canonical || canonical === 'auto') {
@@ -543,21 +460,15 @@ function formatConfirmation(adapterName, promptContext = {}, options = {}) {
     }
     target = canonical;
   }
-
-  if (target === 'antigravity') {
+  try {
+    return runnerRegistry.createRunner(target, {}).formatConfirmation(ctx);
+  } catch (_) {
     return {
-      harness: 'antigravity',
-      modality: 'ask_question',
-      question: promptContext.question,
-      options: promptContext.options
+      harness: target,
+      modality: 'readline',
+      prompt: ctx.question
     };
   }
-
-  return {
-    harness: target,
-    modality: 'readline',
-    prompt: promptContext.question
-  };
 }
 
 module.exports = {
@@ -574,6 +485,11 @@ module.exports = {
   detectHarness,
   diagnoseHarness,
   formatDispatch,
+  parseDshModelRef,
+  buildDshPatchYaml,
+  formatHostNativeDispatch,
+  mapClaudeHostModel,
+  CLAUDE_ROLE_MODES: runnerRegistry.getRunnerClass('claude-code').descriptor.roleModes,
   formatConfirmation,
   followUpRootFlag
 };

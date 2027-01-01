@@ -103,7 +103,7 @@ function findProjectRoot(startDir) {
 }
 
 function parseArgs(argv) {
-  const result = { subcommand: null, root: null, spec: null, idea: null, force: false, json: false, strict: false, argErrors: [] };
+  const result = { subcommand: null, root: null, spec: null, out: null, idea: null, force: false, json: false, strict: false, argErrors: [] };
   const positional = [];
   const takeValue = (flag, index) => {
     const next = argv[index + 1];
@@ -129,6 +129,13 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--spec=')) {
       result.spec = arg.slice('--spec='.length) || null;
       if (!result.spec) result.argErrors.push('--spec requires a slug value (missing slug after --spec=).');
+    } else if (arg === '--out') {
+      const taken = takeValue('--out', i);
+      result.out = taken.value;
+      i += taken.consumed;
+    } else if (arg.startsWith('--out=')) {
+      result.out = arg.slice('--out='.length) || null;
+      if (!result.out) result.argErrors.push('--out requires a path value (missing path after --out=).');
     } else if (arg === '--force') result.force = true;
     else if (arg === '--json') result.json = true;
     else if (arg === '--strict') result.strict = true;
@@ -768,20 +775,30 @@ function projectArchitectureLines(orderedSpecs, agentBlocks) {
     const sections = parseMarkdownSections(agentBlockInner(block))
       .filter((section) => /architecture/i.test(section.heading) && !/area\s*—/i.test(section.heading));
     if (sections.length === 0) continue;
-    const bullets = reverseBullets(sections[0].body);
+    // Verbatim extraction (comments stripped): router prose must preserve
+    // inline code spans and filenames; reverse-spec redaction stays in
+    // cleanReverseText/reverseBullets/reverseProse for reverse-specs only.
+    const bodyLines = stripHtmlComments(sections[0].body).split(/\r?\n/);
+    const bullets = [];
+    for (const rawLine of bodyLines) {
+      const match = rawLine.match(/^\s*[-*+]\s+(.*\S)\s*$/);
+      if (!match) continue;
+      const bullet = match[1].replace(/^\[[ xX]\]\s*/, '').trim();
+      if (bullet && !bullets.includes(bullet)) bullets.push(bullet);
+    }
     if (bullets.length > 0) {
       for (const bullet of bullets) {
         const line = `- ${bullet}`;
         if (!lines.includes(line)) lines.push(line);
       }
     } else {
-      const prose = reverseProse(sections[0].body, false);
-      for (const line of prose.split(/\n+/)) {
-        const cleaned = line.trim();
-        if (cleaned) {
-          const bulletLine = `- ${cleaned}`;
-          if (!lines.includes(bulletLine)) lines.push(bulletLine);
-        }
+      for (const rawLine of bodyLines) {
+        const line = rawLine.trim();
+        if (!line || /^#{1,6}\s/.test(line) || line.startsWith('|')) continue;
+        if (/^\[[^\]]*\]\([^)]*\)\s*$/.test(line)) continue;
+        if (/^[-*+]\s+/.test(line)) continue;
+        const bulletLine = `- ${line}`;
+        if (!lines.includes(bulletLine)) lines.push(bulletLine);
       }
     }
   }
@@ -1893,6 +1910,39 @@ function reconstructiveWarnings(paths, implemented) {
   return warnings;
 }
 
+const RAW_AC_BULLET_RE = /^\s*[-*+]\s+(?:ac\d+|criterion\s*\d+)\s*[:.-]\s+/i;
+
+function proseHygieneWarnings(agentBlocks, currentAreas) {
+  const warnings = [];
+  for (const area of [...currentAreas].sort()) {
+    const inner = agentBlockInner(agentBlocks.get(area));
+    if (!inner) continue;
+    let rawAcCount = 0;
+    let duplicateCount = 0;
+    const seenBullets = new Set();
+    for (const line of inner.split(/\r?\n/)) {
+      if (RAW_AC_BULLET_RE.test(line)) rawAcCount++;
+      const bulletMatch = line.match(/^\s*[-*+]\s+(.+)$/);
+      if (!bulletMatch) continue;
+      const normalized = bulletMatch[1]
+        .replace(/^(?:ac\d+|criterion\s*\d+)\s*[:.-]\s+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      if (normalized.length < 40) continue;
+      if (seenBullets.has(normalized)) duplicateCount++;
+      else seenBullets.add(normalized);
+    }
+    if (rawAcCount > 0) {
+      warnings.push(`prose-hygiene: area ${area} contains ${rawAcCount} raw AC bullet(s); synthesize human-readable prose instead of copying spec acceptance criteria`);
+    }
+    if (duplicateCount > 0) {
+      warnings.push(`prose-hygiene: area ${area} repeats ${duplicateCount} duplicate bullet(s); consolidate repeated statements into current-state prose`);
+    }
+  }
+  return warnings;
+}
+
 function cmdCheck(root, paths, options = {}) {
   const implemented = listImplementedSpecs(paths.specsDir);
   const ledger = readExistingLedger(paths);
@@ -1952,7 +2002,10 @@ function cmdCheck(root, paths, options = {}) {
       }
     }
   }
-  const warnings = reconstructiveWarnings(paths, implemented);
+  const warnings = [
+    ...reconstructiveWarnings(paths, implemented),
+    ...proseHygieneWarnings(agentBlocks, currentAreas)
+  ];
   const validator = loadSpecValidator();
   for (const spec of implemented) {
     let ok = false;
@@ -2196,14 +2249,39 @@ function cmdInitProject(root, options) {
   return { code: 0, created, overwritten, skipped, unchanged };
 }
 
+function cmdRenderHtml(root, paths, options = {}) {
+  const renderer = require(path.resolve(__dirname, 'render_constitution.cjs'));
+  const outAbs = options.out
+    ? path.resolve(root, options.out)
+    : path.join(path.dirname(paths.file), 'constitution.html');
+  if (!isInsideRoot(root, outAbs)) {
+    throw new Error(`--out path resolves outside the project root: ${normalizePath(outAbs)}`);
+  }
+  let projectName = null;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    if (pkg && typeof pkg.name === 'string' && pkg.name.trim()) projectName = pkg.name.trim();
+  } catch { /* fallback to generic title */ }
+  const title = projectName ? `Product Constitution — ${projectName}` : 'Product Constitution';
+  const rendered = renderer.writeConstitutionPage(root, {
+    mainPath: paths.file,
+    areasDir: paths.areasDir,
+    outPath: outAbs,
+    title
+  });
+  const relOut = normalizePath(path.relative(root, outAbs));
+  if (rendered.written) return { code: 0, written: [relOut], unchanged: [], removed: [] };
+  return { code: 0, written: [], unchanged: [relOut], removed: [] };
+}
+
 function main(argv) {
   const options = parseArgs(argv);
   if (options.argErrors && options.argErrors.length > 0) {
     for (const error of options.argErrors) console.error(`sdw-project: ${error}`);
     return 1;
   }
-  if (!['update', 'bootstrap', 'check', 'reverse-specs', 'init'].includes(options.subcommand)) {
-    console.error('Usage: sdw_project.cjs <update|bootstrap|check|reverse-specs|init> [--spec <slug>] [--root <path>] [--force] [--strict] [--json]');
+  if (!['update', 'bootstrap', 'check', 'reverse-specs', 'render-html', 'init'].includes(options.subcommand)) {
+    console.error('Usage: sdw_project.cjs <update|bootstrap|check|reverse-specs|render-html|init> [--spec <slug>] [--out <path>] [--root <path>] [--force] [--strict] [--json]');
     return 1;
   }
   if (options.subcommand === 'init') {
@@ -2230,6 +2308,7 @@ function main(argv) {
         for (const file of result.overwritten) console.log(`overwritten: ${file}`);
         for (const file of result.skipped) console.log(`skipped: ${file}`);
         for (const file of result.unchanged) console.log(`unchanged: ${file}`);
+        console.log('hint: write area prose per skills/sdw-project/references/constitution_format.md (no raw AC bullets or duplicates); render standalone HTML with sdw-project render-html.');
       }
       return result.code;
     } catch (err) {
@@ -2270,6 +2349,7 @@ function main(argv) {
     if (options.subcommand === 'update') result = cmdUpdate(root, paths, options);
     else if (options.subcommand === 'bootstrap') result = cmdBootstrap(root, paths, options);
     else if (options.subcommand === 'reverse-specs') result = cmdReverseSpecs(root, paths, options);
+    else if (options.subcommand === 'render-html') result = cmdRenderHtml(root, paths, options);
     else result = cmdCheck(root, paths, options);
 
     if (options.json) {
@@ -2289,7 +2369,11 @@ function main(argv) {
       }
     } else if (result.code === 0) {
       const removed = result.removed || [];
-      for (const line of result.warnings || []) console.log(line);
+      const warnings = result.warnings || [];
+      for (const line of warnings) console.log(line);
+      if (options.subcommand === 'update' && warnings.some((line) => String(line).startsWith('current-state-missing:'))) {
+        console.log('hint: author reader-first prose per references/constitution_format.md (no raw AC bullets or duplicates).');
+      }
       if (result.written.length === 0 && removed.length === 0) {
         console.log('skipped: unchanged');
       } else {
@@ -2319,6 +2403,7 @@ module.exports = {
   reconstructiveWarnings,
   buildReverseSpecs,
   cmdReverseSpecs,
+  cmdRenderHtml,
   cmdInitProject,
   main
 };

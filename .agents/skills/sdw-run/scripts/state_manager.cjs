@@ -215,6 +215,12 @@ function createRunState(options) {
       fullTests: Boolean(options.verification && options.verification.fullTests)
     },
     dag: resolveDagSnapshot(options.dag),
+    // Spec 00572: the reloadable-config baseline recorded at creation; the
+    // next boundary reload diffs against it (legacy states without it
+    // establish the baseline silently on first reload).
+    ...(typeof options.lastConfigDigest === 'string' && options.lastConfigDigest
+      ? { lastConfigDigest: options.lastConfigDigest, lastConfigSnapshot: options.lastConfigSnapshot || null }
+      : {}),
     deliveryCommitCreated: null,
     branch: options.branch || null,
     baseBranch: options.baseBranch || null,

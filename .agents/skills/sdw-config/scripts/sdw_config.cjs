@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -17,32 +18,22 @@ const configDefaults = require('./config_defaults.cjs');
 
 const LLM_ROLES = (llmConfigHelper && llmConfigHelper.LLM_ROLES) || ['implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
 const VALID_LLM_EFFORTS = (llmConfigHelper && llmConfigHelper.VALID_EFFORTS) || ['low', 'medium', 'high', 'xhigh', 'max', 'default'];
-const VALID_LLM_AGENTS = (llmConfigHelper && llmConfigHelper.CANONICAL_AGENTS) || ['opencode', 'antigravity', 'dsh', 'claude', 'claude-code', 'cursor', 'cursor-sdk', 'muse', 'generic'];
+const runnerRegistry = require('../../sdw-run/scripts/runners/registry.cjs');
 
-// Spec 00133 AC6: the harness.adapter enum is driven by the one adapter
-// registry in sdw-run (VALID_ADAPTERS: 'auto' sentinel, canonical ids, then
-// aliases, all in registry order). The literal fallback only covers a
-// standalone sdw-config install without its sibling sdw-run skill.
-let harnessAdaptersModule = null;
-let harnessAdaptersFromRegistry = null;
-try {
-  harnessAdaptersModule = require('../../sdw-run/scripts/harness_adapters.cjs');
-  if (harnessAdaptersModule && Array.isArray(harnessAdaptersModule.VALID_ADAPTERS) && harnessAdaptersModule.VALID_ADAPTERS.length > 0) {
-    harnessAdaptersFromRegistry = [...harnessAdaptersModule.VALID_ADAPTERS];
+function canonicalAgentFromRegistry(agent) {
+  try {
+    return runnerRegistry.createRunner(agent, {}).descriptor.id;
+  } catch (_) {
+    return null;
   }
-} catch (_) {
-  harnessAdaptersModule = null;
-  harnessAdaptersFromRegistry = null;
 }
-const HARNESS_ADAPTERS = harnessAdaptersFromRegistry || [
-  'auto',
-  'antigravity', 'dsh', 'claude-code', 'cursor-sdk', 'cursor', 'opencode', 'muse', 'generic',
-  'agy', 'deepseek-harness', 'claude', 'cursor-sdk-engine', 'cursor-cli', 'grok', 'opencode2', 'meta-muse', 'unknown'
-];
 
-function resolveLlmConfig(a, b) {
+const VALID_LLM_AGENTS = (llmConfigHelper && llmConfigHelper.CANONICAL_AGENTS) || runnerRegistry.getCanonicalAgents();
+const HARNESS_ADAPTERS = runnerRegistry.getValidAdapters();
+
+function resolveLlmConfig(a, b, options) {
   if (llmConfigHelper && typeof llmConfigHelper.resolveLlmConfig === 'function') {
-    return llmConfigHelper.resolveLlmConfig(a, b);
+    return llmConfigHelper.resolveLlmConfig(a, b, options);
   }
   // Minimal fallback when the dedicated helper is unavailable.
   let config;
@@ -523,6 +514,7 @@ const DEFAULT_CONFIG = {
   scmCodeReviewEnabled: false,
   pushDelivery: false,
   autoCleanUpFeatureBranchesAfterMergedPR: false,
+  autoCleanUp: false,
   automation: {
     autoShip: false,
     autoMerge: false
@@ -533,7 +525,8 @@ const DEFAULT_CONFIG = {
     enabled: false,
     file: '{specsDir}/constitution.md',
     areasDir: '{fileDir}/constitution',
-    splitLines: 300
+    splitLines: 300,
+    strict: false
   },
   stateDir: '{projectRoot}/.sdw/state',
   includeStateArtifacts: false,
@@ -819,6 +812,11 @@ const DEFAULT_SCHEMA = {
       "description": "When true, delete the PR head feature branch (remote and local) after the PR is observed MERGED and the post-merge branch sync succeeded. Protected branches are never deleted.",
       "default": false
     },
+    "autoCleanUp": {
+      "type": "boolean",
+      "description": "When true, a finishing sdw-batch run automatically invokes sdw-cleanup on disposable artifacts belonging to specifications and runs that batch touched. Absent or false keeps cleanup manual and adhoc only.",
+      "default": false
+    },
     "changelogEnabled": {
       "type": "boolean",
       "description": "Enable appending delivery records to the project changelog. When false, sdw-changelog exits 0 with 'skipped: disabled' and writes nothing.",
@@ -852,6 +850,11 @@ const DEFAULT_SCHEMA = {
           "type": "integer",
           "description": "Router line count above which full area content moves to area subfiles and only summaries and links stay in the router.",
           "default": 300
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "When true, the sdw-ship-pr constitution hook runs sdw-project check --strict so missing reconstructive sections and prose-hygiene warnings fail delivery.",
+          "default": false
         }
       },
       "additionalProperties": false
@@ -1572,16 +1575,39 @@ Baseline directory layout for consumer projects adopting Spec-Driven Workflow:
 └── .sdw/
     ├── config.json              # Main project workflow configuration
     ├── config.schema.json       # JSON Schema definition for config.json validation
-    ├── directory-structure.md   # Structural guidelines and layout rules
-    ├── specs/                   # Target directory for canonical specifications
+    ├── directory-structure.md   # Structural guidelines and directory inventory
+    ├── faults.json              # Fault-injection catalog for skills/sdw-run/scripts/fault_injection.cjs
+    ├── specs/                   # Canonical feature specifications (*.md)
+    │   ├── index.specs.md       # Centralized specification index and lifecycle tracking table
+    │   ├── constitution.md      # Optional Product Constitution router (only when constitution.enabled)
+    │   └── constitution/        # Optional Product Constitution area subfiles (area-<slug>.md, when split)
     ├── state/                   # Ephemeral execution run state files (*.state.json)
-    │   └── {slug}/{runId}/      # Step artifacts ({slug}-step-{N}.md), dispatch prompts
+    │   └── {slug}/{runId}/      # Human-auditable step artifacts ({slug}-step-{N}.md), dispatch prompts
     │                            # (task-{taskId}.prompt.md), task evidence (task-{taskId}.evidence.json),
     │                            # and Step 5 judge files (step-5-judge.prompt.md, .verdict.json)
+    ├── verify/                  # Append-only sdw-verify history (<specSlug>.ndjson, via verifyDir)
     ├── memory/                   # Product knowledge entries (versioned)
     │   └── traps.md              # Central anti-regression trap log
-    └── worktrees/               # Ephemeral per-task git worktrees (command mode only)
+    ├── worktrees/               # Ephemeral per-task git worktrees (.sdw/worktrees/{runId}/{taskId}, branch task/{runId}/{taskId})
+    └── sandbox/                 # Ephemeral isolated clones for --sandbox runs (configurable via sandboxDir)
+        └── {runId}/             # repo/ (clone), sandbox.json (metadata), report.md (execution report)
 \`\`\`
+
+## Inventory
+
+- **\`.sdw/config.json\`**: Primary project configuration defining paths, quality gates, and workflow options.
+- **\`.sdw/config.schema.json\`**: JSON Schema validating \`config.json\` structure, data types, and value bounds.
+- **\`.sdw/directory-structure.md\`**: Textual specification and inventory of the \`.sdw\` directory hierarchy.
+- **\`.sdw/faults.json\`**: Optional fault-injection catalog consumed by \`skills/sdw-run/scripts/fault_injection.cjs\` (the CLI default \`--faults\` path). Each fault names \`id\`, a project-relative \`file\`, an exact \`anchor\`, a \`replacement\`, and a \`testCommand\`; this repo's dogfood set seeds faults in its own critical gates and proves the existing suite detects each one.
+- **\`.sdw/specs/\`**: Target directory for canonical specifications with EARS acceptance criteria and Definition of Ready.
+- **\`.sdw/specs/index.specs.md\`**: Centralized specification index registering slugs, titles, lifecycle statuses (\`pending\`, \`completed\`, \`archived\`), and validation health.
+- **\`.sdw/specs/constitution.md\`**: Optional Product Constitution router maintained by \`sdw-project\` (only when \`constitution.enabled\` is true; path configurable via \`constitution.file\`). A current-state rollup with an area index and implemented-spec ledger, derived only from implemented specifications. It is not a specification and has no registry row.
+- **\`.sdw/specs/constitution/\`**: Optional Product Constitution area subfiles (\`area-<slug>.md\`, path configurable via \`constitution.areasDir\`) holding full per-area current-state content when the router exceeds \`constitution.splitLines\` (default 300); absent below the threshold.
+- **\`.sdw/state/\`**: Dedicated directory for isolated execution run state files (\`run-*.state.json\`) and per-run step artifacts (\`.sdw/state/{slug}/{runId}/{slug}-step-{N}.md\`). Step 4 keeps one dispatch prompt and one evidence file per DAG task; Step 5 keeps the fenced judge prompt and its verdict. \`task finish\` serializes integration per run with a transient \`{runId}.integration.lock\` under the resolved \`stateDir\`. The directory is configurable via \`stateDir\` (default \`.sdw/state\`); paths under the resolved \`stateDir\` stay out of implementation commits and SDW-owned review diffs in both modes, and only enter a delivery when \`includeStateArtifacts: true\` (default \`false\`, read by \`sdw-ship-pr\` from config itself) saves the active delivery's artifacts in the dedicated complement commit after pull request creation/reuse and before review convergence (local-only on the feature branch when there is no pull request; gitignored files force-added without editing \`.gitignore\`; a snapshot at complement time whose failure is recorded non-blocking). Sandbox (\`.sdw/sandbox/\`) and worktree (\`.sdw/worktrees/\`) paths are always excluded. The same directory also holds top-level batch manifests (\`batch-{batchId}.json\`), runner dispatch records (\`runner/\`), \`sdw-cleanup\` plan artifacts (\`cleanup-plans/\`), and SCM-created receipts (\`scm-created/\`), each written by its owning skill as evidence for later classification.
+- **\`.sdw/verify/\`**: Append-only \`sdw-verify\` history entries, one \`<specSlug>.ndjson\` per verified specification, written only after an approved verification run completes; the directory resolves through \`verifyDir\` (default \`.sdw/verify\`).
+- **\`.sdw/memory/traps.md\`**: Central anti-regression trap log capturing session friction, scope enclosure rules, and architectural traps.
+- **\`.sdw/worktrees/\`**: Ephemeral per-task worktrees (\`.sdw/worktrees/{runId}/{taskId}\` on branch \`task/{runId}/{taskId}\`) created for every dispatched task when worktrees are effective (\`useWorktrees: true\` or \`--worktrees\`) across sequential subagent, parallel-DAG subagent, command, turbo, and second-pass modes. Disabled/absent config, \`--no-worktrees\`, \`--sandbox\`, and \`--dry-run\` create none and record the disabled source or skip reason; git-unavailable, non-git, unwritable-root, or path/branch-collision preflight failures fail closed before dispatch. Each task worktree is an exclusive write fence while prompts, evidence, and run state stay under \`.sdw/state/\`; accepted work is committed there, cherry-picked serially onto the current primary HEAD under the per-run integration lock, and tagged \`sdw-checkpoint-{runId}-{taskId}\`. Only clean integrated worktrees and branches are removed; conflicts and dirty or unremovable worktrees are preserved for inspection. Ignored by git.
+- **\`.sdw/sandbox/\`**: Ephemeral isolated local clones created by \`sdw-run run --sandbox\` under the configured \`sandboxDir\` (default \`{projectRoot}/.sdw/sandbox\`; tokens \`{projectRoot}\`, \`{skillsRoot}\`, \`{temp}\`). A custom value must resolve outside the project root. Each \`{runId}/\` holds \`repo/\` (the clone), \`sandbox.json\` (branch, base commit, baseline-dirty flag, status, and promote facts), \`report.md\` (step, task, gate, commit, diff, and promotion facts), and \`promote-eval/\` (post-merge judge prompt/diff/criteria/verdict artifacts). Removed explicitly with \`sdw-run sandbox clean --run-id <runId>\`; \`sandbox promote --run-id <runId>\` merges the clone branch into its feature branch and records \`pending-eval\` or \`ship-ready\`. The default location is gitignored.
 
 ## Skills Installation Topologies
 
@@ -1742,8 +1768,7 @@ function validateLlmRoleMap(roleMap, prefix, errors) {
       }
       if ('agent' in value && value.agent !== null && value.agent !== undefined) {
         const normalizedAgent = typeof value.agent === 'string' ? value.agent.trim().toLowerCase() : value.agent;
-        const aliasMap = { agy: 'antigravity', opencode2: 'opencode', 'deepseek-harness': 'dsh', 'cursor-cli': 'cursor', grok: 'cursor', 'cursor-sdk-engine': 'cursor-sdk', 'meta-muse': 'muse', unknown: 'generic' };
-        const canonicalAgent = aliasMap[normalizedAgent] || normalizedAgent;
+        const canonicalAgent = canonicalAgentFromRegistry(normalizedAgent) || normalizedAgent;
         if (typeof value.agent !== 'string' || !VALID_LLM_AGENTS.includes(canonicalAgent)) {
           errors.push(`Property "${prefix}.${key}.agent" with value "${value.agent}" must be one of: ${VALID_LLM_AGENTS.join(', ')}.`);
         }
@@ -1757,6 +1782,64 @@ function validateLlmRoleMap(roleMap, prefix, errors) {
     }
     errors.push(`Property "${prefix}.${key}" must be a non-empty string model ID, "current", null, or { model, effort, agent }.`);
   }
+}
+
+// Spec 00572 (CR-006): the one shared config-reload helper consumed by
+// sdw-run and sdw-batch at step/item boundaries. Reloadable keys, stable
+// stringify, snapshot, digest, raw-candidate normalization, and harness
+// resolution (explicit harness.adapter wins over session detection, as in
+// sdw-config check) live here once so the two boundary validators cannot
+// drift apart.
+const RELOADABLE_CONFIG_KEYS = ['activeProfile', 'profiles', 'llmConfig', 'enableMultiAgent', 'runner'];
+
+function stableConfigStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value === undefined ? null : value);
+  if (Array.isArray(value)) return `[${value.map((item) => stableConfigStringify(item)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableConfigStringify(value[key])}`).join(',')}}`;
+}
+
+function reloadableSnapshotFromConfig(config) {
+  const src = config && typeof config === 'object' ? config : {};
+  const snapshot = {};
+  for (const key of RELOADABLE_CONFIG_KEYS) {
+    const value = src[key];
+    snapshot[key] = value === undefined ? null : JSON.parse(JSON.stringify(value));
+  }
+  return snapshot;
+}
+
+function configDigestFromSnapshot(snapshot) {
+  return crypto.createHash('sha256').update(stableConfigStringify(snapshot), 'utf8').digest('hex');
+}
+
+// Candidate for schema validation at a reload boundary: built from the raw
+// primary-root file (never a stale entry-time base), undefined-valued keys
+// dropped, the specsDir default filled as loadConfig does, and a legacy
+// activeProfile without any profiles map removed (loadConfig tolerates
+// that shape; only a present-but-malformed profiles map is a defect).
+function buildConfigReloadCandidate(source) {
+  const candidate = {};
+  for (const [key, value] of Object.entries(source && typeof source === 'object' ? source : {})) {
+    if (value !== undefined) candidate[key] = value;
+  }
+  if (candidate.specsDir === undefined) candidate.specsDir = '{projectRoot}/.sdw/specs';
+  if (candidate.profiles === undefined) delete candidate.activeProfile;
+  return candidate;
+}
+
+function resolveHarnessForConfigReload(config, env) {
+  const configured = config && config.harness && typeof config.harness.adapter === 'string'
+    ? config.harness.adapter.trim().toLowerCase()
+    : '';
+  if (configured && configured !== 'auto') {
+    return runnerRegistry.resolveCanonicalAgent(configured) || canonicalAgentFromRegistry(configured) || configured;
+  }
+  const activeEnv = env && typeof env === 'object' ? env : process.env;
+  if (llmConfigHelper && typeof llmConfigHelper.detectSessionHarness === 'function') {
+    return llmConfigHelper.detectSessionHarness(activeEnv);
+  }
+  return runnerRegistry.detectSessionHarness(activeEnv);
 }
 
 function validateConfigSchema(config, projectRoot) {
@@ -2233,6 +2316,13 @@ function validateConfigSchema(config, projectRoot) {
     }
   }
 
+  // autoCleanUp (00531 AC12/INV9): absent keys keep the schema default false.
+  if ('autoCleanUp' in config) {
+    if (typeof config.autoCleanUp !== 'boolean') {
+      errors.push('Property "autoCleanUp" must be a boolean.');
+    }
+  }
+
   // changelogEnabled / changelogFile (AC12)
   if ('changelogEnabled' in config) {
     if (typeof config.changelogEnabled !== 'boolean') {
@@ -2262,6 +2352,9 @@ function validateConfigSchema(config, projectRoot) {
       }
       if ('splitLines' in constitution && (!Number.isInteger(constitution.splitLines) || constitution.splitLines < 0)) {
         errors.push('Property "constitution.splitLines" must be a non-negative integer.');
+      }
+      if ('strict' in constitution && typeof constitution.strict !== 'boolean') {
+        errors.push('Property "constitution.strict" must be a boolean.');
       }
       const specsRaw = typeof config.specsDir === 'string' && config.specsDir.trim() ? config.specsDir : '{projectRoot}/.sdw/specs';
       const fileValue = typeof constitution.file === 'string' && constitution.file.trim() ? constitution.file : null;
@@ -2403,7 +2496,9 @@ function validateConfigSchema(config, projectRoot) {
     } else {
       const activeName = config.activeProfile.trim();
       const hasProfilesObj = config.profiles && typeof config.profiles === 'object' && !Array.isArray(config.profiles);
-      if (hasProfilesObj && !Object.prototype.hasOwnProperty.call(config.profiles, activeName)) {
+      if (activeName === 'opencode-agy-testing') {
+        errors.push('Property "activeProfile" value "opencode-agy-testing" is reserved for test fixtures and must not be the active profile.');
+      } else if (hasProfilesObj && !Object.prototype.hasOwnProperty.call(config.profiles, activeName)) {
         errors.push(`Property "activeProfile" value "${activeName}" is not defined in "profiles".`);
       } else if (!hasProfilesObj && activeName !== 'default') {
         errors.push(`Property "activeProfile" value "${activeName}" requires "profiles.${activeName}" to be defined.`);
@@ -3130,37 +3225,10 @@ function detectActiveHarnessForCatalog(config, env) {
     ? config.harness.adapter.trim().toLowerCase()
     : '';
   if (configured && configured !== 'auto') {
-    if (harnessAdaptersModule && typeof harnessAdaptersModule.resolveCanonicalAdapter === 'function') {
-      return harnessAdaptersModule.resolveCanonicalAdapter(configured) || configured;
-    }
-    return configured === 'agy' ? 'antigravity' : configured;
+    return runnerRegistry.resolveCanonicalAgent(configured) || canonicalAgentFromRegistry(configured) || configured;
   }
   const activeEnv = env || process.env;
-  if (harnessAdaptersModule && typeof harnessAdaptersModule.detectHarness === 'function') {
-    return harnessAdaptersModule.detectHarness(activeEnv);
-  }
-  if (activeEnv.ANTIGRAVITY_CONVERSATION_ID || activeEnv.ANTIGRAVITY_ROOT_CONVERSATION_ID
-    || activeEnv.ANTIGRAVITY_TRAJECTORY_ID || activeEnv.ANTIGRAVITY_AGENT) {
-    return 'antigravity';
-  }
-  return null;
-}
-
-function queryCliModelCatalog(command, runExec, filterFn) {
-  try {
-    const stdout = runExec(command, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 15000,
-      windowsHide: true
-    });
-    const parsed = parseModelCatalog(stdout);
-    const models = filterFn ? parsed.filter(filterFn) : parsed;
-    if (models.length > 0) return { source: command, models };
-  } catch (_) {
-    // No host catalog: try the next candidate or downgrade to a warning (AC6).
-  }
-  return null;
+  return runnerRegistry.detectSessionHarness(activeEnv);
 }
 
 function resolveModelCatalog(options, config) {
@@ -3175,21 +3243,24 @@ function resolveModelCatalog(options, config) {
   const runExec = (options && typeof options.execSync === 'function') ? options.execSync : execSync;
   const env = (options && options.env && typeof options.env === 'object') ? options.env : process.env;
   const activeHarness = detectActiveHarnessForCatalog(config, env);
-  const opencodeFilter = line => /^[^\s/]+\/[^\s]+$/.test(line);
-  const candidates = activeHarness === 'antigravity'
-    ? [
-        { command: 'agy models', filter: null },
-        { command: 'opencode models', filter: opencodeFilter }
-      ]
-    : [
-        { command: 'opencode models', filter: opencodeFilter },
-        { command: 'agy models', filter: null }
-      ];
-  for (const candidate of candidates) {
-    const result = queryCliModelCatalog(candidate.command, runExec, candidate.filter);
-    if (result) return result;
+  const canonical = activeHarness
+    ? (runnerRegistry.resolveCanonicalAgent(activeHarness) || canonicalAgentFromRegistry(activeHarness))
+    : null;
+  if (canonical) {
+    let runner = null;
+    try {
+      runner = runnerRegistry.createRunner(canonical, {});
+    } catch (_) {
+      runner = null;
+    }
+    if (runner) {
+      const catalog = runner.resolveModelCatalog(env, runExec);
+      if (catalog) return catalog;
+      const overridesCatalog = runner.resolveModelCatalog !== runnerRegistry.SdwRunnerBase.prototype.resolveModelCatalog;
+      if (overridesCatalog) return null;
+    }
   }
-  return null;
+  return runnerRegistry.createRunner('opencode', {}).resolveModelCatalog(env, runExec);
 }
 
 function extractModelName(value) {
@@ -3395,8 +3466,16 @@ function cmdCheck(options) {
       });
     } else {
       const knownModels = new Set(catalog.models);
+      const catalogHarness = detectActiveHarnessForCatalog(parsedConfig, (options && options.env && typeof options.env === 'object') ? options.env : process.env);
+      let catalogRunner = null;
+      try {
+        catalogRunner = catalogHarness ? runnerRegistry.createRunner(catalogHarness, {}) : null;
+      } catch (_) {
+        catalogRunner = null;
+      }
       const modelErrors = configuredModels
-        .filter(entry => !knownModels.has(entry.model))
+        .filter(entry => !knownModels.has(entry.model)
+          && !(catalogRunner && catalogRunner.matchesCatalogModel(entry.model, catalog)))
         .map(entry => `${entry.key}: model "${entry.model}" is not in the catalog (source: ${catalog.source}).`);
       checks.push({
         id: 'llm_models_canonical',
@@ -3427,7 +3506,7 @@ function cmdCheck(options) {
     const resolvedRoles = multiAgent
       ? LLM_ROLES.map((role) => {
           const r = resolveLlmConfig(parsedConfig, role, activeHarness || undefined);
-          return { role, agent: r.agent || null, model: r.model, effort: r.effort || null, source: r.source };
+          return { role, agent: r.agent || null, model: r.model, effort: r.effort || null, source: r.source, dispatchChannel: r.dispatchChannel === undefined ? null : r.dispatchChannel };
         })
       : undefined;
     checks.push({
@@ -3876,6 +3955,13 @@ module.exports = {
   rankAutoloadCandidates,
   loadConfig,
   validateConfigSchema,
+  RELOADABLE_CONFIG_KEYS,
+  stableConfigStringify,
+  stableStringify: stableConfigStringify,
+  reloadableSnapshotFromConfig,
+  configDigestFromSnapshot,
+  buildConfigReloadCandidate,
+  resolveHarnessForConfigReload,
   resolveTurboGuardrailLimits,
   resolveBranching,
   resolveSkillsRoot,
@@ -3887,6 +3973,7 @@ module.exports = {
   detectSkillsMode,
   DEFAULT_CONFIG,
   DEFAULT_SCHEMA,
+  DEFAULT_DIRECTORY_STRUCTURE,
   findProjectRoot,
   normalizePath,
   isPathInside,

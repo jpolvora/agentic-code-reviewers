@@ -14,6 +14,9 @@ const path = require('path');
 
 const DEFAULT_VERIFY_DIR = '.sdw/verify';
 
+const FINDING_DISPOSITIONS = ['still-open', 'resolved-in-pr', 'intentional-decision', 'duplicate', 'inconclusive'];
+const SUPPRESSING_DISPOSITIONS = new Set(['resolved-in-pr', 'intentional-decision', 'duplicate']);
+
 function normalizePath(p) {
   return String(p).replace(/\\/g, '/');
 }
@@ -100,6 +103,37 @@ function validateEntry(entry) {
     errors.push('history entry field "followUpReferences" is required (use [] for explicit none).');
   } else if (!Array.isArray(entry.followUpReferences)) {
     errors.push('history entry field "followUpReferences" must be an array (use [] for explicit none).');
+  }
+  // Optional merged-PR context (spec 00518): absent keeps legacy entries
+  // valid; when present it must be a plain object.
+  if (entry.prContext !== undefined
+    && (!entry.prContext || typeof entry.prContext !== 'object' || Array.isArray(entry.prContext))) {
+    errors.push('history entry field "prContext" must be an object when present.');
+  }
+  // Optional per-finding dispositions (spec 00518): absent keeps legacy
+  // entries valid; suppressing dispositions must cite an evidence reference.
+  if (entry.findingDispositions !== undefined) {
+    if (!Array.isArray(entry.findingDispositions)) {
+      errors.push('history entry field "findingDispositions" must be an array when present.');
+    } else {
+      entry.findingDispositions.forEach((item, index) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          errors.push(`history entry field "findingDispositions[${index}]" must be an object with a disposition.`);
+          return;
+        }
+        if (!FINDING_DISPOSITIONS.includes(item.disposition)) {
+          errors.push(`history entry field "findingDispositions[${index}].disposition" must be one of ${FINDING_DISPOSITIONS.join(', ')}.`);
+          return;
+        }
+        if (SUPPRESSING_DISPOSITIONS.has(item.disposition)) {
+          const evidence = [item.evidence, item.reference, item.evidenceReference, item.evidenceRef]
+            .find((value) => typeof value === 'string' && value.trim().length > 0);
+          if (!evidence) {
+            errors.push(`history entry field "findingDispositions[${index}].evidence" must cite an evidence reference (thread, comment, commit, or issue URL) for disposition "${item.disposition}".`);
+          }
+        }
+      });
+    }
   }
   return errors;
 }
@@ -257,6 +291,7 @@ if (require.main === module) {
 
 module.exports = {
   DEFAULT_VERIFY_DIR,
+  FINDING_DISPOSITIONS,
   resolveVerifyDir,
   hashSpecContent,
   specContentHash: hashSpecContent,

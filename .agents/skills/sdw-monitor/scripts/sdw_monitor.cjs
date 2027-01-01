@@ -223,13 +223,70 @@ function isPidAliveForMonitor(pid) {
   }
 }
 
-function runnerRecordStaleForMonitor(record, nowMs = Date.now()) {
-  if (!record || (record.status !== 'running' && record.status !== 'terminating')) return false;
-  const pid = Number.isInteger(record.pid) ? record.pid : null;
-  const dead = pid !== null && pid > 0 && !isPidAliveForMonitor(pid);
+// Spec 00515 INV5: legacy runner records without `dispatchChannel`
+// read as `cli-runner` and keep PID-based stale logic.
+function normalizedDispatchChannelForMonitor(record) {
+  return record && record.dispatchChannel === 'host-subagent' ? 'host-subagent' : 'cli-runner';
+}
+
+function loadMonitorRunStatesById(stateDir) {
+  const byId = new Map();
+  let names = [];
+  try {
+    names = fs.readdirSync(stateDir).filter((name) => name.endsWith('.state.json'));
+  } catch (_) {
+    return byId;
+  }
+  for (const name of names) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      byId.set(String(parsed.runId || name.replace(/\.state\.json$/, '')), parsed);
+    } catch (_) {}
+  }
+  return byId;
+}
+
+// Spec 00515 AC7: a host-subagent record is advanced past when its step
+// is no longer the run's awaiting step (terminal step status, or the
+// run's current step moved beyond the record's step).
+function nativeRecordAdvancedForMonitor(record, runState) {
+  if (!record || !runState || typeof runState !== 'object') return false;
+  const recordStep = Number(record.step);
+  if (!Number.isFinite(recordStep)) return false;
+  const steps = runState.steps && typeof runState.steps === 'object' && !Array.isArray(runState.steps)
+    ? runState.steps
+    : null;
+  const stepEntry = steps ? steps[String(recordStep)] : null;
+  const stepStatus = stepEntry && typeof stepEntry.status === 'string' ? stepEntry.status : null;
+  if (stepStatus && !/await|pending|in_progress|dispatched|running/i.test(stepStatus)) return true;
+  let currentStep = null;
+  const rawCurrent = runState.step !== undefined && runState.step !== null
+    ? Number(runState.step)
+    : (typeof runState.currentStep === 'number' ? runState.currentStep : null);
+  if (Number.isFinite(rawCurrent)) currentStep = rawCurrent;
+  if (currentStep === null && steps) {
+    const keys = Object.keys(steps).map((key) => Number(key)).filter((n) => Number.isFinite(n));
+    if (keys.length > 0) currentStep = Math.max(...keys);
+  }
+  return currentStep !== null && recordStep < currentStep;
+}
+
+function runnerRecordStaleForMonitor(record, nowMs = Date.now(), runState = null) {
+  if (!record) return false;
   const startedMs = Date.parse(record.startedAt || '');
   const timeoutMs = Number(record.timeoutMs);
   const expired = Number.isFinite(startedMs) && Number.isFinite(timeoutMs) && timeoutMs > 0 && nowMs - startedMs >= timeoutMs;
+  if (normalizedDispatchChannelForMonitor(record) === 'host-subagent') {
+    // Spec 00515 AC7/INV4: never PID-check host-subagent records; stale
+    // means timed out or left behind by an advanced step. Terminal
+    // native records (completed/failed) are never stale.
+    if (record.status !== 'native_dispatched') return false;
+    return expired || nativeRecordAdvancedForMonitor(record, runState);
+  }
+  if (record.status !== 'running' && record.status !== 'terminating') return false;
+  const pid = Number.isInteger(record.pid) ? record.pid : null;
+  const dead = pid !== null && pid > 0 && !isPidAliveForMonitor(pid);
   return dead || expired;
 }
 
@@ -245,12 +302,18 @@ function collectRunners(stateDir, warnings) {
     return runners;
   }
   const nowMs = Date.now();
+  const runStates = loadMonitorRunStatesById(stateDir);
   for (const name of names) {
     const fullPath = path.join(runnerDir, name);
     try {
       const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('runner record must be a JSON object');
-      runners.push({ ...parsed, stale: runnerRecordStaleForMonitor(parsed, nowMs), file: name });
+      runners.push({
+        ...parsed,
+        dispatchChannel: normalizedDispatchChannelForMonitor(parsed),
+        stale: runnerRecordStaleForMonitor(parsed, nowMs, parsed.runId ? runStates.get(String(parsed.runId)) || null : null),
+        file: name
+      });
     } catch (err) {
       warnings.push({ file: name, message: `Failed to parse ${name}: ${err.message}` });
     }
@@ -563,9 +626,9 @@ function formatTable(snapshot) {
   const runners = snapshot.runners || [];
   if (runners.length > 0) {
     lines.push('RUNNERS:');
-    lines.push('Dispatch ID | Status | Role | Agent | Stale');
+    lines.push('Dispatch ID | Status | Role | Agent | Channel | Stale');
     for (const r of runners) {
-      lines.push(`${r.dispatchId || r.file || '-'} | ${r.status || '-'} | ${r.role || '-'} | ${r.agent || '-'} | ${r.stale ? 'true' : 'false'}`);
+      lines.push(`${r.dispatchId || r.file || '-'} | ${r.status || '-'} | ${r.role || '-'} | ${r.agent || '-'} | ${r.dispatchChannel === 'host-subagent' ? 'host-subagent' : 'cli-runner'} | ${r.stale ? 'true' : 'false'}`);
     }
   }
 

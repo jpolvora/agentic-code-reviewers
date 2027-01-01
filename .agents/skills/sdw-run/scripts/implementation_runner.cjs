@@ -7,6 +7,7 @@ const { spawnSync, execSync } = require('child_process');
 const stateManager = require('./state_manager.cjs');
 const { WORKER_ENVIRONMENT_BLOCK } = require('./worker_environment.cjs');
 const { renderTemplate, resolveDispatchIdentity, prependRoleBrief } = require('./prompt_templates.cjs');
+const cleanupCore = require('../../sdw-cleanup/scripts/cleanup_core.cjs');
 
 function normalizePath(p) {
   return p.replace(/\\/g, '/');
@@ -229,6 +230,22 @@ function renderTaskPrompt(options) {
   const declaredTestsDisplay = declaredTestFiles.join(', ');
   const declaredTestsBackticked = declaredTestFiles.map(f => `\`${f}\``).join(', ');
 
+  // Spec 00515 AC4: fail closed before any prompt-directory writes when a
+  // host-agent role carries a model incompatible with the detected host.
+  if (options.config && options.config.enableMultiAgent === true && task) {
+    try {
+      const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+      if (llmMod && typeof llmMod.resolveDispatchChannel === 'function') {
+        const briefRole = resolveTaskBriefRole(task, refineMode);
+        const llmRoleMap = { implementation: 'implement', test_author: 'test', refiner: 'refine' };
+        const llmRole = llmRoleMap[briefRole] || llmRoleMap[task && task.role] || 'implement';
+        llmMod.resolveDispatchChannel(options.config, llmRole, { env: options.env || process.env });
+      }
+    } catch (e) {
+      if (e && /incompatible with host/.test(e.message || '')) throw e;
+    }
+  }
+
   if (!fs.existsSync(taskPromptDir)) {
     fs.mkdirSync(taskPromptDir, { recursive: true });
   }
@@ -288,24 +305,72 @@ function renderTaskPrompt(options) {
       const taskCwd = useWorktrees && taskWorktreeRel ? path.resolve(root, taskWorktreeRel) : root;
       const runnerConfig = typeof runner.resolveRunnerConfig === 'function'
         ? runner.resolveRunnerConfig({}, options.config, root) : {};
-      const command = runner.buildDispatchCommand({
-        role: llmRole,
-        agent: runner.normalizeAgent((resolvedRole && resolvedRole.agent) || options.harness || null),
-        model: options.model || (resolvedRole && resolvedRole.model),
-        effort: options.effort || options.effectiveEffort || (resolvedRole && resolvedRole.effort),
-        promptFile: promptFileAbs, cwd: taskCwd,
-        timeoutMs: options.config.implementation && options.config.implementation.timeoutMs,
-        stateDir: absStateDir,
-        evidenceFile: evidenceFileAbs,
-        pollIntervalMs: runnerConfig.pollIntervalMs,
-        idleTimeoutMs: runnerConfig.idleTimeoutMs,
-        completionGraceMs: runnerConfig.completionGraceMs,
-        killGraceMs: runnerConfig.killGraceMs,
-        maxRetries: runnerConfig.maxRetries
-      });
       prompt += `## Multi-Agent Dispatch\n`;
-      prompt += `- **Runner command:** ${command}\n\n`;
-    } catch (e) {}
+      // Claude host/CLI dispatch forwards effort only when explicitly
+      // configured (task/spec, llmConfig/profile, or harness default);
+      // the built-in effective 'low' fallback is not explicit config.
+      const harnessDefaultEffort = options.config && options.config.harness && options.config.harness.subagent
+        ? options.config.harness.subagent.defaultEffort : null;
+      const hasExplicitEffort = Boolean(options.effort || (resolvedRole && resolvedRole.effort) || harnessDefaultEffort);
+      if (resolvedRole && resolvedRole.dispatchChannel === 'host-subagent') {
+        // Spec 00515 AC1: host-native roles are spawned by the host harness
+        // itself; no CLI runner command is emitted for them.
+        const nativeAgent = runner.normalizeAgent(resolvedRole.agent) || resolvedRole.agent;
+        const nativeModel = options.model || resolvedRole.model;
+        const isClaudeAgent = ['claude-code', 'claude'].includes(String(nativeAgent || '').trim().toLowerCase());
+        const nativeEffort = isClaudeAgent && !hasExplicitEffort
+          ? undefined
+          : (options.effort || options.effectiveEffort || resolvedRole.effort);
+        prompt += `- **Dispatch channel:** host-subagent\n`;
+        // Spec 00515 AC11: concrete host-native block naming resolved
+        // model and effort (including "current"), from the shared
+        // harness-adapters formatter; generic fallback for other hosts.
+        let nativeBlock = '';
+        try {
+          const harnessAdapters = require('./harness_adapters.cjs');
+          if (harnessAdapters && typeof harnessAdapters.formatHostNativeDispatch === 'function') {
+            const formatted = harnessAdapters.formatHostNativeDispatch(nativeAgent, {
+              role: llmRole,
+              model: nativeModel,
+              effort: nativeEffort,
+              promptFile: promptFileAbs
+            }, { config: options.config, env: options.env });
+            nativeBlock = formatted && (formatted.instruction || formatted.block || formatted.text) || '';
+          }
+        } catch (e) {
+          if (e && /fail-closed/i.test(String(e.message || ''))) throw e;
+        }
+        if (!nativeBlock) {
+          nativeBlock = `Dispatch this task through the native subagent mechanism of host harness "${nativeAgent}"` +
+            ` (model: ${nativeModel || 'current'}, effort: ${nativeEffort || 'default'}). No CLI runner command is used for this role.`;
+        }
+        prompt += `- ${nativeBlock}\n\n`;
+      } else {
+        const cliAgent = runner.normalizeAgent((resolvedRole && resolvedRole.agent) || options.harness || null);
+        const cliEffort = ['claude-code', 'claude'].includes(String(cliAgent || '').trim().toLowerCase()) && !hasExplicitEffort
+          ? undefined
+          : (options.effort || options.effectiveEffort || (resolvedRole && resolvedRole.effort));
+        const command = runner.buildDispatchCommand({
+          role: llmRole,
+          agent: cliAgent,
+          model: options.model || (resolvedRole && resolvedRole.model),
+          effort: cliEffort,
+          promptFile: promptFileAbs, cwd: taskCwd,
+          timeoutMs: options.config.implementation && options.config.implementation.timeoutMs,
+          stateDir: absStateDir,
+          evidenceFile: evidenceFileAbs,
+          pollIntervalMs: runnerConfig.pollIntervalMs,
+          idleTimeoutMs: runnerConfig.idleTimeoutMs,
+          completionGraceMs: runnerConfig.completionGraceMs,
+          killGraceMs: runnerConfig.killGraceMs,
+          maxRetries: runnerConfig.maxRetries
+        });
+        prompt += `- **Dispatch channel:** cli-runner\n`;
+        prompt += `- **Runner command:** ${command}\n\n`;
+      }
+    } catch (e) {
+      if (e && /fail-closed/i.test(String(e.message || ''))) throw e;
+    }
   }
 
   if (absolutePaths) {
@@ -1101,15 +1166,44 @@ function integrateTaskWorktree(options) {
     worktreeClean = true;
   }
   if (worktreeClean) {
-    const rmProc = spawnSync('git', ['worktree', 'remove', taskWorktreeRel], {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
-    if (rmProc.status === 0) {
-      cleanup.worktreeRemoved = true;
-    } else {
-      cleanup.reason = String(rmProc.stderr || '').trim() || 'git worktree remove refused';
+    // Removal delegates to the shared cleanup core (00531 AC15): the clean,
+    // cherry-pick-integrated worktree is planned as disposable and removed
+    // through cleanupCore.applyPlan. A dirty worktree never reaches this
+    // plan and stays preserved above.
+    try {
+      const dirs = cleanupCore.resolveProjectDirs(root);
+      const wtRel = cleanupCore.normalizeRel(String(taskWorktreeRel).replace(/\/+$/, ''));
+      const wtEntry = {
+        path: wtRel,
+        category: 'disposable',
+        reason: 'task worktree integrated via cherry-pick and verified clean',
+        evidence: 'git worktree list --porcelain lists this worktree; git status porcelain inside it is clean; the task commit was cherry-picked into the primary tree',
+        action: 'delete after confirmed cleanup plan',
+        proposedAction: 'delete after confirmed cleanup plan',
+        risk: cleanupCore.riskForCategory('disposable')
+      };
+      const safeTask = String(taskId || 'task').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[._-]+/, '') || 'task';
+      const planId = `worktree-cleanup-${safeTask}`;
+      const plan = cleanupCore.writePlan(
+        cleanupCore.buildPlan({ entries: [wtEntry] }, planId, { root: '.', kind: 'worktrees', taskId, worktree: wtRel, commitSha: taskCommitSha }),
+        dirs.stateDir
+      );
+      const applyResult = cleanupCore.applyPlan(plan, { yes: true, planId: plan.planId }, {
+        root,
+        stateDir: dirs.stateDir,
+        paths: [wtRel],
+        kind: 'worktrees',
+        scan: { entries: [wtEntry], worktrees: [wtEntry] }
+      });
+      if (applyResult.ok && applyResult.deleted.includes(wtRel)) {
+        cleanup.worktreeRemoved = true;
+      } else {
+        cleanup.reason = (applyResult.results || []).map((row) => row.reason).filter(Boolean).join('; ')
+          || applyResult.failed.join(', ')
+          || 'cleanup plan apply refused the task worktree';
+      }
+    } catch (err) {
+      cleanup.reason = String((err && err.message) || err) || 'cleanup plan apply refused the task worktree';
     }
   }
   if (cleanup.worktreeRemoved) {

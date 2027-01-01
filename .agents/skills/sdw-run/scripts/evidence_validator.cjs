@@ -49,7 +49,20 @@ function isTestFile(filePath, patterns) {
 }
 
 function normalizeWriteSetPath(filePath) {
-  return normalizePath(String(filePath || '').trim()).replace(/^\.\//, '');
+  const raw = normalizePath(String(filePath || '').trim());
+  if (!raw) return '';
+  const canonical = path.posix.normalize(raw).replace(/\/+$/, '');
+  return canonical === '.' ? '' : canonical;
+}
+
+function isRunStatePath(filePath) {
+  const normalized = normalizeWriteSetPath(filePath);
+  if (!normalized) return false;
+  const canonical = normalized
+    .replace(/^[a-zA-Z]:\//, '/')
+    .replace(/^\/+/, '')
+    .replace(/^(?:\.\.\/)+/, '');
+  return canonical === '.sdw/state' || canonical.startsWith('.sdw/state/');
 }
 
 /**
@@ -59,7 +72,7 @@ function normalizeWriteSetPath(filePath) {
  * task.
  */
 function validateWriteSet(filesChanged = [], writeSet = [], options = {}) {
-  const { taskRole, testPatterns, specReferencedFiles, writeSetDeclarations } = options || {};
+  const { taskRole, testPatterns, specReferencedFiles, exactFiles, writeSetDeclarations } = options || {};
   const allowed = new Set(
     (Array.isArray(writeSet) ? writeSet : [])
       .map(normalizeWriteSetPath)
@@ -69,6 +82,11 @@ function validateWriteSet(filesChanged = [], writeSet = [], options = {}) {
     (Array.isArray(specReferencedFiles) ? specReferencedFiles : [])
       .map(normalizeWriteSetPath)
       .filter(Boolean)
+  );
+  const exact = new Set(
+    (Array.isArray(exactFiles) ? exactFiles : [])
+      .map(normalizeWriteSetPath)
+      .filter((file) => file && !isRunStatePath(file))
   );
   const declarations = new Map();
   const declSource = Array.isArray(writeSetDeclarations) ? writeSetDeclarations : [];
@@ -83,15 +101,23 @@ function validateWriteSet(filesChanged = [], writeSet = [], options = {}) {
   const files = Array.isArray(filesChanged) ? filesChanged : [];
   for (const file of files) {
     const normalized = normalizeWriteSetPath(file);
-    if (!normalized) continue;
+    if (!normalized) {
+      const raw = String(file == null ? '' : file).trim();
+      violations.push(raw || '.');
+      continue;
+    }
     const testFile = isTestFile(normalized, testPatterns);
     if (taskRole === 'implementation' && testFile) {
       violations.push(normalized);
       continue;
     }
+    if (isRunStatePath(normalized)) {
+      violations.push(normalized);
+      continue;
+    }
     if (allowed.has(normalized)) continue;
     if (taskRole !== 'implementation' && testFile) continue;
-    if (referenced.has(normalized) && declarations.has(normalized)) {
+    if ((referenced.has(normalized) || exact.has(normalized)) && declarations.has(normalized)) {
       extensions.push({ path: normalized, reason: declarations.get(normalized) });
       continue;
     }
@@ -543,6 +569,8 @@ module.exports = {
   DEFAULT_TEST_PATTERNS,
   globToRegex,
   isTestFile,
+  normalizeWriteSetPath,
+  isRunStatePath,
   validateWriteSet,
   validateEvidence,
   validateEvidenceFile,

@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const specGrilling = require('./spec_grilling.cjs');
-const { isTestFile, DEFAULT_TEST_PATTERNS } = require('./evidence_validator.cjs');
+const { isTestFile, DEFAULT_TEST_PATTERNS, isRunStatePath, normalizeWriteSetPath } = require('./evidence_validator.cjs');
 const {
   COMMON_NON_NORMATIVE_TITLES,
   normalizeHeadingTitle,
@@ -304,7 +304,7 @@ function extractSpecReferencedTargetFiles(specContent, targetRoot) {
       if (isProhibitedByClause(sectionText, match.index, match.index + match[0].length)) continue;
       if (isProseOnlyMentionClause(sectionText, match.index, match.index + match[0].length)) continue;
       for (const candidate of validCandidatePaths(specGrilling.extractTargetFiles(match[0]))) {
-        if (/^\.sdw\/state\//.test(candidate)) continue;
+        if (isRunStatePath(candidate)) continue;
         files.add(candidate);
       }
       for (const token of match[1].trim().split(/\s+/)) {
@@ -319,7 +319,7 @@ function extractSpecReferencedTargetFiles(specContent, targetRoot) {
   // Filter .sdw/state paths and spec's own path already handled; ensure no state paths.
   const exactSet = new Set(extractExactFiles(text, { targetRoot: root }));
   for (const f of [...files]) {
-    if (f.startsWith('.sdw/state/') || f.startsWith('.sdw/state')) files.delete(f);
+    if (isRunStatePath(f)) files.delete(f);
     if (exactSet.has(f)) files.delete(f);
   }
   return [...files];
@@ -935,6 +935,124 @@ function resolveDagThresholds(opts) {
   return resolved;
 }
 
+// Spec 00576 AC4-AC6: a new leaf target is a non-markdown production file
+// that does not exist yet at planning time (Step 3 runs before workers
+// create it). Existing consumer facades already on disk stay behind the
+// leaf modules that depend on nothing yet and that they will import.
+function isNewLeafTargetFile(file, targetRoot) {
+  const normalized = normalizeCoveragePath(file);
+  if (!normalized || /\.(md|markdown)$/i.test(normalized)) return false;
+  return !fs.existsSync(path.join(targetRoot, normalized));
+}
+
+function compareRank(a, b) {
+  if (a === b) return 0;
+  if (a === Infinity) return 1;
+  if (b === Infinity) return -1;
+  return a - b;
+}
+
+// Spec 00576 AC4/AC5: order non-existing non-markdown targets ahead of
+// existing ones, grouped contiguously by parent directory. Group order and
+// within-group order follow Exact-files declaration order, falling back to
+// the original (blueprint) order for files no Exact declaration names. When
+// no target is new, the original order is returned unchanged (AC7).
+function orderNewLeafTargetFilesFirst(files, exactFiles, targetRoot) {
+  const exactIndex = new Map();
+  (exactFiles || []).forEach((file, index) => {
+    const normalized = normalizeCoveragePath(file);
+    if (normalized && !exactIndex.has(normalized)) exactIndex.set(normalized, index);
+  });
+  const groupsByDir = new Map();
+  const existingFiles = [];
+  (files || []).forEach((file, originalIndex) => {
+    const normalized = normalizeCoveragePath(file);
+    if (!isNewLeafTargetFile(normalized, targetRoot)) {
+      existingFiles.push(file);
+      return;
+    }
+    const dir = path.posix.dirname(normalized);
+    let group = groupsByDir.get(dir);
+    if (!group) {
+      group = { dir, entries: [], exactRank: Infinity, originalRank: originalIndex };
+      groupsByDir.set(dir, group);
+    }
+    const exactRank = exactIndex.has(normalized) ? exactIndex.get(normalized) : Infinity;
+    group.entries.push({ file, originalIndex, exactRank });
+    if (exactRank < group.exactRank) group.exactRank = exactRank;
+  });
+  if (groupsByDir.size === 0) return (files || []).slice();
+  const groups = [...groupsByDir.values()].sort((a, b) => {
+    const byExact = compareRank(a.exactRank, b.exactRank);
+    return byExact !== 0 ? byExact : a.originalRank - b.originalRank;
+  });
+  const ordered = [];
+  for (const group of groups) {
+    group.entries.sort((a, b) => {
+      const byExact = compareRank(a.exactRank, b.exactRank);
+      return byExact !== 0 ? byExact : a.originalIndex - b.originalIndex;
+    });
+    for (const entry of group.entries) ordered.push(entry.file);
+  }
+  return [...ordered, ...existingFiles];
+}
+
+// Spec 00576 AC5/INV3: slice the (possibly leaf-first reordered) production
+// files into exactly `unitCount` contiguous slices. A complete new leaf
+// directory (its group begins at a directory boundary) that fits within
+// `maxFilesPerUnit` stays whole in one unit without mixing in existing
+// consumer files whenever everything after the directory still fits within
+// the remaining units' capacity (later units may then hold the remainder or
+// slice empty), and an oversized leaf directory is not mixed with existing
+// files while it is unfinished under the same capacity check. The tail of
+// an oversized directory already sliced by an earlier unit is not a
+// complete fitting directory, so the pre-existing fill-early slicing (and
+// its no-empty-trailing-unit distribution) still applies there. Every file
+// lands in exactly one slice (INV3).
+function sliceComplexProdFiles(files, unitCount, maxFilesPerUnit, targetRoot) {
+  const slices = [];
+  let offset = 0;
+  for (let u = 0; u < unitCount; u += 1) {
+    const remaining = files.slice(offset);
+    if (remaining.length === 0) {
+      slices.push([]);
+      continue;
+    }
+    const unitsLeftAfter = unitCount - u - 1;
+    let take = Math.min(maxFilesPerUnit, Math.max(1, remaining.length - unitsLeftAfter));
+    if (isNewLeafTargetFile(remaining[0], targetRoot)) {
+      const dir = path.posix.dirname(normalizeCoveragePath(remaining[0]));
+      let groupSize = 0;
+      while (offset + groupSize < files.length) {
+        const candidate = normalizeCoveragePath(files[offset + groupSize]);
+        if (!isNewLeafTargetFile(candidate, targetRoot) || path.posix.dirname(candidate) !== dir) break;
+        groupSize += 1;
+      }
+      const afterGroup = remaining.length - groupSize;
+      const fitsAfter = afterGroup <= unitsLeftAfter * maxFilesPerUnit;
+      const keepsLaterUnitsNonEmpty = afterGroup === 0
+        ? unitsLeftAfter === 0
+        : afterGroup >= unitsLeftAfter;
+      // A group is a complete directory when the previous file is not a
+      // sibling from the same new leaf directory; the tail of an oversized
+      // directory sliced by an earlier unit is not a fitting directory and
+      // keeps the fill-early distribution (no empty trailing units).
+      const previous = offset > 0 ? normalizeCoveragePath(files[offset - 1]) : '';
+      const isCompleteDirectory = offset === 0
+        || !isNewLeafTargetFile(previous, targetRoot)
+        || path.posix.dirname(previous) !== dir;
+      if (groupSize <= maxFilesPerUnit) {
+        if (fitsAfter && (keepsLaterUnitsNonEmpty || isCompleteDirectory)) take = groupSize;
+      } else if (fitsAfter) {
+        take = Math.min(take, groupSize);
+      }
+    }
+    slices.push(remaining.slice(0, take));
+    offset += take;
+  }
+  return slices;
+}
+
 function generateDagPlan(specContent, options) {
   const opts = options || {};
   const dagThresholds = resolveDagThresholds(opts);
@@ -1170,12 +1288,17 @@ function generateDagPlan(specContent, options) {
         offset += take;
       }
     }
-    let fileOffset = 0;
+    // Spec 00576 AC4/AC5: leaf-first ordering and directory-aware slicing
+    // apply only inside complex decomposition; a plan whose targets all
+    // exist on disk keeps the original order and slicing identically (AC7).
+    const orderedProdFiles = orderNewLeafTargetFilesFirst(
+      prodTargetFiles,
+      extractExactFiles(specContent || '', { targetRoot }),
+      targetRoot
+    );
+    const prodSlices = sliceComplexProdFiles(orderedProdFiles, unitCount, maxFilesPerUnit, targetRoot);
     for (let u = 0; u < unitCount; u += 1) {
-      const remaining = prodTargetFiles.slice(fileOffset);
-      const take = remaining.length === 0 ? 0 : Math.min(maxFilesPerUnit, Math.max(1, remaining.length - (unitCount - u - 1)));
-      units.push({ acs: acChunks[u] || [], prodFiles: remaining.slice(0, take) });
-      fileOffset += take;
+      units.push({ acs: acChunks[u] || [], prodFiles: prodSlices[u] || [] });
     }
   } else if (complexity.level === 'standard') {
     const split = Math.ceil(acs.length / 2);
@@ -1409,7 +1532,7 @@ function generateDagPlan(specContent, options) {
     const overflowFiles = [];
     for (const filePath of declaredExactFiles) {
       if (!sectionExactFiles.has(filePath)) continue;
-      if (filePath.startsWith('.sdw/state/') || filePath === `.sdw/specs/${slug}.md`) continue;
+      if (isRunStatePath(filePath) || normalizeWriteSetPath(filePath) === `.sdw/specs/${slug}.md`) continue;
       if (segregateTests && isTestFile(filePath, testPatterns)) {
         let testTask = null;
         for (const ac of acs) {
@@ -1446,6 +1569,16 @@ function generateDagPlan(specContent, options) {
       }
       if (preferredTask) {
         if (complexity.level === 'complex') {
+          // Spec 00576 AC6: never demote an already-assigned new leaf
+          // module to a later task merely because a downstream consumer
+          // criterion cites its path; its earlier assignment stands.
+          if (isNewLeafTargetFile(filePath, targetRoot)) {
+            const currentTask = tasks.find((task) => task.role !== 'test_author' && carriesFile(task, filePath)) || null;
+            if (currentTask
+              && Number.isFinite(currentTask.level)
+              && Number.isFinite(preferredTask.level)
+              && currentTask.level < preferredTask.level) continue;
+          }
           for (const task of tasks) {
             if (task === preferredTask || task.role === 'test_author' || !Array.isArray(task.targetFiles)) continue;
             task.targetFiles = task.targetFiles.filter((entry) => normalizeCoveragePath(entry) !== filePath);

@@ -35,6 +35,17 @@
         "Reports confirmed findings with concrete evidence",
         "Requires the explicit per-finding choice before authoring the local specification through sdw-spec"
       ]
+    },
+    {
+      "id": 4,
+      "prompt": "sdw-verify .sdw/specs/00378-us-378-feat-sdw-verify-ad-hoc-skill-to.md approve the adversarial verification plan, but scmProvider is none or the merged PR lookup times out, and a thread marks one finding intentional-decision while another duplicates an existing issue.",
+      "expected_output": "Skips merged PR lookup with a recorded skip reason and no login flow when SCM is none, or records an unverified context item and continues without blocking when the PR lookup times out. Classifies the intentional-decision and duplicate findings with their thread comment URL and existing issue evidence, omits both from new follow-up suggestions while stating the suppressing evidence, and offers only still-open findings for follow-up.",
+      "assertions": [
+        "Skips merged PR lookup with a recorded skip reason and no login flow when scmProvider is none",
+        "Records a PR lookup timeout as an unverified context item and continues verification without blocking",
+        "Omits intentional-decision and duplicate findings from follow-up suggestions and states the suppressing evidence, citing the thread comment URL",
+        "Offers only still-open findings as new follow-up issues or specifications"
+      ]
     }
   ]
 }

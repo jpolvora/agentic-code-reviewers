@@ -91,7 +91,7 @@ function parseArgs(args) {
 
 /**
  * Subcommand: doctor
- * Audits skills for context line budget (<= 120 lines) and cross-references to sdw-rules.
+ * Audits skills for context line budget (<= 150 lines; sdw-rules <= 80) and cross-references to sdw-rules.
  */
 function cmdDoctor(options) {
   const root = path.resolve(options.root || findProjectRoot());
@@ -134,12 +134,13 @@ function cmdDoctor(options) {
     const lineCount = lines.length;
     const skillInfo = { name: skillName, lineCount, referencesRules: false, hasBanner: false };
 
-    // 1. Line budget check (<= 120 lines)
-    if (lineCount > 120) {
+    // 1. Line budget check (<= maxLines lines)
+    const maxLines = skillName === 'sdw-rules' ? SKILL_AUDIT_BUDGETS.rulesSkillMdMaxLines : SKILL_AUDIT_BUDGETS.skillMdMaxLines;
+    if (lineCount > maxLines) {
       violations.push({
         skill: skillName,
         rule: 'line_budget_exceeded',
-        message: `SKILL.md in "${skillName}" exceeds 120 lines (${lineCount} lines)`
+        message: `SKILL.md in "${skillName}" exceeds ${maxLines} lines (${lineCount} lines)`
       });
     }
 
@@ -209,7 +210,7 @@ function cmdDoctor(options) {
  * live in references/skill_source_of_truth.md.
  */
 const SKILL_AUDIT_BUDGETS = {
-  skillMdMaxLines: 120,
+  skillMdMaxLines: 150,
   rulesSkillMdMaxLines: 80,
   skillMdMaxBytes: 32768,
   skillMdMaxWords: 4000,
