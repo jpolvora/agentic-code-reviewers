@@ -331,15 +331,16 @@ function normalizeReviewItem(item: unknown) {
 
   const lineNumber = Number(record.lineNumber ?? 0);
   const score = record.score != null ? Number(record.score) : undefined;
+  // Unknown origin/kind values pass through untouched so the publishable
+  // gate (isPublishableReview) rejects them; only omitted values default.
   const rawOrigin = record.origin != null ? String(record.origin).trim() : '';
-  const origin: FindingOrigin = rawOrigin === 'pre-existing' || rawOrigin === 'introduced' ? rawOrigin : 'introduced';
+  const origin: FindingOrigin = rawOrigin ? (rawOrigin as FindingOrigin) : 'introduced';
   const rawKind = record.kind != null ? String(record.kind).trim() : '';
-  const kind: FindingKind =
-    rawKind === 'minor' || rawKind === 'important'
-      ? rawKind
-      : severity === 'suggestion'
-        ? 'minor'
-        : 'important';
+  const kind: FindingKind = rawKind
+    ? (rawKind as FindingKind)
+    : severity === 'suggestion'
+      ? 'minor'
+      : 'important';
 
   return {
     fileName: String(record.fileName ?? '').trim(),

@@ -1,3 +1,4 @@
+import { formatFindingMetaMarker } from '../git/markers.js';
 import type { CodeReviewItem } from './types.js';
 
 function getSeverityLabel(severity: string): string {
@@ -79,13 +80,26 @@ export function formatCommentForPosting(
       ? `\n\n<details>\n<summary>🔍 Detalhes da Análise IA</summary>\n\n${detailsLines.join('\n\n')}\n</details>`
       : '';
 
+  const badges: string[] = [];
+  if (review.origin === 'pre-existing') badges.push('[Pre-existing]');
+  const effectiveKind =
+    review.kind === 'minor' || review.kind === 'important'
+      ? review.kind
+      : review.severity === 'suggestion'
+        ? 'minor'
+        : 'important';
+  if (effectiveKind === 'minor') badges.push('[Minor]');
+  const badgeSuffix = badges.length > 0 ? ` ${badges.join(' ')}` : '';
+  const marker = formatFindingMetaMarker(review);
+
   if (!body.trim()) {
-    return `${parts.join('\n')}\n\n${severityLabel}${detailsBlock}${fixBlock}`;
+    return `${parts.join('\n')}\n\n${severityLabel}${badgeSuffix}${detailsBlock}${fixBlock}\n\n${marker}`;
   }
 
   return (
-    `${parts.join('\n')}\n\n${severityLabel} ${body}` +
+    `${parts.join('\n')}\n\n${severityLabel}${badgeSuffix} ${body}` +
     fixBlock +
-    detailsBlock
+    detailsBlock +
+    `\n\n${marker}`
   );
 }
