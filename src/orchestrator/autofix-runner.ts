@@ -446,6 +446,7 @@ function buildAutoFixSummary(
   resolvedItems: ResolvedThreadItem[],
   activeThreads: ActiveThreadInfo[],
   modifiedFiles: string[],
+  outcomes: ThreadOutcomeRecord[] = [],
 ): string {
   const resolvedWithThreads = resolvedItems
     .map((item) => {
@@ -455,6 +456,13 @@ function buildAutoFixSummary(
       return { item, thread };
     })
     .filter((x) => x.thread != null);
+
+  const repliedOutcomes = outcomes.filter((outcome) => outcome.outcome === 'reply-only');
+  const skippedOutcomes = outcomes.filter((outcome) => outcome.outcome === 'skipped');
+  const fileOf = (threadId: string): string => {
+    const thread = activeThreads.find((t) => String(t.threadId) === String(threadId));
+    return (thread?.filePath || '').replace(/^\/+/, '');
+  };
 
   const lines: string[] = [];
   lines.push(AUTO_FIX_SUMMARY_MARKER);
@@ -466,23 +474,47 @@ function buildAutoFixSummary(
   );
   lines.push('');
 
-  if (resolvedWithThreads.length > 0) {
-    lines.push('### Resolved Issues');
-    lines.push('');
-    lines.push('| # | File | Line | Thread | Resolution |');
-    lines.push('|---|------|------|--------|------------|');
-    let idx = 0;
+  lines.push('### Fixed');
+  lines.push('');
+  if (resolvedWithThreads.length === 0) {
+    lines.push('- None.');
+  } else {
     for (const { item, thread } of resolvedWithThreads) {
-      idx++;
       const url = buildThreadUrl(config, thread!);
       const file = (thread!.filePath || '').replace(/^\/+/, '');
-      const resolution = (item.note || '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+      const resolution = (item.note || '').replace(/\n/g, ' ');
       lines.push(
-        `| ${idx} | \`${file}\` | ${thread!.lineNumber} | [discussion](${url}) | ${resolution} |`,
+        `- Thread \`${thread!.threadId}\` — \`${file}\` — [discussion](${url})${resolution ? ` — ${resolution}` : ''}`,
       );
     }
-    lines.push('');
   }
+  lines.push('');
+
+  lines.push('### Replied');
+  lines.push('');
+  if (repliedOutcomes.length === 0) {
+    lines.push('- None.');
+  } else {
+    for (const outcome of repliedOutcomes) {
+      lines.push(
+        `- Thread \`${outcome.threadId}\` — \`${fileOf(outcome.threadId)}\` — \`${outcome.reasonCode}\` — open (unresolved)`,
+      );
+    }
+  }
+  lines.push('');
+
+  lines.push('### Skipped');
+  lines.push('');
+  if (skippedOutcomes.length === 0) {
+    lines.push('- None.');
+  } else {
+    for (const outcome of skippedOutcomes) {
+      lines.push(
+        `- Thread \`${outcome.threadId}\` — \`${fileOf(outcome.threadId)}\` — \`${outcome.reasonCode || 'unsafe-fix'}\``,
+      );
+    }
+  }
+  lines.push('');
 
   lines.push(...formatCommonAutoFixSections(modifiedFiles));
   return lines.join('\n');
@@ -813,9 +845,10 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
     // or push — post the drafted replies and the summary directly.
     logger.info('Sem correções aplicadas; publicando respostas reply-only diretamente.');
     await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
-    const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles);
+    const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);
+    const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles, outcomes);
     await postAutoFixSummary(config, reviewContext, provider, summary, logger);
-    return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
+    return { resolvedCount: 0, metrics, outcomes };
   }
 
   // commit local → build → fechar threads com explicação detalhada → push
@@ -883,9 +916,10 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
   // build/push failures above throw before any reply is posted.
   await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
 
-  const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles);
+  const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);
+  const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles, outcomes);
   await postAutoFixSummary(config, reviewContext, provider, summary, logger);
-  return { resolvedCount: actualResolvedCount, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
+  return { resolvedCount: actualResolvedCount, metrics, outcomes };
 }
 
 

@@ -500,7 +500,7 @@ Cada job tem `concurrency` próprio (`review-<engine>-#N`), então re-runs de um
 
 ##### Auto-Fix (`auto-fix.yml`)
 
-Dispara após conclusão bem-sucedida do workflow **Agentic Code Review** (inclui re-runs manuais via `workflow_dispatch`). Um único job executa **sequencialmente** cursor-sdk e opencode (`--auto-fix`), com `git reset --hard` entre engines, `concurrency` por PR e step final que falha se **todos** os engines configurados falharem. Ver [`docs/auto-fix.md`](docs/auto-fix.md).
+Dispara após conclusão bem-sucedida do workflow **Agentic Code Review** (inclui re-runs manuais via `workflow_dispatch`). Um único job executa **sequencialmente** cursor-sdk e opencode (`--auto-fix`), com `git reset --hard` entre engines, `concurrency` por PR e step final que falha se **todos** os engines configurados falharem. Ver [`docs/auto-fix.md`](docs/auto-fix.md). The auto-fix summary lists **Fixed**, **Replied** (threads left open), and **Skipped** threads with their reason codes. Unattended trust boundary: auto-fix never merges, approves, enables auto-merge, or force-pushes.
 
 Para adicionar uma nova engine ao CI, inclua uma entrada em `strategy.matrix.include` no workflow (modelo, bot tag e steps condicionais de setup).
 

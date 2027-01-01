@@ -26,6 +26,8 @@ The Auto-Fix cycle coordinates two separate pipelines: **review** (`code-review.
 - The **review summary comment** ("PR ready to merge") is posted only **at the end** of a review round, when there are **no remaining** active/pending bot threads.
 - The **auto-fix summary comment** is posted after each successful auto-fix push, detailing files changed, resolved threads, and thread links — giving the developer visibility into what was fixed and triggering the next code review round.
 - **Reply-only outcomes:** when a thread needs a human/design decision instead of a code change, auto-fix posts the drafted reply tagged with `<!-- auto-fix-reply-only -->` and leaves the thread **unresolved**, without modifying repository files for that thread. On mixed runs, reply-only replies post only after commit, build, resolution, and push succeed — a build or push failure posts no replies. A run with only reply-only threads posts the replies and summary directly, with no commit or push. A failed reply posts a warning but does not fail a completed push.
+- **Summary outcomes:** the auto-fix summary comment lists **Fixed**, **Replied** (explicitly open/unresolved), and **Skipped** threads, each with its reason code (`design-level`, `cause-outside-diff`, `pre-existing`, `minor`, `unsafe-fix`, `already-replied` where applicable).
+- **Unattended trust boundary:** auto-fix never merges, approves, enables auto-merge, or force-pushes — even when threads are skipped or left replied/open. Merging and approval remain human-owned actions (issue #35 caution: a stateless CLI runner must not widen its trust profile in unattended mode).
 
 ## System protections
 
