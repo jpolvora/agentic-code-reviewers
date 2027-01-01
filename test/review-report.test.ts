@@ -605,7 +605,7 @@ describe('review report — production metadata plumbing (CR-001)', () => {
     return `\`\`\`json\n${JSON.stringify({ reviews, resolvedThreads: [], reviewSummary: '' })}\n\`\`\``;
   }
 
-  it('parser preserves agent origin/kind and defaults omitted/unknown values by severity', () => {
+  it('parser preserves agent origin/kind (including unknown values for downstream validation) and defaults omitted values by severity', () => {
     const [explicit] = parseAgentReviewOutput(
       agentOutput([
         { fileName: 'a.ts', lineNumber: 1, severity: 'suggestion', comment: 'x', score: 6, origin: 'pre-existing', kind: 'minor' },
@@ -624,7 +624,7 @@ describe('review report — production metadata plumbing (CR-001)', () => {
     assert.deepEqual(defaults.map((r) => [r.origin, r.kind]), [
       ['introduced', 'minor'],
       ['introduced', 'important'],
-      ['introduced', 'important'],
+      ['bogus', 'nit'],
     ]);
   });
 

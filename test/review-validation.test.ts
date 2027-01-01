@@ -64,7 +64,10 @@ describe('isPublishableReview', () => {
   it('accepts only the documented origin and kind vocabularies', () => {
     for (const origin of ['introduced', 'pre-existing'] as const) {
       for (const kind of ['important', 'minor'] as const) {
-        assert.equal(isPublishableReview(validReview({ origin, kind })), true);
+        assert.equal(
+          isPublishableReview(validReview({ origin, kind, severity: kind === 'minor' ? 'warning' : 'critical' })),
+          true,
+        );
       }
     }
 
