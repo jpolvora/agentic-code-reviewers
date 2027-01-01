@@ -93,4 +93,51 @@ describe('logAgentPromptBeforeSend', () => {
     assert.equal(infoLines.length, 1);
     assert.match(infoLines[0], /grupo colapsável acima/);
   });
+
+  it('wraps the prompt in GitHub Actions collapsible groups with English labels', () => {
+    process.env.GITHUB_ACTIONS = 'true';
+    delete process.env.TF_BUILD;
+    process.env.NO_COLOR = '1';
+    const logger = { info(message: string) { infoLines.push(message); } } as Logger;
+    const prompt = '# Review\nBody line';
+
+    logAgentPromptBeforeSend(logger, prompt);
+
+    const firstGroup = stdoutLines.findIndex((line) => line.startsWith('::group::'));
+    const lastEndGroup = stdoutLines.lastIndexOf('::endgroup::');
+    const promptIndex = stdoutLines.indexOf(prompt);
+    assert.notEqual(firstGroup, -1, `expected ::group:: marker, got: ${stdoutLines.join(' | ')}`);
+    assert.notEqual(lastEndGroup, -1, `expected ::endgroup:: marker, got: ${stdoutLines.join(' | ')}`);
+    assert.notEqual(promptIndex, -1);
+    assert.ok(firstGroup < promptIndex && promptIndex < lastEndGroup);
+    assert.match(stdoutLines[firstGroup]!, /Prompt start:/);
+    assert.match(stdoutLines[firstGroup]!, /\bchars\b.*\blines\b/);
+    assert.ok(
+      stdoutLines.slice(firstGroup + 1, lastEndGroup).some((line) => line.includes('Prompt end')),
+      'expected an English prompt end footer inside the group',
+    );
+    assert.doesNotMatch(
+      stdoutLines.join('\n'),
+      /##\[group\]|##\[endgroup\]|Inicio Prompt|Fim do prompt|caracteres|linhas/,
+    );
+    assert.equal(infoLines.length, 1);
+    assert.match(infoLines[0]!, /Prompt end|collapsible/i);
+  });
+
+  it('keeps local output ungrouped when GITHUB_ACTIONS is not true', () => {
+    process.env.GITHUB_ACTIONS = 'false';
+    delete process.env.TF_BUILD;
+    process.env.NO_COLOR = '1';
+    const logger = { info(message: string) { infoLines.push(message); } } as Logger;
+    const prompt = '# Review\nBody line';
+
+    logAgentPromptBeforeSend(logger, prompt);
+
+    assert.equal(stdoutLines[0], prompt);
+    assert.equal(
+      stdoutLines.some((line) => line.startsWith('::group::') || line === '::endgroup::'),
+      false,
+    );
+    assert.equal(infoLines.length, 2);
+  });
 });

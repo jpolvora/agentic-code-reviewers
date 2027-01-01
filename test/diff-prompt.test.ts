@@ -286,4 +286,60 @@ describe('buildDiffPromptSection priority packing', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('preserves exact full unified diff mode when the diff fits within maxBytes', () => {
+    const repo = createTempGitRepo('fits-budget');
+    try {
+      const files: Record<string, string> = {
+        '.sdw/specs/notes.md': '# Notes\nsmall spec\n',
+        'src/app.ts': 'export const app = 1;\n',
+        'test/app.test.ts': 'export const ok = true;\n',
+      };
+      const { diffRange, filteredFiles } = createFeatureFiles(repo, files);
+      const fullPatch = getDiffPatch(repo, diffRange, { files: filteredFiles });
+      const maxBytes = Buffer.byteLength(fullPatch, 'utf8') + 1;
+
+      const section = buildDiffPromptSection(repo, diffRange, filteredFiles, {}, maxBytes);
+
+      assert.equal(section.mode, 'full');
+      assert.equal(section.content, `\`\`\`diff\n${fullPatch.trimEnd()}\n\`\`\``);
+      assert.equal(section.totalBytes, Buffer.byteLength(fullPatch, 'utf8'));
+      assert.equal(section.includedFiles, filteredFiles.length);
+      assert.equal(section.omittedFiles, 0);
+      assert.equal(section.content.includes('> Diff per file'), false);
+      assert.equal(section.content.includes('### '), false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the empty mode at a zero-byte cap without reading file patches', () => {
+    const repo = createTempGitRepo('zero-cap-no-read');
+    try {
+      const marker = 'ZERO_CAP_PATCH_SENTINEL';
+      const files: Record<string, string> = {
+        'src/big.ts': `export const big = '${marker}_${'Q'.repeat(4_000)}';\n`,
+        '.sdw/specs/big.md': `# Big\n${marker}\n`,
+      };
+      const { diffRange, filteredFiles } = createFeatureFiles(repo, files);
+
+      const section = buildDiffPromptSection(repo, diffRange, filteredFiles, {}, 0);
+
+      assert.equal(section.mode, 'empty');
+      assert.equal(section.totalBytes, 0);
+      assert.equal(section.includedFiles, 0);
+      assert.equal(section.omittedFiles, filteredFiles.length);
+      assert.equal(
+        section.content,
+        '> Diff elegível omitido devido ao teto de bytes (0). Use `git diff` via tools nos paths listados acima.',
+      );
+      assert.equal(section.content.includes(marker), false);
+      assert.doesNotThrow(
+        () => buildDiffPromptSection(repo, 'no-such-ref...HEAD', filteredFiles, {}, 0),
+        'zero cap must return before invoking git diff on an invalid range',
+      );
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

@@ -654,6 +654,89 @@ describe('opencode-v2 event mapping', () => {
     }
   });
 
+  it('includes the tool name and safe target summary alongside the call ID', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.tool.called',
+      data: {
+        sessionID: 'ses_1',
+        id: 'call_abc123',
+        tool: 'read',
+        input: { filePath: 'src/git/diff-prompt.ts' },
+      },
+    });
+
+    assert.equal(entry?.tag, '[tool]');
+    const message = entry!.message;
+    assert.equal(/[\r\n]/.test(message), false, 'tool log must stay single-line');
+    assert.match(message, /^called\b/);
+    assert.ok(message.includes('read'), message);
+    assert.ok(message.includes('src/git/diff-prompt.ts'), message);
+    assert.ok(message.includes('call_abc123'), message);
+    assert.ok(
+      message.indexOf('read') < message.indexOf('src/git/diff-prompt.ts') &&
+        message.indexOf('src/git/diff-prompt.ts') < message.indexOf('call_abc123'),
+      `expected tool, target, call ID order: ${message}`,
+    );
+  });
+
+  it('bounds multiline target metadata to 100 single-line characters and ignores unsafe fields', () => {
+    const longPattern = 'p'.repeat(180) + '\nAPI_SECRET=do-not-log\n' + 'q'.repeat(180);
+    const entry = mapOpencodeV2Event({
+      type: 'session.tool.called',
+      data: {
+        sessionID: 'ses_1',
+        id: 'call_long',
+        name: 'grep',
+        input: {
+          pattern: longPattern,
+          content: 'RAW_FILE_BODY_LEAK',
+          token: 'SECRET_TOKEN_VALUE',
+        },
+      },
+    });
+
+    assert.equal(entry?.tag, '[tool]');
+    const message = entry!.message;
+    assert.equal(/[\r\n\u0000-\u001f]/.test(message), false, 'control chars and newlines must be stripped');
+    assert.ok(message.includes('grep'), message);
+    assert.ok(message.includes('call_long'), message);
+    assert.ok(message.includes('p'.repeat(20)), message);
+    assert.equal(message.includes('p'.repeat(101)), false, 'target preview must be truncated to 100 chars');
+    assert.equal(message.includes('q'.repeat(20)), false, message);
+    assert.equal(message.includes('API_SECRET'), false, message);
+    assert.equal(message.includes('RAW_FILE_BODY_LEAK'), false, message);
+    assert.equal(message.includes('SECRET_TOKEN_VALUE'), false, message);
+    const parenthesized = message.match(/\(([^()]*)\)/);
+    if (parenthesized) {
+      assert.ok(
+        parenthesized[1]!.length <= 100,
+        `target summary must be at most 100 chars, got ${parenthesized[1]!.length}`,
+      );
+    } else {
+      assert.ok(message.length <= 100 + 'grep'.length + 'call_long'.length + 32, message);
+    }
+  });
+
+  it('extracts only the command basename from safe locator metadata', () => {
+    const entry = mapOpencodeV2Event({
+      type: 'session.tool.called',
+      data: {
+        sessionID: 'ses_1',
+        id: 'call_bash',
+        tool: 'bash',
+        args: { command: '/usr/local/bin/node scripts/run.cjs' },
+      },
+    });
+
+    assert.equal(entry?.tag, '[tool]');
+    const message = entry!.message;
+    assert.ok(message.includes('bash'), message);
+    assert.ok(message.includes('node'), message);
+    assert.ok(message.includes('call_bash'), message);
+    assert.equal(message.includes('/usr/local/bin/node'), false, 'command basename only');
+    assert.equal(/[\r\n]/.test(message), false);
+  });
+
   it('maps session.reasoning.delta to [reasoning]', () => {
     const entry = mapOpencodeV2Event({
       type: 'session.reasoning.delta',
