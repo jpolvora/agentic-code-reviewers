@@ -216,7 +216,7 @@ jobs:
           ENGINE_INPUT="${ENGINE_INPUT#"${ENGINE_INPUT%%[![:space:]]*}"}"
           ENGINE_INPUT="${ENGINE_INPUT%"${ENGINE_INPUT##*[![:space:]]}"}"
           case "$ENGINE_INPUT" in
-            cursor|cursor-sdk)
+            ''|cursor|cursor-sdk)
               if [ -z "$CURSOR_API_KEY" ]; then
                 if [ "$SKIP_ON_MISSING_SECRETS" = "true" ]; then
                   echo "::notice::Skipping review: CURSOR_API_KEY secret is missing and skip_on_missing_secrets is true."
@@ -318,6 +318,8 @@ jobs:
           if [ "$REVIEW_LEVEL" != '' ]; then EXTRA_ARGS+=(--review-level "$REVIEW_LEVEL"); fi
           if [ "$MAX_MINOR" != '' ]; then EXTRA_ARGS+=(--max-minor "$MAX_MINOR"); fi
           if [ "$MAX_TOKENS_PER_RUN" != '' ]; then EXTRA_ARGS+=(--max-tokens-per-run "$MAX_TOKENS_PER_RUN"); fi
+          REPORT_PATH="${REPORT_PATH#"${REPORT_PATH%%[![:space:]]*}"}"
+          REPORT_PATH="${REPORT_PATH%"${REPORT_PATH##*[![:space:]]}"}"
           if [ "$REPORT_PATH" != '' ]; then
             case "$REPORT_PATH" in
               /*) ;;
@@ -348,6 +350,8 @@ jobs:
           REPORT_PATH: ${{ inputs.report_path }}
           WORKSPACE: ${{ github.workspace }}
         run: |
+          REPORT_PATH="${REPORT_PATH#"${REPORT_PATH%%[![:space:]]*}"}"
+          REPORT_PATH="${REPORT_PATH%"${REPORT_PATH##*[![:space:]]}"}"
           case "$REPORT_PATH" in
             ''|/*) ;;
             *) REPORT_PATH="$WORKSPACE/$REPORT_PATH" ;;

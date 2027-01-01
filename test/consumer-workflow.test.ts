@@ -889,4 +889,236 @@ describe('consumer reusable workflow contract', () => {
     const header = REMOTE_WORKFLOW.slice(0, REMOTE_WORKFLOW.indexOf('\nname: Review'));
     assert.ok(header.includes('(aliases: opencode2, opencode-2;'), 'workflow header must list only the v2 aliases');
   });
+
+  it('R3-CR-001 regression: run.sh normalize_engine trims and defaults empty like parseEngineName and secret validation', () => {
+    const runShText = readWorkflow('run.sh');
+    // Every engine source (env default, --engine, --engine=, -e) funnels through ENGINE_RAW.
+    assert.ok(
+      runShText.includes('ENGINE_RAW="${AGENTIC_CODE_REVIEWERS_ENGINE:-cursor-sdk}"'),
+      'run.sh must seed ENGINE_RAW from the engine env with the cursor-sdk default',
+    );
+    assert.ok(
+      runShText.includes('AGENTIC_CODE_REVIEWERS_ENGINE="$(normalize_engine "$ENGINE_RAW")"'),
+      'run.sh must export the normalized ENGINE_RAW as the engine env',
+    );
+
+    const runShLines = lines(runShText);
+    const fnStart = runShLines.findIndex((line) => /^normalize_engine\(\)/.test(line));
+    assert.ok(fnStart >= 0, 'run.sh must define normalize_engine');
+    const fnEnd = runShLines.findIndex((line, index) => index > fnStart && /^}/.test(line));
+    assert.ok(fnEnd > fnStart, 'normalize_engine body must be extractable');
+    const fnText = runShLines.slice(fnStart, fnEnd + 1).join('\n');
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-cwd-'));
+    try {
+      const cases: Array<{ input: string; expected: string }> = [
+        { input: '  OpenCode-V2  ', expected: 'opencode-v2' },
+        { input: '\tCursor\n', expected: 'cursor-sdk' },
+        { input: '  OPENCODE2  ', expected: 'opencode-v2' },
+        { input: '', expected: 'cursor-sdk' },
+        { input: '   ', expected: 'cursor-sdk' },
+      ];
+      for (const { input, expected } of cases) {
+        const run = runBashScript(`${fnText}\nnormalize_engine "$ENGINE_CASE"\n`, { ENGINE_CASE: input }, cwd);
+        assert.equal(run.status, 0, `normalize_engine(${JSON.stringify(input)}) must succeed: ${run.stdout}`);
+        assert.equal(run.stdout.trim(), expected, `normalize_engine(${JSON.stringify(input)})`);
+        assert.equal(parseEngineName(input), expected, `parseEngineName(${JSON.stringify(input)}) must agree`);
+      }
+      // Trimming is outer-only: unknown and internally-space-separated values still fail.
+      for (const input of ['  bogus  ', 'open code-v2']) {
+        const run = runBashScript(`${fnText}\nnormalize_engine "$ENGINE_CASE"\n`, { ENGINE_CASE: input }, cwd);
+        assert.equal(run.status, 1, `normalize_engine(${JSON.stringify(input)}) must fail`);
+        assert.match(run.stdout, /Engine inválida/);
+      }
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+
+    // Empty/whitespace-only engine defaults to cursor-sdk everywhere, so secret
+    // validation must check CURSOR_API_KEY for it (not fall through to skipped=false).
+    const validation = stepBlocks(REMOTE_WORKFLOW)
+      .find((block) => /name:\s*.*Validate engine secret/i.test(block.header));
+    assert.ok(validation, 'expected a "Validate engine secret" step');
+    const cwd2 = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-cwd-'));
+    try {
+      for (const engineInput of ['', '   ']) {
+        const skipRun = runBashScript(validation.script, {
+          CURSOR_API_KEY: '', OPENCODE_API_KEY: 'present',
+          ENGINE_INPUT: engineInput, SKIP_ON_MISSING_SECRETS: 'true',
+        }, cwd2);
+        assert.equal(skipRun.status, 0, `empty engine ${JSON.stringify(engineInput)} with skip=true must exit 0: ${skipRun.stdout}`);
+        assert.match(skipRun.githubOutput, /^skipped=true$/m);
+        const failRun = runBashScript(validation.script, {
+          CURSOR_API_KEY: '', OPENCODE_API_KEY: 'present',
+          ENGINE_INPUT: engineInput, SKIP_ON_MISSING_SECRETS: 'false',
+        }, cwd2);
+        assert.equal(failRun.status, 1, `empty engine ${JSON.stringify(engineInput)} with skip=false must fail`);
+        assert.match(failRun.stdout, /::error::/);
+        const okRun = runBashScript(validation.script, {
+          CURSOR_API_KEY: 'present', OPENCODE_API_KEY: '',
+          ENGINE_INPUT: engineInput, SKIP_ON_MISSING_SECRETS: 'false',
+        }, cwd2);
+        assert.equal(okRun.status, 0, `empty engine ${JSON.stringify(engineInput)} with cursor secret must pass`);
+        assert.match(okRun.githubOutput, /^skipped=false$/m);
+      }
+    } finally {
+      fs.rmSync(cwd2, { recursive: true, force: true });
+    }
+  });
+
+  it('R3-CR-002 regression: workflow trims report_path before absolutizing in both Run and Publish steps', () => {
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const runner = blocks.find((block) => /name:\s*.*Run code reviewer/i.test(block.header));
+    assert.ok(runner, 'expected a "Run code reviewer" step');
+    const publish = blocks.find((block) => /name:\s*.*Publish review report outputs/i.test(block.header));
+    assert.ok(publish, 'expected a "Publish review report outputs" step');
+
+    // Trim must precede the non-empty guard/absolutization so a whitespace-only
+    // value forwards nothing (matching config.ts trimming it to '' = disabled).
+    const trimAt = runner.script.indexOf('REPORT_PATH="${REPORT_PATH#"${REPORT_PATH%%[![:space:]]*}"}"');
+    assert.ok(trimAt >= 0, 'runner step must trim REPORT_PATH');
+    assert.ok(
+      trimAt < runner.script.indexOf('REPORT_PATH="$GITHUB_WORKSPACE/$REPORT_PATH"'),
+      'runner trim must precede absolutization',
+    );
+    assert.ok(
+      trimAt < runner.script.indexOf('if [ "$REPORT_PATH" !='),
+      'runner trim must precede the non-empty guard',
+    );
+    const publishTrimAt = publish.script.indexOf('REPORT_PATH="${REPORT_PATH#"${REPORT_PATH%%[![:space:]]*}"}"');
+    assert.ok(publishTrimAt >= 0, 'publish step must trim REPORT_PATH');
+    assert.ok(
+      publishTrimAt < publish.script.indexOf('REPORT_PATH="$WORKSPACE/$REPORT_PATH"'),
+      'publish trim must precede absolutization',
+    );
+
+    const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-stubs-'));
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-ws-'));
+    const otherCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-other-'));
+    try {
+      fs.writeFileSync(
+        path.join(stubDir, 'curl'),
+        [
+          '#!/bin/sh',
+          'out=""',
+          'prev=""',
+          'for a in "$@"; do',
+          '  if [ "$prev" = "-o" ]; then out="$a"; fi',
+          '  prev="$a"',
+          'done',
+          "printf '%s\\n' '#!/bin/sh' 'echo \"RUNNER:$@\"' > \"$out\"",
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const runnerEnv = (reportPath: string): Record<string, string> => ({
+        PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+        REPOSITORY: 'owner/repo',
+        AGENTIC_CODE_REVIEWERS_ENGINE: 'opencode-v2',
+        RUNNER_MODEL: '',
+        PR_NUMBER: '',
+        INPUT_PR_NUMBER: '',
+        SOURCE_BRANCH: 'refs/heads/feat',
+        INPUT_SOURCE_BRANCH: 'refs/heads/feat',
+        TARGET_BRANCH: 'refs/heads/main',
+        INPUT_TARGET_BRANCH: 'refs/heads/main',
+        RUNNER_SCRIPT_URL: 'https://example.invalid/run.sh',
+        VARIANT: '',
+        STACK: '',
+        CUSTOM_PROMPT: '',
+        INCLUDE_PATTERNS: '',
+        EXTRA_EXCLUDE_PATTERNS: '',
+        MAX_ROUNDS: '',
+        TIMEOUT_MS: '',
+        PARALLEL_CHUNKS: '',
+        VERBOSE: '',
+        RUNNER_SHA256: '',
+        VERIFY_FINDINGS: '',
+        REVIEW_POLICY_REF: '',
+        REVIEW_LEVEL: '',
+        MAX_MINOR: '',
+        MAX_TOKENS_PER_RUN: '',
+        REPORT_PATH: reportPath,
+      });
+
+      // Padded relative: forwarded absolutized without the surrounding spaces.
+      const paddedRun = runBashScript(runner.script, runnerEnv(' reports/review-report.json '), workspace);
+      assert.equal(paddedRun.status, 0, `runner must succeed for padded report_path: ${paddedRun.stdout}`);
+      assert.ok(
+        paddedRun.stdout.includes(`--report-path ${workspace}/reports/review-report.json --gh`),
+        `runner must forward the trimmed absolutized report path: ${paddedRun.stdout}`,
+      );
+
+      // Padded absolute: forwarded trimmed, never workspace-prefixed.
+      const absReport = path.join(workspace, 'abs/report.json');
+      const absRun = runBashScript(runner.script, runnerEnv(`  ${absReport}  `), workspace);
+      assert.equal(absRun.status, 0, `runner must succeed for padded absolute report_path: ${absRun.stdout}`);
+      assert.ok(
+        absRun.stdout.includes(`--report-path ${absReport} --gh`),
+        `runner must forward the trimmed absolute report path: ${absRun.stdout}`,
+      );
+
+      // Internal spaces are preserved; only the outer padding is trimmed.
+      const spacedRun = runBashScript(runner.script, runnerEnv(' my reports/review-report.json '), workspace);
+      assert.equal(spacedRun.status, 0, `runner must succeed for report_path with internal spaces: ${spacedRun.stdout}`);
+      assert.ok(
+        spacedRun.stdout.includes(`--report-path ${workspace}/my reports/review-report.json --gh`),
+        `runner must preserve internal spaces in report_path: ${spacedRun.stdout}`,
+      );
+
+      // Whitespace-only forwards no --report-path at all.
+      const wsRun = runBashScript(runner.script, runnerEnv('   '), workspace);
+      assert.equal(wsRun.status, 0, `runner must succeed for whitespace-only report_path: ${wsRun.stdout}`);
+      assert.doesNotMatch(wsRun.stdout, /--report-path\b/, 'whitespace-only report_path must forward nothing');
+
+      // Publish step resolves the same trimmed paths the runner/config write to.
+      const reportFile = path.join(workspace, 'reports/review-report.json');
+      fs.mkdirSync(path.dirname(reportFile), { recursive: true });
+      const reportJson = JSON.stringify({
+        verdict: 'issues',
+        counts: { openBotTotal: 2, openIntroducedImportant: 1 },
+      });
+      fs.writeFileSync(reportFile, reportJson, 'utf8');
+      const spacedFile = path.join(workspace, 'my reports/review-report.json');
+      fs.mkdirSync(path.dirname(spacedFile), { recursive: true });
+      fs.writeFileSync(spacedFile, reportJson, 'utf8');
+
+      const publishCases: Array<{ input: string; expectedPath: string }> = [
+        { input: ' reports/review-report.json ', expectedPath: reportFile },
+        { input: `  ${reportFile}  `, expectedPath: reportFile },
+        { input: ' my reports/review-report.json ', expectedPath: spacedFile },
+      ];
+      for (const { input, expectedPath } of publishCases) {
+        const run = runBashScript(publish.script, { REPORT_PATH: input, WORKSPACE: workspace }, otherCwd);
+        assert.equal(run.status, 0, `publish must succeed for ${JSON.stringify(input)}: ${run.stdout}`);
+        assert.match(run.githubOutput, /^verdict=issues$/m);
+        assert.ok(
+          run.githubOutput.includes(`report_path=${expectedPath}`),
+          `publish must resolve ${JSON.stringify(input)} to ${expectedPath}: ${run.githubOutput}`,
+        );
+      }
+
+      const wsPublish = runBashScript(publish.script, { REPORT_PATH: '   ', WORKSPACE: workspace }, otherCwd);
+      assert.equal(wsPublish.status, 0, `publish must succeed for whitespace-only report_path: ${wsPublish.stdout}`);
+      assert.equal(wsPublish.githubOutput, '', 'whitespace-only report_path must publish no outputs');
+
+      // Config parity: loadConfig trims the same outer whitespace before resolving.
+      withIsolatedEngineEnv(() => {
+        const padded = loadConfig([
+          '--dry-run', '--source-branch', 'refs/heads/feature', '--engine', 'opencode-v2',
+          '--report-path', ' reports/review-report.json ',
+        ]);
+        assert.equal(padded.reportPath, path.join(repoRoot, 'reports/review-report.json'));
+        const wsOnly = loadConfig([
+          '--dry-run', '--source-branch', 'refs/heads/feature', '--engine', 'opencode-v2',
+          '--report-path', '   ',
+        ]);
+        assert.equal(wsOnly.reportPath, '');
+      });
+    } finally {
+      fs.rmSync(stubDir, { recursive: true, force: true });
+      fs.rmSync(workspace, { recursive: true, force: true });
+      fs.rmSync(otherCwd, { recursive: true, force: true });
+    }
+  });
 });
