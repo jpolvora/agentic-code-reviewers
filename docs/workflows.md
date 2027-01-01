@@ -109,7 +109,7 @@ With `TF_BUILD=true` the runner emits `##vso[task.logissue]` per finding and `##
 
 **Execution mode:** `parallel` by default; `sequential` via `workflow_dispatch` input or repo variable `AGENTIC_CODE_REVIEWERS_EXECUTION_MODE` (`max-parallel: 1`). Each job has its own `concurrency` group (`review-<engine>-#N`) so re-runs of one engine don't cancel the other. All jobs use `continue-on-error: true` — agent failures don't block the merge.
 
-This repo sets `AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'` and `AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'` so the runner reviews itself with the lowest threshold. Consumer repos keep the default **6**.
+This repo sets `AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'` and `AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'` so the runner reviews itself with the lowest threshold. Consumer repos keep the default **6**. An unknown review level (`--review-level` / `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL`) fails fast naming the valid levels (`quick`, `standard`, `deep`) before workspace preparation.
 
 ### Merge ruleset (`main`)
 
@@ -465,7 +465,7 @@ SSE stream surfaces `[status]`, `[tool]`, `[reasoning]` (when the model emits re
 
 ### `opencode-v2`
 
-Adapter for the [OpenCode](https://opencode.ai/) 2.x product line via `@opencode/client`, alongside the v1 `opencode` engine. It spawns an **embedded** `opencode serve` (parsed `server listening on <url>` + `server password <token>`, HTTP Basic `opencode:<password>`), creates sessions scoped to `location: { directory }`, reads the final assistant text from `session.context`, and maps `session.*` events to `[status]`, `[tool]`, `[reasoning]`, `[assistant]`. Permission requests (`permission.asked`) are auto-rejected. Default model: `anthropic/claude-sonnet-4-6`; input accepts `provider/model#variant`.
+Adapter for the [OpenCode](https://opencode.ai/) 2.x product line via `@opencode/client`, alongside the v1 `opencode` engine. It spawns an **embedded** `opencode serve` (parsed `server listening on <url>` + `server password <token>`, HTTP Basic `opencode:<password>`), creates sessions scoped to `location: { directory }`, reads the final assistant text from `session.context` (keeping the final message's text, id and status, while token metrics are summed across all assistant messages in the context), and maps `session.*` events to `[status]`, `[tool]`, `[reasoning]`, `[assistant]`. Permission requests (`permission.asked`) are auto-rejected. Default model: `anthropic/claude-sonnet-4-6`; input accepts `provider/model#variant`.
 
 CLI resolution order: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode` no PATH → `~/.opencode/bin`, requiring `--version` major ≥ 2. Install with `npm i -g @opencode/cli@2.4.6` (provides `opencode2`); `run.sh` installs `@opencode/cli@latest` only when no matching CLI exists. v1 remains selected by `--engine opencode` with `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
 

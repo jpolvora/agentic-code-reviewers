@@ -141,6 +141,7 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 | `AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT` | — | ADO PAT (local) |
 | `AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN` | — | GitHub token (local); fallback `GITHUB_TOKEN` / `GH_TOKEN` |
 | `AGENTIC_CODE_REVIEWERS_TARGET_BRANCH` | `refs/heads/master` | Diff comparison branch |
+| `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` | — | Review-level preset `quick` \| `standard` \| `deep` (CLI `--review-level` wins); unknown values fail fast naming the valid levels before workspace preparation |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Include runner in diff (CI of this repo) |
 
 **Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
@@ -166,7 +167,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/env.ts` | `AGENTIC_CODE_REVIEWERS_*` prefix, unprefixed credentials, `env.*` readers. |
 | `src/engine/` | `ExecutionEngine` interface (incl. `validateModel` capability) + registry-based `getEngine()`/`parseEngineName()` factory (`src/engine/index.ts`). Engines: `cursor-sdk` (default), `opencode` (`@opencode-ai/sdk`), `opencode-v2` (`@opencode/client`, aliases `opencode2`/`opencode-2`); extensible via PR (register implementation + aliases). |
 | `src/engine/stream-watchdog.ts` | Shared SSE watchdog: inactivity/probe resolvers (`OPENCODE_STREAM_INACTIVITY_MS` / `OPENCODE_STREAM_PROBE_MS`, defaults 600000/300000), busy log and typed server-gone error consumed by both OpenCode adapters. |
-| `src/engine/opencode-v2/` | OpenCode 2.x adapter: embedded-only `opencode serve` bootstrap (port fallback, ignores `OPENCODE_URL`) with Basic auth, location-scoped sessions, event mapping and permission auto-reject. |
+| `src/engine/opencode-v2/` | OpenCode 2.x adapter: embedded-only `opencode serve` bootstrap (port fallback, ignores `OPENCODE_URL`) with Basic auth, location-scoped sessions, event mapping and permission auto-reject. `resolveOpencodeV2AssistantTurn` sums token metrics across all assistant messages in `session.context` (final message keeps text, id and status). |
 | `src/engine/opencode/stream.ts` | OpenCode session, prompt, SSE event stream, timeout/abort. |
 | `src/engine/opencode/fetch.ts` | `undici` fetch with `headersTimeout` aligned to `TIMEOUT_MS` + `AbortSignal`. |
 | `src/engine/opencode/server.ts` | `createEmbeddedOpencodeServer` — spawns `opencode serve`; does not reuse an external server without a harness. |
