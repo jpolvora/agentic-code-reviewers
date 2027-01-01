@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import type { ReviewerConfig } from '../config.js';
 import type { CodeReviewItem } from '../ado/types.js';
@@ -56,18 +56,25 @@ function hunksForFile(diffContent: string, fileName: string): string {
 function impactPathContents(config: ReviewerConfig, candidates: CodeReviewItem[]): string {
   const sections: string[] = [];
   const seen = new Set<string>();
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(config.repoRoot);
+  } catch {
+    return '';
+  }
   for (const candidate of candidates) {
     for (const impactPath of candidate.impactPaths ?? []) {
       if (seen.has(impactPath)) continue;
       seen.add(impactPath);
       const absolute = isAbsolute(impactPath) ? resolve(impactPath) : resolve(config.repoRoot, impactPath);
-      const rel = relative(config.repoRoot, absolute);
-      if (rel.startsWith('..') || isAbsolute(rel)) continue;
       if (!existsSync(absolute)) continue;
       try {
-        sections.push(`### ${impactPath}\n${readFileSync(absolute, 'utf8').slice(0, MAX_IMPACT_FILE_CHARS)}`);
+        const realAbsolute = realpathSync(absolute);
+        const rel = relative(realRoot, realAbsolute);
+        if (rel.startsWith('..') || isAbsolute(rel)) continue;
+        sections.push(`### ${impactPath}\n${readFileSync(realAbsolute, 'utf8').slice(0, MAX_IMPACT_FILE_CHARS)}`);
       } catch {
-        // Unreadable impact path: the verifier still has the diff hunks.
+        // Unreadable or escaping impact path: the verifier still has the diff hunks.
       }
     }
   }
@@ -151,8 +158,9 @@ function parseVerdicts(fullText: string, candidateCount: number): ParsedVerdict[
   for (const entry of verdicts) {
     if (!entry || typeof entry !== 'object') return null;
     const record = entry as Record<string, unknown>;
-    const index = Number(record.index);
-    if (!Number.isInteger(index) || index < 0 || index >= candidateCount) continue; // unknown index: reject
+    if (typeof record.index !== 'number' || !Number.isInteger(record.index)) continue;
+    const index = record.index;
+    if (index < 0 || index >= candidateCount) continue; // unknown index: reject
     if (byIndex.has(index)) return null;
     const verdict = String(record.verdict ?? '').toLowerCase();
     if (verdict === 'confirm') {
