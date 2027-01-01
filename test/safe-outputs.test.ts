@@ -118,7 +118,7 @@ describe('checkSafeReview', () => {
 
   it('rejects secret-like patterns', () => {
     const result = checkSafeReview(
-      validReview({ comment: 'key is ghp_abcdefghijklmnopqrstuvwxyz1234567890' }),
+      validReview({ comment: 'key is ghp_abcdefghijklmnopqrstuvwxyz1234567890' }), // pragma: allowlist secret
       baseOptions(),
     );
     assert.equal(result.safe, false);
