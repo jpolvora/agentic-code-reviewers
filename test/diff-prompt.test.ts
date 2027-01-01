@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { buildDiffPromptSection } from '../src/git/diff-prompt.js';
 import { formatDiffSizeKb, getDiffBreakdown, getDiffPatch } from '../src/git/diff.js';
 
@@ -340,6 +341,44 @@ describe('buildDiffPromptSection priority packing', () => {
       );
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('AC8 documentation contract', () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const docs = ['README.md', 'AGENTS.md', 'docs/flow-analysis.md'];
+
+  it('describes the 3-tier diff packing priority and GitHub Actions collapsible markers in English', () => {
+    for (const doc of docs) {
+      const content = readFileSync(join(repoRoot, doc), 'utf8');
+      const label = `${doc}:`;
+
+      const tier1 = content.search(/\bTier 1\b/i);
+      const tier2 = content.search(/\bTier 2\b/i);
+      const tier3 = content.search(/\bTier 3\b/i);
+      if (tier1 !== -1 && tier2 !== -1 && tier3 !== -1) {
+        assert.ok(tier1 < tier2 && tier2 < tier3, `${label} must order Tier 1, Tier 2 then Tier 3`);
+      } else {
+        assert.ok(/3-tier|three[- ]tier/i.test(content), `${label} must name the three priority tiers`);
+      }
+      assert.ok(/production|code|config/i.test(content), `${label} must describe production/config priority`);
+      assert.ok(/tests?/i.test(content), `${label} must describe test priority`);
+      assert.ok(/markdown|docs?|specs?|prose/i.test(content), `${label} must describe docs/specs priority`);
+
+      assert.ok(content.includes('::group::'), `${label} must document ::group::`);
+      assert.ok(content.includes('::endgroup::'), `${label} must document ::endgroup::`);
+      assert.ok(/GitHub Actions|GITHUB_ACTIONS/i.test(content), `${label} must name GitHub Actions`);
+
+      const englishLines = content
+        .split('\n')
+        .filter((line) => /::group::|::endgroup::|\bTier [123]\b|3-tier|three[- ]tier|collapsible/i.test(line))
+        .join('\n');
+      assert.doesNotMatch(
+        englishLines,
+        /\b(omitid[oa]s?|inclu[íi]d[oa]s?|teto de bytes|por arquivo|colaps[áa]vel|caracteres|linhas)\b|Inicio Prompt|Fim do prompt/i,
+        `${label} must describe the new behaviour in English`,
+      );
     }
   });
 });

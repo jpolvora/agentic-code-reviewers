@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
-import { mapOpencodeV2Event } from '../src/engine/opencode-v2/event-stream.js';
+import {
+  consumeOpencodeV2EventStream,
+  mapOpencodeV2Event,
+  type OpencodeV2EventStreamOptions,
+} from '../src/engine/opencode-v2/event-stream.js';
 import { Logger } from '../src/logger.js';
 import {
   assertOpencodeV2Model,
@@ -735,6 +739,98 @@ describe('opencode-v2 event mapping', () => {
     assert.ok(message.includes('call_bash'), message);
     assert.equal(message.includes('/usr/local/bin/node'), false, 'command basename only');
     assert.equal(/[\r\n]/.test(message), false);
+  });
+
+  it('falls back to the exact call ID line for every tool phase without tool or input metadata', () => {
+    for (const type of ['session.tool.called', 'session.tool.success', 'session.tool.failed']) {
+      const phase = type.slice('session.tool.'.length);
+      const event = { type, data: { sessionID: 'ses_1', id: 'call_bare' } };
+
+      assert.doesNotThrow(() => mapOpencodeV2Event(event), type);
+      const entry = mapOpencodeV2Event(event);
+      assert.equal(entry?.tag, '[tool]', type);
+      assert.equal(entry?.message, `${phase} — call_bare`, type);
+    }
+  });
+
+  it('falls back to the exact call ID when metadata is absent, blank, or unsafe-only', () => {
+    const cases: Array<{ label: string; event: unknown; expected: string }> = [
+      {
+        label: 'no data',
+        event: { type: 'session.tool.called' },
+        expected: 'called — unknown',
+      },
+      {
+        label: 'blank tool name and unsafe-only input',
+        event: {
+          type: 'session.tool.called',
+          data: {
+            sessionID: 'ses_1',
+            id: 'call_unsafe',
+            tool: '  \n\t ',
+            input: {
+              content: 'RAW_FILE_BODY_LEAK',
+              token: 'SECRET_TOKEN_VALUE',
+              path: 42,
+              filePath: '   ',
+            },
+            args: ['not-a-record'],
+          },
+        },
+        expected: 'called — call_unsafe',
+      },
+      {
+        label: 'empty tool name and empty locator',
+        event: {
+          type: 'session.tool.success',
+          data: { sessionID: 'ses_1', id: 'call_blank', name: '', args: { pattern: '\n\t' } },
+        },
+        expected: 'success — call_blank',
+      },
+      {
+        label: 'non-string call ID',
+        event: { type: 'session.tool.failed', data: { sessionID: 'ses_1', id: 123 } },
+        expected: 'failed — unknown',
+      },
+    ];
+
+    for (const { label, event, expected } of cases) {
+      assert.doesNotThrow(() => mapOpencodeV2Event(event), label);
+      const entry = mapOpencodeV2Event(event);
+      assert.equal(entry?.tag, '[tool]', label);
+      assert.equal(entry?.message, expected, label);
+      assert.equal(/[\r\n\u0000-\u001f]/.test(entry!.message), false, label);
+      assert.equal(entry!.message.includes('RAW_FILE_BODY_LEAK'), false, label);
+      assert.equal(entry!.message.includes('SECRET_TOKEN_VALUE'), false, label);
+    }
+  });
+
+  it('logs the exact call ID fallback through consumeOpencodeV2EventStream', async () => {
+    const logs: string[] = [];
+    const logger = new Logger(false);
+    logger.info = (message: string) => {
+      logs.push(message);
+    };
+    const client = {
+      event: {
+        subscribe: async function* () {
+          yield { type: 'session.tool.called', data: { sessionID: 'ses_1', id: 'call_stream' } };
+          yield { type: 'session.idle', data: { sessionID: 'ses_1' } };
+        },
+      },
+    } as unknown as OpencodeV2EventStreamOptions['client'];
+
+    await consumeOpencodeV2EventStream({
+      client,
+      sessionID: 'ses_1',
+      directory: '/repo',
+      logger,
+      signal: AbortSignal.timeout(2_000),
+      verbose: false,
+      streamInactivityMs: 60_000,
+    });
+
+    assert.ok(logs.includes('[tool] called — call_stream'), logs.join('\n'));
   });
 
   it('maps session.reasoning.delta to [reasoning]', () => {
