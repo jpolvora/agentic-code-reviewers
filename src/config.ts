@@ -251,7 +251,8 @@ export interface ReviewerConfig {
 
   /** In-process parallel chunk count (1 = single agent). */
   parallelChunks: number;
-  metaReviewer: boolean;
+  /** Opt-in verification pass over net-new findings before posting (default false). */
+  verifyFindings: boolean;
 
   /** Artifact generation modes (stdout only). */
   generateCommitMessage: boolean;
@@ -315,6 +316,7 @@ export interface CliArgs {
   generatePrDescription?: boolean;
   artifactsOnly?: boolean;
   autoFix?: boolean;
+  verifyFindings?: boolean;
 }
 
 const DEFAULT_INCLUDE = ['**/*.cs', '**/*.ts', '**/*.html', '*.cs', '*.ts', '*.html'];
@@ -641,6 +643,12 @@ function parseArgs(argv: string[]): CliArgs {
       args.variant = arg.slice(10);
       continue;
     }
+    if (arg.startsWith('--verify-findings=')) {
+      args.verifyFindings = ['1', 'true', 'yes', 'on'].includes(
+        arg.slice(18).trim().toLowerCase(),
+      );
+      continue;
+    }
     if (arg === '--generate-commit-message') {
       args.generateCommitMessage = true;
       continue;
@@ -655,6 +663,10 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === '--auto-fix') {
       args.autoFix = true;
+      continue;
+    }
+    if (arg === '--verify-findings') {
+      args.verifyFindings = true;
       continue;
     }
 
@@ -1210,7 +1222,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     mcpLintCmd: resolveOptionalEnv(env.mcpLintCmd(), ''),
     mcpTestCmd: resolveOptionalEnv(env.mcpTestCmd(), ''),
     parallelChunks: Math.max(1, parseNonNegativeInt(env.parallelChunks(), 1) || 1),
-    metaReviewer: parseBool(env.metaReviewer(), false),
+    verifyFindings: cli.verifyFindings ?? parseBool(env.verify(), false),
     generateCommitMessage: cli.generateCommitMessage ?? false,
     generatePrDescription: cli.generatePrDescription ?? false,
     artifactsOnly: cli.artifactsOnly ?? false,
@@ -1258,6 +1270,7 @@ Opções:
   --generate-pr-description  Gera descrição de PR (stdout)
   --artifacts-only       Gera artefatos sem executar review
   --auto-fix             Executa correção automática de threads ativas usando subagentes
+  --verify-findings      Roda uma sessão separada somente-leitura para confirmar/descartar findings net-new antes de publicar (default: desligado; env AGENTIC_CODE_REVIEWERS_VERIFY)
 
 Pré-requisitos do projeto alvo (obrigatórios — o script encerra se ausentes):
   skills/CODE_REVIEW.md

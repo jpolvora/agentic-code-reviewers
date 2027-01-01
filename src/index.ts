@@ -16,7 +16,7 @@ import {
 import type { CodeReviewItem, PendingPrThread, ReviewContextResult } from './ado/types.js';
 import { runCodeReviewAgent } from './agent/runner.js';
 import { runReviewArtifacts } from './agent/artifact-runner.js';
-import { EMPTY_METRICS } from './engine/types.js';
+import { EMPTY_METRICS, ENGINE_METRIC_KEYS } from './engine/types.js';
 import { getEngine } from './engine/index.js';
 import { loadConfig, ProjectValidationError } from './config.js';
 import { buildDiffPromptSection } from './git/diff-prompt.js';
@@ -45,6 +45,7 @@ import {
   warnIfSingleSessionPromptExceedsTokenBudget,
 } from './orchestrator/parallel-runner.js';
 import { runAutoFixFlow } from './orchestrator/autofix-runner.js';
+import { verifyReviews } from './orchestrator/verification.js';
 
 function logDiffFileSummaries(
   logger: Logger,
@@ -60,6 +61,24 @@ function logDiffFileSummaries(
     const { file, sizeBytes } = summaries[i];
     logger.info(`  ${i + 1}. ${file} (${formatDiffSizeKb(sizeBytes)})`);
   }
+}
+
+/** Sums verifier metrics into run totals per key, recomputing total_tokens. */
+function sumRunMetrics(
+  base: Record<string, number>,
+  extra: Record<string, number>,
+): Record<string, number> {
+  const totalOf = (m: Record<string, number>): number => {
+    const total = m[ENGINE_METRIC_KEYS.totalTokens] ?? 0;
+    if (total > 0) return total;
+    return (m[ENGINE_METRIC_KEYS.inputTokens] ?? 0) + (m[ENGINE_METRIC_KEYS.outputTokens] ?? 0);
+  };
+  const summed: Record<string, number> = { ...base };
+  for (const [key, value] of Object.entries(extra)) {
+    summed[key] = (summed[key] ?? 0) + (value ?? 0);
+  }
+  summed[ENGINE_METRIC_KEYS.totalTokens] = totalOf(base) + totalOf(extra);
+  return summed;
 }
 
 function formatElapsedMs(ms: number): string {
@@ -329,7 +348,6 @@ async function main(): Promise<void> {
       ? config.parallelChunks > 1
         ? await runParallelReview(config, promptContext, engine, logger, {
             parallelChunks: config.parallelChunks,
-            metaReviewer: config.metaReviewer,
             filteredFiles: diffStats.filteredFiles,
             diffRange: gitContext.diffRange,
             diffOptions,
@@ -406,13 +424,44 @@ async function main(): Promise<void> {
     );
   }
 
-  const wouldPostReviews = escalate
+  let wouldPostReviews = escalate
     ? getNewReviewsFromPlan(
         getCodeReviewPostingPlan(effectiveParsed).reviewsJson,
         reviewContext.existingKeys,
         config.scoreMin,
       )
     : wouldPostReviewsPre;
+
+  // Verification pass (AC1-AC3): opt-in, over net-new findings only, after
+  // dedup/escalation and strictly before any thread posting. Zero candidates
+  // short-circuit inside the verifier with no engine session (INV2).
+  let runMetrics: Record<string, number> = { ...agentResult.metrics };
+  if (config.verifyFindings && wouldPostReviews.length > 0) {
+    const verification = await verifyReviews(config, engine, logger, wouldPostReviews, promptContext);
+    runMetrics = sumRunMetrics(runMetrics, verification.metrics);
+    if (verification.dropped.length > 0) {
+      const droppedIndices = new Set(verification.dropped.map((d) => d.index));
+      for (const dropped of verification.dropped) {
+        logger.warn(
+          `Verification dropped ${dropped.review.fileName}:${dropped.review.lineNumber} ` +
+            `[${dropped.review.severity}] reasonCode=${dropped.reasonCode}`,
+        );
+      }
+      const kept = wouldPostReviews.filter((_, index) => !droppedIndices.has(index));
+      wouldPostReviews = kept;
+      effectiveParsed = {
+        ...effectiveParsed,
+        reviews: kept,
+        reviewsJson: JSON.stringify({ reviews: kept }),
+        hasCriticalReviews: kept.some((review) => review.severity === 'critical'),
+      };
+    }
+    if (verification.unverified.length > 0) {
+      logger.warn(
+        `Verification left ${verification.unverified.length} candidate(s) unverified; publishing them unchanged.`,
+      );
+    }
+  }
 
   const isDryRunOrNoContext = config.dryRun || !hasContext;
 
@@ -536,11 +585,11 @@ async function main(): Promise<void> {
     maxTokensPerRun: config.maxTokensPerRun,
   };
   console.log(
-    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, agentResult.metrics, summaryContext),
+    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, runMetrics, summaryContext),
   );
 
   // Visibilidade na build.
-  provider.emitPipelineReviewOutput(gate, postedReviews, isDryRunOrNoContext, agentResult.metrics, undefined, summaryContext);
+  provider.emitPipelineReviewOutput(gate, postedReviews, isDryRunOrNoContext, runMetrics, undefined, summaryContext);
 }
 
 main()

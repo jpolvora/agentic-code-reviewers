@@ -148,7 +148,7 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Include runner in diff (CI of this repo) |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF` | `base` | Ref mode for root `REVIEW.md` / repo-local `--custom-prompt` (`base` \| `head` \| `none`; CLI `--review-policy-ref` wins) |
 
-**Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
+**Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `VERIFY` (opt-in verification pass, default `false`; CLI `--verify-findings` wins), `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
 
 **`run.sh` only:** `AGENTIC_CODE_REVIEWERS_REPO_URL`, `AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH`, `AGENTIC_CODE_REVIEWERS_LOCAL`, `AGENTIC_CODE_REVIEWERS_USE_TSX`.
 
@@ -199,7 +199,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/agent/runner.ts` | Builds the prompt and delegates to the injected `ExecutionEngine`. |
 | `src/provider/` | `PlatformProvider` interface + `AdoProvider` and `GithubProvider` implementations. |
 | `src/ado/` | Gate (`gate.ts`), validation (`review-validation.ts`), safe outputs (`safe-outputs.ts`), formatting (`format-thread.ts`), rounds (`round-state.ts`), comment posting (`post-comments.ts`). |
-| `src/orchestrator/` | In-process parallelism (`parallel-runner.ts`), merge (`merge-reviews.ts`), optional meta-reviewer. |
+| `src/orchestrator/` | In-process parallelism (`parallel-runner.ts`), merge (`merge-reviews.ts`), opt-in verification pass (`verification.ts`, `--verify-findings` / `AGENTIC_CODE_REVIEWERS_VERIFY`, default off). |
 | `src/mcp/` | Read-only context tools (`review-tools.ts`) and prompt injection. |
 | `src/project/review-policy.ts` | Base-ref `REVIEW.md`/repo-local `--custom-prompt` loading (`git show` from `targetRef`, 20k cap, SHA-256) and pre-filter policy-change detection. |
 | `skills/stacks/` | Per-stack Markdown recommendations (loaded by the runner). |

@@ -216,7 +216,7 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND` | auto (`npm test` se `scripts.test`, senão `npm run build`) | Validação pós-commit antes de resolver threads/push; string vazia desabilita. |
 | `AGENTIC_CODE_REVIEWERS_SAFE_OUTPUTS` | `true` | Gate determinístico pós-LLM (diff-line, protected paths, secrets). |
 | `AGENTIC_CODE_REVIEWERS_PARALLEL_CHUNKS` | `1` | Agentes paralelos in-process por chunk de arquivos. |
-| `AGENTIC_CODE_REVIEWERS_META_REVIEWER` | `false` | Segunda passagem LLM para filtrar candidatos paralelos. |
+| `AGENTIC_CODE_REVIEWERS_VERIFY` | `false` | Opt-in (`--verify-findings`): separate read-only verification session re-checks net-new findings by candidate index before posting; dropped findings carry a reason code. Zero net-new findings skip the session. |
 | `AGENTIC_CODE_REVIEWERS_MCP_ENABLED` | `false` | Injeta ferramentas MCP read-only no prompt. |
 | `AGENTIC_CODE_REVIEWERS_PROMPT_MODULES` | auto | Força módulos `skills/tasks/*` (ex. `security,performance`). |
 | `AGENTIC_CODE_REVIEWERS_STACK` | autodetect | Stack, `Custom` ou `none` (genérica, sem prompt de stack). |
@@ -759,7 +759,7 @@ npm run review -- --dry-run --engine opencode --model opencode-go/deepseek-v4-fl
 *   `src/engine/` : `ExecutionEngine`, `getEngine()` e adapters `cursor-sdk` (`@cursor/sdk`), `opencode` (`@opencode-ai/sdk`) e `opencode-v2` (`@opencode/client`).
 *   `src/agent/` : Montagem do prompt (`prompt.ts`) e orquestração da chamada ao engine (`runner.ts`).
 *   `src/ado/` : Gate (`review-validation.ts`, `safe-outputs.ts`), rodadas, formatação de threads e helpers ADO.
-*   `src/orchestrator/` : Paralelismo in-process (`parallel-runner.ts`), merge (`merge-reviews.ts`), meta-reviewer e **auto-fix** (`autofix-runner.ts` — inclui sumário detalhado pós-push).
+*   `src/orchestrator/` : Paralelismo in-process (`parallel-runner.ts`), merge (`merge-reviews.ts`), verificação opt-in (`verification.ts`) e **auto-fix** (`autofix-runner.ts` — inclui sumário detalhado pós-push).
 *   `src/git/autofix-commit.ts` : Commit consolidado (`fix(#N): auto-fix issues from review threads [...]`) e push após auto-fix.
 *   `skills/` : Contratos de prompts estáticos (`SYSTEM_PROMPT.md`, `CODE_REVIEW.md`, `AUTO_FIX.md`) e subpasta `skills/stacks/` com recomendações por stack.
 *   `.agents/skills/` : Skills do Spec-Driven Workflow (`sdw-*` e `ws-memo`) instaladas via `npx skills`, fixadas em `skills-lock.json`.

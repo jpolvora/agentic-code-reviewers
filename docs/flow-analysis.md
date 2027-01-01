@@ -23,7 +23,10 @@ flowchart TD
     G --> H[JSON parser]
     H --> I[Filter score &lt; AGENTIC_CODE_REVIEWERS_SCORE_MIN (default 6) + summary policy]
     I --> J[Dedup file+line]
-    J --> K[Publish / resolve threads]
+    J --> V{Verify-findings enabled?}
+    V -->|yes, net-new > 0| W[Read-only verification by candidate index]
+    V -->|no / zero net-new| K[Publish / resolve threads]
+    W --> K
     K --> L[evaluateGate — summary]
     L --> M{Bot's open threads?}
     M -->|Yes| N[exit 0 + log WITH ISSUES]
@@ -47,6 +50,7 @@ Exact order in `src/index.ts`:
 | 5 | Resolve engine, build prompt, run agent | `engine/`, `agent/prompt.ts`, `agent/runner.ts` | If `fileCount > 0` |
 | 6 | Parse JSON response | `parser/review-response.ts` | After agent |
 | 7 | Apply publication plan (score, summary) | `ado/post-comments.ts` | Before posting |
+| 7a | Optional verification pass over net-new findings (index-keyed confirm/drop with reason codes; zero candidates skip the engine session) | `orchestrator/verification.ts` | `--verify-findings` / `AGENTIC_CODE_REVIEWERS_VERIFY=true` |
 | 8 | Resolve confirmed threads → post new → summary | `ado/post-comments.ts` | Pipeline (not dry-run) |
 | 9 | Summarize open issues (exit 0) | `ado/gate.ts` | End |
 
