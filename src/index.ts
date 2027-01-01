@@ -22,6 +22,7 @@ import { loadConfig, ProjectValidationError } from './config.js';
 import { buildDiffPromptSection } from './git/diff-prompt.js';
 import {
   formatDiffSizeKb,
+  getAllChangedPathsIncludingDeletions,
   getDiffBreakdown,
   getDiffFileSummaries,
   getDiffPatch,
@@ -35,6 +36,7 @@ import {
   findChangedPolicyFiles,
   loadBaseRefFile,
   loadReviewPolicy,
+  policyChangeModeNote,
 } from './project/review-policy.js';
 import { formatCommentForPosting } from './ado/format-thread.js';
 import { getProvider } from './provider/index.js';
@@ -149,7 +151,7 @@ async function main(): Promise<void> {
   logger.info(`${diffStats.fileCount} arquivo(s) elegível(is) no diff.`);
 
   // Base-ref review policy: loaded only after gitContext.targetRef is resolved,
-  // and policy-change detection reads the pre-filter allChangedFiles (INV1).
+  // and policy-change detection reads pre-filter AMRD candidates (INV1).
   const reviewPolicy = await loadReviewPolicy(
     config.repoRoot,
     gitContext.targetRef,
@@ -165,10 +167,17 @@ async function main(): Promise<void> {
   } else {
     logger.info('Review policy: none');
   }
-  for (const changedPolicyFile of findChangedPolicyFiles(diffStats.allChangedFiles, config.customPromptPath)) {
+  // Policy-change detection uses a dedicated AMRD candidate list (deletions
+  // and both rename sides included); the review-scope diff above is unchanged.
+  const policyCandidateFiles = getAllChangedPathsIncludingDeletions(
+    config.repoRoot,
+    gitContext.diffRange,
+    { includeUncommitted: config.includeUncommitted },
+  );
+  for (const changedPolicyFile of findChangedPolicyFiles(policyCandidateFiles, config.customPromptPath)) {
     logger.warn(
       `⚠ WARNING: review policy file changed in PR (pre-filter diff): ${changedPolicyFile} — ` +
-        `reviewing under the base-ref policy; the PR-head copy is ignored.`,
+        policyChangeModeNote(config.reviewPolicyRef ?? 'base'),
     );
   }
   if (config.reviewPolicyRef === 'base' && config.customPromptPath) {

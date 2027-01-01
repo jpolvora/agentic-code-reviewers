@@ -84,6 +84,51 @@ function resolveTargetRef(cwd: string, target: string, log: (msg: string) => voi
   return originRef;
 }
 
+const attemptedTargetFetches = new Set<string>();
+
+/**
+ * Non-throwing variant of the target-ref resolution used before the workspace
+ * is prepared: checks the same local candidates as `resolveTargetRef`, and —
+ * only when none resolves — attempts the same minimal `origin/<target>`
+ * fetch once per (cwd, target) per process. Returns the exact resolved ref,
+ * or `undefined` when the ref cannot be resolved or fetched.
+ */
+export function tryResolveTargetRef(cwd: string, targetBranch: string): string | undefined {
+  const trimmed = targetBranch.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const short = toShortRef(trimmed);
+  const candidates = [
+    ...new Set(
+      [trimmed, short, `refs/heads/${short}`, `origin/${short}`, remoteTrackingRef(short)].filter(Boolean),
+    ),
+  ];
+  for (const candidate of candidates) {
+    if (refExists(cwd, candidate)) {
+      return candidate;
+    }
+  }
+
+  const fetchKey = `${cwd}::${short}`;
+  if (attemptedTargetFetches.has(fetchKey)) {
+    return undefined;
+  }
+  attemptedTargetFetches.add(fetchKey);
+  try {
+    runGit(cwd, [
+      'fetch',
+      'origin',
+      `refs/heads/${short}:${remoteTrackingRef(short)}`,
+      '--depth=1',
+      '--no-tags',
+    ]);
+  } catch {
+    return undefined;
+  }
+  return refExists(cwd, `origin/${short}`) ? `origin/${short}` : undefined;
+}
+
 /**
  * Prepara o workspace local para review: checkout na branch da PR e diff contra o alvo (master).
  * Não clona nem faz checkout de outro repositório — usa o projeto já presente no cwd.
@@ -251,6 +296,48 @@ export function getChangedFileNames(cwd: string, diffRange: string): string[] {
   }
 
   return output.split('\0').filter((line) => line.trim().length > 0);
+}
+
+/**
+ * Policy-change candidates: every path touched by the diff range, including
+ * deletions (`D`) and both sides of renames/copies (`R`/`C`). This is a
+ * superset of the review-scope `getChangedFileNames` (AMR, new path only),
+ * which stays unchanged for the filtered review diff. With
+ * `includeUncommitted`, uncommitted deletions/renames vs HEAD and untracked
+ * files are included as well.
+ */
+export function getAllChangedPathsIncludingDeletions(
+  cwd: string,
+  diffRange: string,
+  options: DiffOptions = {},
+): string[] {
+  const collected: string[] = [];
+  const collectNameStatus = (output: string) => {
+    const tokens = output.split('\0').filter((token) => token.length > 0);
+    for (let i = 0; i < tokens.length; i++) {
+      const status = tokens[i];
+      if (/^[RC]\d*$/.test(status)) {
+        if (tokens[i + 1]) collected.push(tokens[i + 1]);
+        if (tokens[i + 2]) collected.push(tokens[i + 2]);
+        i += 2;
+      } else if (/^[A-Z]\d*$/.test(status)) {
+        if (tokens[i + 1]) collected.push(tokens[i + 1]);
+        i += 1;
+      }
+    }
+  };
+
+  collectNameStatus(
+    runGitOptional(cwd, ['diff', '--name-status', '-z', '--diff-filter=AMRD', diffRange]),
+  );
+  if (options.includeUncommitted) {
+    collectNameStatus(
+      runGitOptional(cwd, ['diff', '--name-status', '-z', '--diff-filter=AMRD', 'HEAD']),
+    );
+    collected.push(...getUntrackedFileNames(cwd));
+  }
+
+  return mergeUniquePaths(collected);
 }
 
 export function filterChangedFiles(

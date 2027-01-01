@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { runGit } from '../git/diff.js';
 
@@ -47,6 +47,42 @@ export function assertPathInsideRepoRoot(repoRoot: string, relativePath: string)
   return rel;
 }
 
+/**
+ * Canonical containment: resolves symlinks (file or any parent directory) and
+ * returns the real path only when it stays inside the real repository root.
+ * Returns `undefined` when the path is absent, unreadable, or escapes.
+ */
+export function resolveContainedRealPath(repoRoot: string, relativePath: string): string | undefined {
+  const relPath = assertPathInsideRepoRoot(repoRoot, relativePath);
+  const fullPath = resolve(repoRoot, relPath);
+  if (!existsSync(fullPath)) {
+    return undefined;
+  }
+  try {
+    const canonicalPath = realpathSync(fullPath);
+    const canonicalRoot = realpathSync(repoRoot);
+    const rel = relative(canonicalRoot, canonicalPath).replace(/\\/g, '/');
+    if (!rel || rel.startsWith('../') || rel === '..' || isAbsolute(rel)) {
+      return undefined;
+    }
+    return canonicalPath;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Mode-aware suffix for the policy-change warning in `src/index.ts`. */
+export function policyChangeModeNote(refMode: ReviewPolicyRefMode): string {
+  switch (refMode) {
+    case 'head':
+      return 'reviewing under the PR-head working-tree policy (explicit --review-policy-ref=head opt-in).';
+    case 'none':
+      return 'no review policy is loaded (--review-policy-ref=none).';
+    case 'base':
+      return 'reviewing under the base-ref policy; the PR-head copy is ignored.';
+  }
+}
+
 function capContent(raw: string, maxChars: number): { content: string; truncated: boolean } {
   if (raw.length <= maxChars) {
     return { content: raw, truncated: false };
@@ -89,7 +125,24 @@ export async function loadBaseRefFile(
     if (!existsSync(fullPath)) {
       return emptyPolicy('working-tree (head)');
     }
-    const raw = readFileSync(fullPath, 'utf8');
+    const canonicalPath = resolveContainedRealPath(repoRoot, relPath);
+    if (!canonicalPath) {
+      const warning =
+        `⚠ [WARN] WARNING: review policy "${relPath}" in the working tree resolves outside the repository root ` +
+        `(symlink escape); refusing to load it and proceeding without policy.`;
+      console.warn(warning);
+      return emptyPolicy('working-tree (head)', warning);
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(canonicalPath, 'utf8');
+    } catch {
+      const warning =
+        `⚠ [WARN] WARNING: could not read review policy "${relPath}" from the working tree; ` +
+        `proceeding without policy.`;
+      console.warn(warning);
+      return emptyPolicy('working-tree (head)', warning);
+    }
     const { content, truncated } = capContent(raw, maxChars);
     return {
       present: true,
@@ -115,8 +168,23 @@ export async function loadBaseRefFile(
   try {
     raw = runGit(repoRoot, ['show', `${ref}:${relPath}`]);
   } catch {
-    // Ref resolved but the file is absent at that ref — legacy repo without a policy file.
-    return emptyPolicy(ref);
+    // Ref resolved. Distinguish a confirmed absent path (legacy repo, silent)
+    // from a read failure (e.g. partial clone whose promisor blob is
+    // unavailable): `ls-tree` reads only the tree entry, not the blob.
+    let confirmedAbsent = false;
+    try {
+      confirmedAbsent = runGit(repoRoot, ['ls-tree', ref, '--', relPath]).trim().length === 0;
+    } catch {
+      confirmedAbsent = false;
+    }
+    if (confirmedAbsent) {
+      return emptyPolicy(ref);
+    }
+    const warning =
+      `⚠ [WARN] WARNING: could not read review policy "${relPath}" from base ref "${ref}"; ` +
+      `proceeding without policy and without reading the PR-head copy.`;
+    console.warn(warning);
+    return emptyPolicy(ref, warning);
   }
 
   const { content, truncated } = capContent(raw, maxChars);

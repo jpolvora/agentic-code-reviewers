@@ -12,7 +12,7 @@ import {
 import { parseEngineName } from './engine/index.js';
 import type { ReviewerEngineName } from './engine/types.js';
 import { buildBotTag } from './bot-tag.js';
-import { detectSourceBranchRef, runGit, toShortRef } from './git/diff.js';
+import { detectSourceBranchRef, runGit, tryResolveTargetRef } from './git/diff.js';
 import { resolveAutoFixBuildCommand } from './git/autofix-build.js';
 import { MAX_DIFF_PROMPT_BYTES } from './git/diff-prompt.js';
 import { ENV, ENV_PREFIX, env } from './env.js';
@@ -23,6 +23,7 @@ import {
 import { ProjectValidationError, resolveProject } from './project.js';
 import {
   REVIEW_POLICY_REF_MODES,
+  resolveContainedRealPath,
   type ReviewPolicyRefMode,
 } from './project/review-policy.js';
 
@@ -443,9 +444,12 @@ function resolveReviewPolicyRef(cli: CliArgs): ReviewPolicyRefMode {
 
 /**
  * Presence probe only (no content enters the prompt here): tells loadConfig
- * whether a root REVIEW.md will be loaded later by src/index.ts, so
+ * whether a policy file will be loaded later by src/index.ts, so
  * `--stack Custom` without `--custom-prompt` is allowed without forcing a
- * stack fallback. In `base` mode the probe reads the target ref only.
+ * stack fallback. In `head` mode the probe reads only a realpath-contained
+ * working-tree file. In `base` mode it resolves/fetches the exact target ref
+ * first (same resolution as `prepareLocalReviewWorkspace`) and reads that
+ * ref only — never an ad hoc candidate that may not have been fetched yet.
  */
 function hasReviewPolicyFile(
   repoRoot: string,
@@ -458,23 +462,21 @@ function hasReviewPolicyFile(
   }
   if (refMode === 'head') {
     try {
-      return readFileSync(resolve(repoRoot, relativePath), 'utf8').trim().length > 0;
+      const canonicalPath = resolveContainedRealPath(repoRoot, relativePath);
+      return canonicalPath !== undefined && readFileSync(canonicalPath, 'utf8').trim().length > 0;
     } catch {
       return false;
     }
   }
-  const short = toShortRef(targetBranch);
-  const candidates = [...new Set([targetBranch, short, `origin/${short}`, `refs/remotes/origin/${short}`].filter(Boolean))];
-  for (const ref of candidates) {
-    try {
-      if (runGit(repoRoot, ['show', `${ref}:${relativePath}`]).trim().length > 0) {
-        return true;
-      }
-    } catch {
-      // Ref or file absent at this candidate — try the next one.
-    }
+  const ref = tryResolveTargetRef(repoRoot, targetBranch);
+  if (!ref) {
+    return false;
   }
-  return false;
+  try {
+    return runGit(repoRoot, ['show', `${ref}:${relativePath}`]).trim().length > 0;
+  } catch {
+    return false;
+  }
 }
 
 function parseCsvPatterns(value: string | undefined): string[] {
@@ -976,15 +978,26 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
             `--custom-prompt / ${ENV.CUSTOM_PROMPT} só é permitido com --stack=Custom.`,
           );
         }
-        const isInlinePrompt = customPromptVal.includes('\n');
+        const isInlinePrompt = customPromptVal.includes('\n') || customPromptVal.includes('\r');
         const isAbsolutePath = isAbsolute(customPromptVal);
         const normalizedRel = customPromptVal.replace(/\\/g, '/').replace(/^\.\//, '');
-        if (
-          reviewPolicyRef === 'base' &&
+        const isRepoLocalPath =
           !isInlinePrompt &&
           !isAbsolutePath &&
           !normalizedRel.startsWith('..') &&
-          !normalizedRel.includes('/../') &&
+          !normalizedRel.includes('/../');
+        if (
+          reviewPolicyRef === 'none' &&
+          !isInlinePrompt &&
+          looksLikeCustomPromptFilePath(customPromptVal, repoRoot)
+        ) {
+          // `none` loads no repo-local policy file: skip file reading entirely
+          // (inline operator-supplied strings below still apply).
+          customPromptContent = undefined;
+          customPromptPath = undefined;
+        } else if (
+          reviewPolicyRef === 'base' &&
+          isRepoLocalPath &&
           hasReviewPolicyFile(repoRoot, targetBranch, reviewPolicyRef, normalizedRel)
         ) {
           // Defer repo-local custom-prompt loading to targetRef via git show in src/index.ts
@@ -1180,7 +1193,7 @@ Opções:
   --variant NAME         Variante do modelo / reasoning effort (ex: low, medium, high, max — OpenCode)
   --repo-root PATH       Raiz do repositório alvo
   --ado / --gh           Define a estratégia de execução/plataforma (Azure DevOps ou GitHub)
-  --stack NAME           Stack tecnológica para o review (ABP/Angular, PHP/Laravel, Next.js/React, TypeScript, Custom. Default: ABP/Angular)
+  --stack NAME           Stack tecnológica para o review (ABP/Angular, PHP/Laravel, Next.js/React, TypeScript, Custom, none — genérico (**/*, sem prompt builtin de stack). Default: ABP/Angular)
   --custom-prompt VAL    Caminho do arquivo ou string de prompt quando a stack é Custom (requerido para --stack=Custom)
   --review-policy-ref M  Modo de leitura de REVIEW.md/--custom-prompt repo-local: base (default), head ou none
   --include-patterns VAL Lista separada por vírgulas de padrões glob de inclusão (sobrescreve o default da stack)
@@ -1225,6 +1238,33 @@ function assertPathInsideRepo(resolvedPath: string, repoRoot: string): void {
   }
 }
 
+/**
+ * Classifies a `--custom-prompt` value as a file path (existing file, absolute
+ * path, `./`/`../` prefix, or a `.md`/`.txt` path with a separator) rather
+ * than an inline operator-supplied string. Inline strings never contain a
+ * newline/carriage return here — those are classified by the caller.
+ */
+function looksLikeCustomPromptFilePath(customPromptVal: string, repoRoot: string): boolean {
+  const trimmed = customPromptVal.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) {
+    return false;
+  }
+  if (isAbsolute(trimmed) || existsSync(resolve(repoRoot, trimmed))) {
+    return true;
+  }
+  return (
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('.\\') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('..\\') ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    ((trimmed.endsWith('.md') || trimmed.endsWith('.txt')) &&
+      (trimmed.includes('/') || trimmed.includes('\\')))
+  );
+}
+
 function resolveCustomPromptContent(
   customPromptVal: string,
   repoRoot: string,
@@ -1253,19 +1293,7 @@ function resolveCustomPromptContent(
     }
   }
 
-  const looksLikeFilePath =
-    trimmed.startsWith('./') ||
-    trimmed.startsWith('.\\') ||
-    trimmed.startsWith('../') ||
-    trimmed.startsWith('..\\') ||
-    /^[A-Za-z]:\\/.test(trimmed) ||
-    /^[A-Za-z]:\//.test(trimmed) ||
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    ((trimmed.endsWith('.md') || trimmed.endsWith('.txt')) &&
-      (trimmed.includes('/') || trimmed.includes('\\')));
-
-  if (looksLikeFilePath) {
+  if (looksLikeCustomPromptFilePath(trimmed, repoRoot)) {
     throw new Error(`Arquivo de prompt customizado não encontrado: "${trimmed}"`);
   }
 
