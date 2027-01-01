@@ -286,6 +286,30 @@ const REVIEW_LEVEL_PRESETS: Record<
   deep: { scoreMin: 6, timeoutMs: 1_200_000, maxRounds: 10, diffMaxBytes: 200_000 },
 };
 
+/** Resolved preset for a review level (undefined when no level is configured); unknown levels throw. */
+export function getReviewLevelPreset(
+  level: string | undefined,
+): { scoreMin: number; timeoutMs: number; maxRounds: number; diffMaxBytes: number } | undefined {
+  const resolved = resolveReviewLevel(level);
+  return resolved ? { ...REVIEW_LEVEL_PRESETS[resolved] } : undefined;
+}
+
+/** Effective scoreMin for a level: explicit scoreMin wins, then the level preset, then the default (6). */
+export function resolveScoreMinForReviewLevel(
+  level: string | undefined,
+  explicitScoreMin?: number,
+): number {
+  if (explicitScoreMin !== undefined) {
+    if (!Number.isInteger(explicitScoreMin) || explicitScoreMin < 0 || explicitScoreMin > MAX_SCORE_MIN) {
+      throw new Error(
+        `Invalid --score-min (scoreMin) value "${explicitScoreMin}": expected a finite integer between 0 and 10.`,
+      );
+    }
+    return explicitScoreMin;
+  }
+  return getReviewLevelPreset(level)?.scoreMin ?? DEFAULT_SCORE_MIN;
+}
+
 export interface CliArgs {
   dryRun?: boolean;
   verbose?: boolean;
@@ -306,6 +330,7 @@ export interface CliArgs {
   customPrompt?: string;
   reviewPolicyRef?: string;
   includePatterns?: string;
+  excludePatterns?: string;
   scoreMin?: number;
   diffMaxBytes?: number;
   reviewLevel?: string;
@@ -554,7 +579,7 @@ export function mergeIncludePatternsForSelfReview(
   return merged;
 }
 
-function resolveExcludePatterns(repoRoot: string, runnerRoot: string): string[] {
+function resolveExcludePatterns(repoRoot: string, runnerRoot: string, cliExcludePatterns?: string): string[] {
   const patterns = [...BASE_EXCLUDE];
 
   const reviewSelf = parseBool(env.reviewSelf(), false);
@@ -569,6 +594,7 @@ function resolveExcludePatterns(repoRoot: string, runnerRoot: string): string[] 
   }
 
   patterns.push(...parseCsvPatterns(env.extraExcludePatterns()));
+  patterns.push(...parseCsvPatterns(cliExcludePatterns));
 
   return patterns;
 }
@@ -608,6 +634,10 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg.startsWith('--include-patterns=')) {
       args.includePatterns = arg.slice(19);
+      continue;
+    }
+    if (arg.startsWith('--exclude-patterns=')) {
+      args.excludePatterns = arg.slice(19);
       continue;
     }
     if (arg.startsWith('--score-min=')) {
@@ -745,6 +775,10 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case '--include-patterns':
         args.includePatterns = next;
+        i++;
+        break;
+      case '--exclude-patterns':
+        args.excludePatterns = next;
         i++;
         break;
       case '--score-min':
@@ -1206,7 +1240,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     pullRequestIdSource,
     adoAccessToken,
     includePatterns,
-    excludePatterns: resolveExcludePatterns(repoRoot, resolvedProject.runnerRoot),
+    excludePatterns: resolveExcludePatterns(repoRoot, resolvedProject.runnerRoot, cli.excludePatterns),
     skillPath: resolvedProject.codeReviewSkillPath,
     systemPromptPath: resolvedProject.systemPromptPath,
     projectName: resolvedProject.projectName,
@@ -1280,6 +1314,7 @@ Opções:
   --custom-prompt VAL    Caminho do arquivo ou string de prompt quando a stack é Custom (requerido para --stack=Custom)
   --review-policy-ref M  Modo de leitura de REVIEW.md/--custom-prompt repo-local: base (default), head ou none
   --include-patterns VAL Lista separada por vírgulas de padrões glob de inclusão (sobrescreve o default da stack)
+  --exclude-patterns VAL Lista separada por vírgulas de padrões glob de exclusão (mescla com AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS)
   --score-min N          Score mínimo (inclusive) para publicar issue como thread (default: 6)
   --diff-max-bytes BYTES Limite de bytes do diff embutido no prompt do reviewer (default: 100000)
   --review-level LEVEL   Preset de intensidade: quick, standard ou deep (default: standard, sem alterar knobs explícitos)

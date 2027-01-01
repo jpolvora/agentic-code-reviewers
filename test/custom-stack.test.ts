@@ -21,6 +21,7 @@ const ISOLATED_CI_ENV: Record<string, undefined> = {
   AGENTIC_CODE_REVIEWERS_STACK: undefined,
   AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT: undefined,
   AGENTIC_CODE_REVIEWERS_INCLUDE_PATTERNS: undefined,
+  AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS: undefined,
 };
 
 function withEnv(env: Record<string, string | undefined>, action: () => void): void {
@@ -242,6 +243,25 @@ describe('Custom Stack and Prompts', () => {
           'teste',
         ]);
         assert.deepEqual(config.includePatterns, ['**/*.java']);
+      },
+    );
+  });
+
+  it('CR-002: mescla padrões de --exclude-patterns em excludePatterns', () => {
+    withEnv(
+      {
+        CURSOR_API_KEY: 'cursor_test',
+      },
+      () => {
+        const config = loadConfig([
+          '--dry-run',
+          '--source-branch',
+          'refs/heads/feature',
+          '--exclude-patterns',
+          'config/secret.yaml,**/generated/**',
+        ]);
+        assert.ok(config.excludePatterns.includes('config/secret.yaml'));
+        assert.ok(config.excludePatterns.includes('**/generated/**'));
       },
     );
   });
