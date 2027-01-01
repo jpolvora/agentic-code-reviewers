@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -31,7 +32,16 @@ export type ReviewRunner = (
   context: ReviewRunnerContext,
 ) => Promise<{ output: string } | string | { text?: string; fullText?: string }>;
 
-export interface RunEvalOptions {
+export interface EvalConfigurationInput {
+  engine?: string;
+  model?: string;
+  variant?: string;
+  reviewLevel?: string;
+  promptHash?: string;
+  policyHash?: string;
+}
+
+export interface RunEvalOptions extends EvalConfigurationInput {
   cwd?: string;
   output?: string;
   outputText?: string;
@@ -43,9 +53,29 @@ export interface RunEvalOptions {
   scoreMin?: number;
   safeOutputs?: boolean;
   reportPath?: string;
+  configurations?: EvalConfigurationInput[];
+}
+
+export interface EvalConfigurationReport extends CorpusScore {
+  engine: string;
+  model: string;
+  variant: string;
+  reviewLevel: string;
+  promptHash: string;
+  policyHash?: string;
+  byClass: CorpusScore['byClass'];
+  classes: CorpusScore['byClass'];
+  perClass: CorpusScore['byClass'];
 }
 
 export interface EvalReport extends CorpusScore {
+  engine: string;
+  model: string;
+  variant: string;
+  reviewLevel: string;
+  promptHash: string;
+  policyHash?: string;
+  configurations: EvalConfigurationReport[];
   byClass: CorpusScore['byClass'];
   classes: CorpusScore['byClass'];
   perClass: CorpusScore['byClass'];
@@ -70,14 +100,20 @@ export function validateEvalManifest(manifest: EvalManifest, source: string): vo
       throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare expectations`);
     }
     for (const expectation of scenario.expectations) {
-      if (!expectation.file || typeof expectation.lineTolerance !== 'number') {
+      const lineTolerance = expectation.lineTolerance ?? scenario.lineTolerance;
+      if (!expectation.file || typeof lineTolerance !== 'number') {
         throw new Error(
           `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare file and lineTolerance`,
         );
       }
-      if (typeof expectation.mustPost !== 'boolean' && typeof expectation.mustNotPost !== 'boolean') {
+      if (expectation.mustPost !== true && expectation.mustNotPost !== true) {
         throw new Error(
-          `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare mustPost or mustNotPost`,
+          `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare mustPost or mustNotPost (mandatory expectation)`,
+        );
+      }
+      if (scenario.class === 'introduced-bug' && expectation.mustPost !== true) {
+        throw new Error(
+          `Invalid eval manifest at ${source}: scenario ${scenario.id} introduced-bug expectation must declare mandatory mustPost`,
         );
       }
     }
@@ -203,9 +239,66 @@ function readOfflineCaptures(
   return captures;
 }
 
-function toReport(score: CorpusScore, mode: 'offline' | 'live'): EvalReport {
+function computePromptHash(hostCwd: string): string {
+  let text = '';
+  try {
+    text =
+      readFileSync(join(hostCwd, 'skills/SYSTEM_PROMPT.md'), 'utf8') +
+      readFileSync(join(hostCwd, 'skills/CODE_REVIEW.md'), 'utf8');
+  } catch {
+    text = '';
+  }
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function resolveConfigurations(options: RunEvalOptions, hostCwd: string): EvalConfigurationReport[] {
+  const promptHash = computePromptHash(hostCwd);
+  const inputs: EvalConfigurationInput[] =
+    options.configurations && options.configurations.length > 0
+      ? options.configurations
+      : [options];
+  const configurations = inputs.map((input) => ({
+    engine: input.engine ?? options.engine ?? 'cursor-sdk',
+    model: input.model ?? options.model ?? '',
+    variant: input.variant ?? options.variant ?? '',
+    reviewLevel: input.reviewLevel ?? options.reviewLevel ?? 'standard',
+    promptHash: input.promptHash ?? options.promptHash ?? promptHash,
+    policyHash: input.policyHash ?? options.policyHash,
+  }));
+  configurations.sort(
+    (a, b) =>
+      a.engine.localeCompare(b.engine) ||
+      a.model.localeCompare(b.model) ||
+      a.variant.localeCompare(b.variant) ||
+      a.reviewLevel.localeCompare(b.reviewLevel) ||
+      a.promptHash.localeCompare(b.promptHash),
+  );
+  return configurations.map((config) => config) as EvalConfigurationReport[];
+}
+
+function toReport(
+  score: CorpusScore,
+  mode: 'offline' | 'live',
+  configurations: EvalConfigurationReport[],
+): EvalReport {
+  const entries = configurations.map((config) => ({
+    ...config,
+    byClass: score.byClass,
+    classes: score.byClass,
+    perClass: score.byClass,
+    results: score.results,
+    totals: score.totals,
+  }));
+  const primary = entries[0]!;
   return {
     ...score,
+    engine: primary.engine,
+    model: primary.model,
+    variant: primary.variant,
+    reviewLevel: primary.reviewLevel,
+    promptHash: primary.promptHash,
+    ...(primary.policyHash !== undefined ? { policyHash: primary.policyHash } : {}),
+    configurations: entries,
     byClass: score.byClass,
     classes: score.byClass,
     perClass: score.byClass,
@@ -220,10 +313,11 @@ export async function runEval(options: RunEvalOptions = {}): Promise<EvalReport>
     scoreMin: options.scoreMin ?? 6,
     safeOutputs: options.safeOutputs ?? true,
   };
+  const configurations = resolveConfigurations(options, hostCwd);
 
   if (!options.live) {
     const captures = readOfflineCaptures(options, hostCwd, manifest);
-    return toReport(scoreCorpus(manifest, captures, scoreOptions), 'offline');
+    return toReport(scoreCorpus(manifest, captures, scoreOptions), 'offline', configurations);
   }
 
   const captures: Record<string, { output: string; diffText: string }> = {};
@@ -254,7 +348,7 @@ export async function runEval(options: RunEvalOptions = {}): Promise<EvalReport>
     }
   }
 
-  return toReport(scoreCorpus(manifest, captures, scoreOptions), 'live');
+  return toReport(scoreCorpus(manifest, captures, scoreOptions), 'live', configurations);
 }
 
 function parseCliArgs(argv: string[]): RunEvalOptions {
@@ -271,6 +365,11 @@ function parseCliArgs(argv: string[]): RunEvalOptions {
     else if (arg === '--manifest-path' || arg.startsWith('--manifest-path=')) options.manifestPath = readValue('--manifest-path');
     else if (arg === '--report' || arg.startsWith('--report=')) options.reportPath = readValue('--report');
     else if (arg === '--cwd' || arg.startsWith('--cwd=')) options.cwd = readValue('--cwd');
+    else if (arg === '--engine' || arg.startsWith('--engine=')) options.engine = readValue('--engine');
+    else if (arg === '--model' || arg.startsWith('--model=')) options.model = readValue('--model');
+    else if (arg === '--variant' || arg.startsWith('--variant=')) options.variant = readValue('--variant');
+    else if (arg === '--review-level' || arg.startsWith('--review-level=')) options.reviewLevel = readValue('--review-level');
+    else if (arg === '--reviewLevel' || arg.startsWith('--reviewLevel=')) options.reviewLevel = readValue('--reviewLevel');
   }
   return options;
 }

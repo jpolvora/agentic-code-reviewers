@@ -24,6 +24,7 @@ export interface EvalScenario {
   stack?: string;
   baseFiles?: unknown;
   headFiles?: unknown;
+  lineTolerance?: number;
   expectations: EvalExpectation[];
   [key: string]: unknown;
 }
@@ -59,6 +60,8 @@ export interface ClassScore {
   posted: number;
   missed: number;
   falsePositives: number;
+  precision: number;
+  recall: number;
 }
 
 export interface CorpusScore {
@@ -103,11 +106,15 @@ function fileMatches(reviewFile: string, expectedFile: string): boolean {
   return review === expected || review.endsWith(expected) || expected.endsWith(review);
 }
 
-function expectationMatchesReview(expectation: EvalExpectation, review: CodeReviewItem): boolean {
+function expectationMatchesReview(
+  expectation: EvalExpectation,
+  review: CodeReviewItem,
+  scenarioTolerance?: number,
+): boolean {
   if (!fileMatches(review.fileName, expectation.file)) return false;
   const expectedLine = expectation.line ?? expectation.lineNumber;
   if (expectedLine === undefined) return true;
-  const tolerance = expectation.lineTolerance ?? 0;
+  const tolerance = expectation.lineTolerance ?? scenarioTolerance ?? 0;
   return Math.abs(review.lineNumber - expectedLine) <= tolerance;
 }
 
@@ -148,7 +155,9 @@ export function scoreScenario(
 
   for (const expectation of mustPost) {
     const index = postedReviews.findIndex(
-      (review, i) => !matchedIndexes.has(i) && expectationMatchesReview(expectation, review),
+      (review, i) =>
+        !matchedIndexes.has(i) &&
+        expectationMatchesReview(expectation, review, scenario.lineTolerance),
     );
     if (index >= 0) matchedIndexes.add(index);
   }
@@ -185,19 +194,34 @@ export function scoreCorpus(
     String(a.id).localeCompare(String(b.id)),
   );
   const byClass: Record<string, ClassScore> = {};
-  const totals: ClassScore = { posted: 0, missed: 0, falsePositives: 0 };
+  const totals: ClassScore = { posted: 0, missed: 0, falsePositives: 0, precision: 1, recall: 1 };
   const results: ScenarioScore[] = [];
 
   for (const scenario of scenarios) {
     const score = scoreScenario(scenario, captureForScenario(captures, String(scenario.id)), options);
     results.push(score);
-    const bucket = (byClass[score.class] ??= { posted: 0, missed: 0, falsePositives: 0 });
+    const bucket = (byClass[score.class] ??= {
+      posted: 0,
+      missed: 0,
+      falsePositives: 0,
+      precision: 1,
+      recall: 1,
+    });
     bucket.posted += score.posted;
     bucket.missed += score.missed;
     bucket.falsePositives += score.falsePositives;
     totals.posted += score.posted;
     totals.missed += score.missed;
     totals.falsePositives += score.falsePositives;
+  }
+
+  for (const bucket of [...Object.values(byClass), totals]) {
+    bucket.precision =
+      bucket.posted + bucket.falsePositives > 0
+        ? bucket.posted / (bucket.posted + bucket.falsePositives)
+        : 1;
+    bucket.recall =
+      bucket.posted + bucket.missed > 0 ? bucket.posted / (bucket.posted + bucket.missed) : 1;
   }
 
   return { byClass, results, totals };
