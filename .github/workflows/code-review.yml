@@ -3,8 +3,8 @@
 # Sequential: workflow_dispatch input ou vars.AGENTIC_CODE_REVIEWERS_EXECUTION_MODE=sequential
 #
 # Secrets (por engine):
-#   cursor-sdk → CURSOR_API_KEY
-#   opencode   → OPENCODE_API_KEY
+#   cursor-sdk  → CURSOR_API_KEY
+#   opencode-v2 → OPENCODE_API_KEY
 # Opcional: AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN (PAT) — resolveReviewThread; default github.token
 name: Agentic Code Review
 
@@ -59,7 +59,7 @@ jobs:
         include:
           - engine: cursor-sdk
             model: composer-2.5
-          - engine: opencode
+          - engine: opencode-v2
             model: opencode-go/deepseek-v4-flash
 
     concurrency:
@@ -89,8 +89,8 @@ jobs:
             echo "::error::Configure secret CURSOR_API_KEY em Settings → Secrets (engine cursor-sdk)."
             exit 1
           fi
-          if [ "${{ matrix.engine }}" = "opencode" ] && [ -z "$OPENCODE_API_KEY" ]; then
-            echo "::error::Configure secret OPENCODE_API_KEY em Settings → Secrets (engine opencode)."
+          if [ "${{ matrix.engine }}" = "opencode-v2" ] && [ -z "$OPENCODE_API_KEY" ]; then
+            echo "::error::Configure secret OPENCODE_API_KEY in Settings → Secrets (engine opencode-v2)."
             exit 1
           fi
 
@@ -103,7 +103,7 @@ jobs:
           AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'
           AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: ${{ env.DIFF_MAX_BYTES }}
           CURSOR_API_KEY: ${{ matrix.engine == 'cursor-sdk' && secrets.CURSOR_API_KEY || '' }}
-          OPENCODE_API_KEY: ${{ matrix.engine == 'opencode' && secrets.OPENCODE_API_KEY || '' }}
+          OPENCODE_API_KEY: ${{ matrix.engine == 'opencode-v2' && secrets.OPENCODE_API_KEY || '' }}
         run: |
           bash run.sh --local --gh \
             --pr-id "$PR_NUMBER" \
