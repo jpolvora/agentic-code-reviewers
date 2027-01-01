@@ -1,0 +1,36 @@
+{
+  "faults": [
+    {
+      "id": "disable-review-score-floor",
+      "file": "src/ado/review-validation.ts",
+      "anchor": "if (review.score < scoreMin || review.score > MAX_PUBLISHABLE_SCORE)",
+      "replacement": "if (review.score > MAX_PUBLISHABLE_SCORE)",
+      "testCommand": "npx tsx --test test/review-validation.test.ts",
+      "requirement": "REQ-review-score-gate: findings with score below scoreMin are rejected before posting"
+    },
+    {
+      "id": "disable-ghp-secret-pattern",
+      "file": "src/ado/safe-outputs.ts",
+      "anchor": "\\bghp_[A-Za-z0-9]{20,}\\b",
+      "replacement": "\\bghp_[A-Za-z0-9]{200,}\\b",
+      "testCommand": "npx tsx --test test/safe-outputs.test.ts",
+      "requirement": "REQ-safe-outputs-secret: GitHub PAT (ghp_) patterns are blocked by safe-outputs"
+    },
+    {
+      "id": "invert-round-escalation-gate",
+      "file": "src/ado/round-state.ts",
+      "anchor": "return input.currentRound > input.maxRounds && input.hasOpenIssues;",
+      "replacement": "return input.currentRound < input.maxRounds && input.hasOpenIssues;",
+      "testCommand": "npx tsx --test test/round-state.test.ts",
+      "requirement": "REQ-round-escalation: escalation triggers only after currentRound exceeds maxRounds with open issues"
+    },
+    {
+      "id": "accept-out-of-range-scoreMin",
+      "file": "src/config.ts",
+      "anchor": "return Number.isInteger(parsed) && parsed >= 0 && parsed <= MAX_SCORE_MIN ? parsed : fallback;",
+      "replacement": "return Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? parsed : fallback;",
+      "testCommand": "npx tsx --test test/config.test.ts",
+      "requirement": "REQ-config-scoreMin: scoreMin values outside 0..10 fall back to the default"
+    }
+  ]
+}
