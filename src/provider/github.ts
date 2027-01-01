@@ -186,12 +186,22 @@ export class GithubProvider implements PlatformProvider {
       // acr-meta metadata) or the review report would claim a clean verdict
       // while an introduced/important fallback finding remains open. They
       // stay out of fileReviewThreads: auto-fix/resolution expects GraphQL
-      // review-thread ids, not PR comment database ids.
+      // review-thread ids, not PR comment database ids. Suppression is
+      // bot-scoped (gate-visible pending threads only): a human inline
+      // thread at the same location must not hide the bot fallback.
       for (const comment of pr.prComments) {
         const location = parseOutOfDiffFallbackLocation(comment.body ?? '');
         if (location) {
           const dedupKey = reviewDedupKey(location.filePath, location.lineNumber);
-          if (!existingKeys.has(dedupKey)) {
+          const alreadyPendingAsBotFinding = pendingThreads.some(
+            (thread) =>
+              thread.isBot &&
+              thread.botTag != null &&
+              thread.filePath != null &&
+              thread.lineNumber != null &&
+              reviewDedupKey(thread.filePath, thread.lineNumber) === dedupKey,
+          );
+          if (!alreadyPendingAsBotFinding) {
             const body = comment.body ?? '';
             const meta = parseFindingMetaMarker(body);
             const isBot = isAgenticReviewerComment(body);

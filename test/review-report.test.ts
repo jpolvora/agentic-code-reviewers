@@ -738,7 +738,7 @@ describe('review report — ADO marker emission round-trip (CR-001 round 2)', ()
 describe('review report — GitHub out-of-diff fallback threads (CR-001 round 3)', () => {
   const BOT_TAG = 'agentic-code-reviewers v0.8.1 (opencode-v2)';
 
-  async function githubContextWithFallback(meta: string): Promise<PendingPrThread[]> {
+  async function githubContextWithFallback(meta: string, reviewThreads: unknown[] = []): Promise<PendingPrThread[]> {
     const provider = new GithubProvider();
     await provider.initialize(
       { organization: 'test-org', repositoryName: 'test-repo', pullRequestId: 20, adoAccessToken: 'fake-token' } as never,
@@ -757,7 +757,7 @@ describe('review report — GitHub out-of-diff fallback threads (CR-001 round 3)
     (provider as unknown as { client: { fetchPullRequestContextData: unknown } }).client.fetchPullRequestContextData =
       async () => ({
         headRefOid: 'abc123',
-        reviewThreads: [],
+        reviewThreads,
         prComments: [{ databaseId: 999, body: fallbackBody, author: { login: 'bot' } }],
       });
     const context = await provider.getPullRequestReviewContext(BOT_TAG, () => {});
@@ -791,6 +791,37 @@ describe('review report — GitHub out-of-diff fallback threads (CR-001 round 3)
     assert.equal(report.openBotThreads[0].origin, 'pre-existing');
     assert.equal(report.openBotThreads[0].kind, 'minor');
     assert.equal(report.counts.openIntroducedImportant, 0);
+    assert.equal(report.verdict, 'issues');
+  });
+
+  it('a human inline thread at the same location does not suppress the bot fallback in the report (CR-001 round 4)', async () => {
+    const pendingThreads = await githubContextWithFallback(
+      '<!-- acr-meta: origin=introduced kind=important severity=critical -->',
+      [
+        {
+          id: 'H1',
+          isResolved: false,
+          path: 'src/old.cs',
+          line: 4,
+          comments: [
+            { databaseId: 501, body: 'Human inline note at the same line.', author: { login: 'human' } },
+          ],
+        },
+      ],
+    );
+    assert.equal(pendingThreads.length, 2);
+    assert.equal(pendingThreads[0].isBot, false);
+
+    const gated = filterGatePendingThreads(pendingThreads);
+    assert.equal(gated.length, 1);
+    assert.equal(gated[0].threadId, 'comment-999');
+
+    const report = await build({ pendingThreads: gated, resolvedCount: 0 });
+    assert.equal(report.openBotThreads.length, 1);
+    assert.equal(report.openBotThreads[0].threadId, 'comment-999');
+    assert.equal(report.openBotThreads[0].file, '/src/old.cs');
+    assert.equal(report.openBotThreads[0].line, 4);
+    assert.equal(report.counts.openIntroducedImportant, 1);
     assert.equal(report.verdict, 'issues');
   });
 });
