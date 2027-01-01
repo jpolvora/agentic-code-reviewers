@@ -5,6 +5,7 @@ import {
   isPublishableReview,
   MIN_PUBLISHABLE_SCORE,
 } from '../src/ado/review-validation.js';
+import { formatCommentForPosting } from '../src/ado/format-thread.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
 
 function validReview(overrides: Partial<CodeReviewItem> = {}): CodeReviewItem {
@@ -54,6 +55,49 @@ describe('isPublishableReview', () => {
 
   it('rejeita developerAction resolve-comment mesmo com score alto', () => {
     assert.equal(isPublishableReview(validReview({ developerAction: 'resolve-comment' })), false);
+  });
+
+  it('accepts only the documented origin and kind vocabularies', () => {
+    for (const origin of ['introduced', 'pre-existing'] as const) {
+      for (const kind of ['important', 'minor'] as const) {
+        assert.equal(isPublishableReview(validReview({ origin, kind })), true);
+      }
+    }
+
+    const badOrigin = validReview({ origin: 'regression' as unknown as CodeReviewItem['origin'] });
+    const badKind = validReview({ kind: 'nit' as unknown as CodeReviewItem['kind'] });
+    assert.equal(isPublishableReview(badOrigin), false);
+    assert.equal(isPublishableReview(badKind), false);
+    assert.deepEqual(filterPublishableReviews([badOrigin, badKind]), []);
+  });
+});
+
+describe('formatCommentForPosting finding origin/kind tags', () => {
+  const botTag = 'agentic-code-reviewers v0.8.1 (cursor-sdk)';
+
+  it('emits visible English badges and a hidden metadata marker for pre-existing minor findings', () => {
+    const body = formatCommentForPosting(
+      validReview({ severity: 'warning', origin: 'pre-existing', kind: 'minor' }),
+      botTag,
+    );
+
+    assert.ok(body.includes('[Pre-existing]'));
+    assert.ok(body.includes('[Minor]'));
+    assert.match(body, /<!--\s*acr-meta:[^>]*origin=pre-existing[^>]*-->/);
+    assert.match(body, /<!--\s*acr-meta:[^>]*kind=minor[^>]*-->/);
+  });
+
+  it('omits non-default badges and marks introduced important findings in the metadata marker', () => {
+    const body = formatCommentForPosting(
+      validReview({ severity: 'warning', origin: 'introduced', kind: 'important' }),
+      botTag,
+      true,
+    );
+
+    assert.ok(!body.includes('[Pre-existing]'));
+    assert.ok(!body.includes('[Minor]'));
+    assert.match(body, /<!--\s*acr-meta:[^>]*origin=introduced[^>]*-->/);
+    assert.match(body, /<!--\s*acr-meta:[^>]*kind=important[^>]*-->/);
   });
 });
 

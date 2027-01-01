@@ -120,4 +120,30 @@ describe('parseAgentReviewOutput', () => {
     assert.equal(parsed.reviews[0].fileName, 'src/Foo.cs');
     assert.deepEqual(parsed.reviews[0].impactPaths, ['/src/Foo.cs']);
   });
+
+  it('carries explicit origin and kind values on parsed findings', () => {
+    const parsed = parseAgentReviewOutput(
+      '```json\n{"reviews":[' +
+        '{"fileName":"/src/A.cs","lineNumber":10,"severity":"warning","comment":"a","origin":"pre-existing","kind":"minor"},' +
+        '{"fileName":"/src/B.cs","lineNumber":20,"severity":"warning","comment":"b","origin":"introduced","kind":"important"}' +
+        '],"resolvedThreads":[],"reviewSummary":""}\n```',
+    );
+
+    assert.equal(parsed.reviews.length, 2);
+    assert.equal(parsed.reviews[0]!.origin, 'pre-existing');
+    assert.equal(parsed.reviews[0]!.kind, 'minor');
+    assert.equal(parsed.reviews[1]!.origin, 'introduced');
+    assert.equal(parsed.reviews[1]!.kind, 'important');
+  });
+
+  it('passes unknown origin and kind values through instead of coercing them to defaults', () => {
+    const parsed = parseAgentReviewOutput(
+      '```json\n{"reviews":[' +
+        '{"fileName":"/src/A.cs","lineNumber":10,"severity":"warning","comment":"a","origin":"regression","kind":"nit"}' +
+        '],"resolvedThreads":[],"reviewSummary":""}\n```',
+    );
+
+    assert.equal(parsed.reviews[0]!.origin, 'regression');
+    assert.equal(parsed.reviews[0]!.kind, 'nit');
+  });
 });
