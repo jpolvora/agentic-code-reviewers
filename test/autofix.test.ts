@@ -841,6 +841,9 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
       ['.sdw/specs/00008-steward-scoped-auto-fix-outcomes.md', ['commit → build gate → push → resolve fixed threads']],
       ['.github/workflows/auto-fix.yml', ['build, push ou resolução incompleta']],
       ['docs/auto-fix.md', ['current push → resolve order leaves the threads active']],
+      ['docs/faq.md', ['**validation build**, push, and thread resolution']],
+      ['.env.example', ['commit local → build → push → resolver threads', 'antes do push e da resolução de threads']],
+      ['examples/consumer-github-workflow.yml', ['commits, builds, pushes, resolves threads']],
     ];
     for (const [relativePath, fragments] of expectations) {
       const content = fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
@@ -853,6 +856,10 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
       ['docs/workflows.md', 'commit + build + resolve + push'],
       ['docs/workflows.md', 'resolve modified threads → push'],
       ['.sdw/specs/00008-steward-scoped-auto-fix-outcomes.md', 'resolve fixed threads → push'],
+      ['docs/faq.md', 'thread resolution and push'],
+      ['.env.example', 'resolver threads → push'],
+      ['.env.example', 'antes de resolver threads e push'],
+      ['examples/consumer-github-workflow.yml', 'resolves threads, pushes'],
     ] as const;
     for (const [relativePath, fragment] of stale) {
       const content = fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
