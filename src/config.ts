@@ -269,6 +269,8 @@ export interface ReviewerConfig {
   timeoutMs?: number;
   /** Orçamento de tokens por run (0 = desligado); consumido pelas tarefas de guardrail. */
   maxTokensPerRun?: number;
+  /** Caminho do relatório JSON do run (opcional; `""` = desligado). */
+  reportPath: string;
 }
 
 export const REVIEW_LEVELS = ['quick', 'standard', 'deep'] as const;
@@ -317,6 +319,7 @@ export interface CliArgs {
   artifactsOnly?: boolean;
   autoFix?: boolean;
   verifyFindings?: boolean;
+  reportPath?: string;
 }
 
 const DEFAULT_INCLUDE = ['**/*.cs', '**/*.ts', '**/*.html', '*.cs', '*.ts', '*.html'];
@@ -643,6 +646,10 @@ function parseArgs(argv: string[]): CliArgs {
       args.variant = arg.slice(10);
       continue;
     }
+    if (arg.startsWith('--report-path=')) {
+      args.reportPath = arg.slice(14);
+      continue;
+    }
     if (arg.startsWith('--verify-findings=')) {
       args.verifyFindings = ['1', 'true', 'yes', 'on'].includes(
         arg.slice(18).trim().toLowerCase(),
@@ -774,6 +781,10 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case '--variant':
         args.variant = next;
+        i++;
+        break;
+      case '--report-path':
+        args.reportPath = next;
         i++;
         break;
       default:
@@ -1206,6 +1217,11 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     reviewLevel,
     timeoutMs: resolvedTimeoutMs,
     maxTokensPerRun: resolvedMaxTokensPerRun,
+    reportPath: (() => {
+      const raw = cli.reportPath ?? env.reportPath() ?? '';
+      const trimmed = raw.trim();
+      return trimmed && !isUnexpandedPipelineMacro(trimmed) ? trimmed : '';
+    })(),
     stack: stackConfig.name,
     stackPromptPath,
     stackSource,
@@ -1271,6 +1287,7 @@ Opções:
   --artifacts-only       Gera artefatos sem executar review
   --auto-fix             Executa correção automática de threads ativas usando subagentes
   --verify-findings      Roda uma sessão separada somente-leitura para confirmar/descartar findings net-new antes de publicar (default: desligado; env AGENTIC_CODE_REVIEWERS_VERIFY)
+  --report-path FILE     Escreve o relatório JSON somente-metadados do run (schema v1) em FILE (default: desligado; env AGENTIC_CODE_REVIEWERS_REPORT_PATH)
 
 Pré-requisitos do projeto alvo (obrigatórios — o script encerra se ausentes):
   skills/CODE_REVIEW.md
