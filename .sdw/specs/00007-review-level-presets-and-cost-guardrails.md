@@ -6,11 +6,10 @@ source: github
 sourceIssue: 44
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/44
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: mid
 ---
-
 # Review level presets and cost guardrails
 
 Goal: collapse scattered intensity knobs into named review levels with visible per-run cost and a token guardrail.
