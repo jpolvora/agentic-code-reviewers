@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -335,128 +335,7 @@ function assertSafeTargetPath(tempDir: string, relativePath: string): string {
   return destination;
 }
 
-const NO_NEWLINE_MARK = '\u0000';
-
-function splitDiffLines(content: string): string[] {
-  if (!content) return [];
-  const lines = content.split('\n');
-  const hasFinalNewline = content.endsWith('\n');
-  if (hasFinalNewline) lines.pop();
-  const stripped = lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
-  if (!hasFinalNewline && stripped.length > 0) stripped[stripped.length - 1] += NO_NEWLINE_MARK;
-  return stripped;
-}
-
-type DiffOp = { kind: 'equal' | 'delete' | 'insert'; line: string };
-
-function diffOpsDp(base: string[], head: string[]): DiffOp[] {
-  const dp: number[][] = Array.from({ length: base.length + 1 }, () => new Array(head.length + 1).fill(0));
-  for (let i = base.length - 1; i >= 0; i--) {
-    for (let j = head.length - 1; j >= 0; j--) {
-      dp[i]![j] = base[i] === head[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
-    }
-  }
-  const ops: DiffOp[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < base.length && j < head.length) {
-    if (base[i] === head[j]) {
-      ops.push({ kind: 'equal', line: head[j]! });
-      i++;
-      j++;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      ops.push({ kind: 'delete', line: base[i]! });
-      i++;
-    } else {
-      ops.push({ kind: 'insert', line: head[j]! });
-      j++;
-    }
-  }
-  while (i < base.length) ops.push({ kind: 'delete', line: base[i++]! });
-  while (j < head.length) ops.push({ kind: 'insert', line: head[j++]! });
-  return ops;
-}
-
-/** Myers O(ND) diff for large middles; no edit-distance cap, so it never silently degrades to a non-minimal diff. */
-function diffOpsMyers(a: string[], b: string[]): DiffOp[] | null {
-  const n = a.length;
-  const m = b.length;
-  const max = n + m;
-  const trace: Array<Map<number, number>> = [];
-  let v = new Map<number, number>([[1, 0]]);
-  let found = -1;
-  outer: for (let d = 0; d <= max; d++) {
-    trace.push(new Map(v));
-    for (let k = -d; k <= d; k += 2) {
-      let x: number;
-      if (k === -d || (k !== d && (v.get(k - 1) ?? 0) < (v.get(k + 1) ?? 0))) x = v.get(k + 1) ?? 0;
-      else x = (v.get(k - 1) ?? 0) + 1;
-      let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) {
-        x++;
-        y++;
-      }
-      v.set(k, x);
-      if (x >= n && y >= m) {
-        found = d;
-        break outer;
-      }
-    }
-  }
-  if (found < 0) return null;
-  const ops: DiffOp[] = [];
-  let x = n;
-  let y = m;
-  for (let d = found; d > 0; d--) {
-    const vPrev = trace[d]!;
-    const k = x - y;
-    const prevK = k === -d || (k !== d && (vPrev.get(k - 1) ?? 0) < (vPrev.get(k + 1) ?? 0)) ? k + 1 : k - 1;
-    const prevX = vPrev.get(prevK) ?? 0;
-    const prevY = prevX - prevK;
-    while (x > prevX && y > prevY) {
-      ops.push({ kind: 'equal', line: b[y - 1]! });
-      x--;
-      y--;
-    }
-    if (x === prevX) {
-      ops.push({ kind: 'insert', line: b[y - 1]! });
-      y--;
-    } else {
-      ops.push({ kind: 'delete', line: a[x - 1]! });
-      x--;
-    }
-  }
-  while (x > 0 && y > 0) {
-    ops.push({ kind: 'equal', line: b[y - 1]! });
-    x--;
-    y--;
-  }
-  while (x > 0) ops.push({ kind: 'delete', line: a[--x]! });
-  while (y > 0) ops.push({ kind: 'insert', line: b[--y]! });
-  return ops.reverse();
-}
-
-function diffOps(base: string[], head: string[]): DiffOp[] {
-  let start = 0;
-  while (start < base.length && start < head.length && base[start] === head[start]) start++;
-  let baseEnd = base.length;
-  let headEnd = head.length;
-  while (baseEnd > start && headEnd > start && base[baseEnd - 1] === head[headEnd - 1]) {
-    baseEnd--;
-    headEnd--;
-  }
-  const prefix: DiffOp[] = base.slice(0, start).map((line) => ({ kind: 'equal', line }));
-  const suffix: DiffOp[] = head.slice(headEnd).map((line) => ({ kind: 'equal', line }));
-  const midBase = base.slice(start, baseEnd);
-  const midHead = head.slice(start, headEnd);
-  const middle =
-    midBase.length * midHead.length <= 250_000
-      ? diffOpsDp(midBase, midHead)
-      : (diffOpsMyers(midBase, midHead) ?? diffOpsDp(midBase, midHead));
-  return [...prefix, ...middle, ...suffix];
-}
-
-/** Unified diff reconstructed from a scenario's baseFiles/headFiles (same shape as `git diff HEAD~1 HEAD` in live mode). */
+/** Unified diff reconstructed from a scenario's baseFiles/headFiles via `git diff --no-index` (exact parity with live `git diff HEAD~1 HEAD`). */
 export function buildScenarioDiffText(scenario: EvalScenario): string {
   const toMap = (files: unknown): Map<string, string> => {
     const map = new Map<string, string>();
@@ -470,28 +349,39 @@ export function buildScenarioDiffText(scenario: EvalScenario): string {
   const base = toMap(scenario.baseFiles);
   const head = toMap(scenario.headFiles);
   const paths = [...new Set([...base.keys(), ...head.keys()])].sort();
-  const chunks: string[] = [];
-  for (const filePath of paths) {
-    const baseContent = base.get(filePath);
-    const headContent = head.get(filePath);
-    if (baseContent === headContent) continue;
-    const baseLines = baseContent === undefined ? [] : splitDiffLines(baseContent);
-    const headLines = headContent === undefined ? [] : splitDiffLines(headContent);
-    const ops = diffOps(baseLines, headLines);
-    chunks.push(`diff --git a/${filePath} b/${filePath}`);
-    chunks.push(baseContent === undefined ? '--- /dev/null' : `--- a/${filePath}`);
-    chunks.push(headContent === undefined ? '+++ /dev/null' : `+++ b/${filePath}`);
-    chunks.push(
-      `@@ -${baseLines.length ? 1 : 0},${baseLines.length} +${headLines.length ? 1 : 0},${headLines.length} @@`,
-    );
-    for (const op of ops) {
-      const noNewline = op.line.endsWith(NO_NEWLINE_MARK);
-      const text = noNewline ? op.line.slice(0, -NO_NEWLINE_MARK.length) : op.line;
-      chunks.push(op.kind === 'equal' ? ` ${text}` : op.kind === 'delete' ? `-${text}` : `+${text}`);
-      if (noNewline) chunks.push('\\ No newline at end of file');
+  if (paths.length === 0) return '';
+  const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-diff-'));
+  try {
+    const chunks: string[] = [];
+    for (const filePath of paths) {
+      const baseContent = base.get(filePath);
+      const headContent = head.get(filePath);
+      if (baseContent === headContent) continue;
+      const baseFile = baseContent === undefined ? '/dev/null' : join(tempDir, 'base');
+      const headFile = headContent === undefined ? '/dev/null' : join(tempDir, 'head');
+      if (baseContent !== undefined) writeFileSync(baseFile, baseContent, 'utf8');
+      if (headContent !== undefined) writeFileSync(headFile, headContent, 'utf8');
+      const result = spawnSync(
+        'git',
+        ['diff', '--no-index', '--no-color', '--unified=3', '--', baseFile, headFile],
+        { cwd: tempDir, env: envWithoutGit(), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+      );
+      if (result.status !== 0 && result.status !== 1) {
+        throw new Error(`git diff failed for ${filePath}: ${result.stderr || result.error?.message}`);
+      }
+      if (!result.stdout) continue;
+      const lines = result.stdout.split('\n');
+      const hunkStart = lines.findIndex((line) => line.startsWith('@@ '));
+      if (hunkStart < 0) continue;
+      chunks.push(`diff --git a/${filePath} b/${filePath}`);
+      chunks.push(baseContent === undefined ? '--- /dev/null' : `--- a/${filePath}`);
+      chunks.push(headContent === undefined ? '+++ /dev/null' : `+++ b/${filePath}`);
+      chunks.push(...lines.slice(hunkStart).filter((_, idx, arr) => !(idx === arr.length - 1 && arr[idx] === '')));
     }
+    return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
   }
-  return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
 }
 
 function withScenarioDiff(scenario: EvalScenario, capture: EvalCapture): Exclude<EvalCapture, undefined> {
