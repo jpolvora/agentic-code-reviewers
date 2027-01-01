@@ -1,8 +1,10 @@
 ---
-id: null
+id: "43"
 slug: 00006-finding-origin-and-kind-counting-rules
 title: "Finding origin and kind counting rules"
-source: local
+source: github
+sourceIssue: 43
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/43
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,6 +20,8 @@ Scope: additive `origin` and `kind` fields with derived defaults, validation, sh
 Out of scope: a separate sub-threshold nit channel, non-thread summary-only posting modes, and deterministic git-blame origin classification.
 Human-owned decisions: the `important`/`minor` vocabulary, whether the minor cap defaults to unlimited (`0`), and whether escalation retains pre-existing criticals.
 
+Tracker: [GitHub issue #43](https://github.com/jpolvora/agentic-code-reviewers/issues/43). The frontmatter `id: "43"`, `sourceIssue: 43`, and `source: github` make `sdw-ship-pr` append `Closes #43` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Adapted from Claude Ship's Important / Nit / Pre-existing tags (issue #35), with one deliberate rename: this runner's Phase 1 discards true nits, so `kind: nit` would mislabel its proven `suggestion` tier. The schema therefore uses `kind: important | minor` (where `critical`/`warning` default to `important` and `suggestion` defaults to `minor`) and `origin: introduced | pre-existing` (default `introduced`). Both fields are additive so every engine stays compatible during rollout.
@@ -25,6 +29,10 @@ Adapted from Claude Ship's Important / Nit / Pre-existing tags (issue #35), with
 For external CI consumers (such as `spec-driven-workflow`), `pre-existing` and `minor` findings still post as tagged inline threads for human and external-fixer (`sdw-ship-pr` / `sdw-fixer`) visibility, carry a shared hidden HTML marker parsed by both `GithubProvider` and `AdoProvider` into `ActiveThreadInfo` and `PendingPrThread`, are excluded from round-budget counting and `--auto-fix`, and flow into `review-report.json` (`openBotThreads`, spec 00009) so consumer CI workflows can gate merges semantically instead of blocking on raw thread counts.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `ActiveThreadInfo`/`PendingPrThread` readers in `GithubProvider`/`AdoProvider`, round-state counting, and `src/orchestrator/autofix-runner.ts`.
 
 ### Steps
 

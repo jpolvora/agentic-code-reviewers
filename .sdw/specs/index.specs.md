@@ -14,12 +14,12 @@ Central repository index tracking specification lifecycle states, metadata, and 
 |---|---|---|---|---|---|---|---|---|
 | 00001 | 00001-us-30-support-opencode-2-latest-cli-res | Add OpenCode 2 engine adapter alongside OpenCode 1 | completed | high | github | 2026-12-08 | FAIL | - |
 | 00002 | 00002-port-docs-website-from-cursor-reviewer | Port documentation website from cursor-reviewer | completed | mid | local | 2026-12-13 | FAIL | - |
-| 00003 | 00003-eval-corpus-and-calibration | Eval corpus and calibration report | pending | high | local | 2027-01-01 | PASS | - |
-| 00004 | 00004-verification-pass-before-publishing | Verification pass before publishing | pending | high | local | 2027-01-01 | PASS | - |
-| 00005 | 00005-base-ref-review-md-review-policy | Base-ref REVIEW.md review policy | pending | high | local | 2027-01-01 | PASS | - |
-| 00006 | 00006-finding-origin-and-kind-counting-rules | Finding origin and kind counting rules | pending | mid | local | 2027-01-01 | PASS | - |
-| 00007 | 00007-review-level-presets-and-cost-guardrails | Review level presets and cost guardrails | pending | mid | local | 2027-01-01 | PASS | - |
-| 00008 | 00008-steward-scoped-auto-fix-outcomes | Steward-scoped auto-fix outcomes | pending | mid | local | 2027-01-01 | PASS | - |
-| 00009 | 00009-machine-readable-review-report-artifact | Machine-readable review report artifact | pending | high | local | 2027-01-01 | PASS | - |
-| 00010 | 00010-reusable-consumer-review-workflow-and-ci | Reusable consumer review workflow and CI parity | pending | high | local | 2027-01-01 | PASS | - |
-| 00011 | 00011-large-pr-diff-packing-and-ci-tool-observ | Large-PR diff packing and CI tool observability | pending | high | local | 2027-01-01 | PASS | - |
+| 00003 | 00003-eval-corpus-and-calibration | Eval corpus and calibration report | pending | high | github | 2027-01-01 | PASS | - |
+| 00004 | 00004-verification-pass-before-publishing | Verification pass before publishing | pending | high | github | 2027-01-01 | PASS | - |
+| 00005 | 00005-base-ref-review-md-review-policy | Base-ref REVIEW.md review policy | pending | high | github | 2027-01-01 | PASS | - |
+| 00006 | 00006-finding-origin-and-kind-counting-rules | Finding origin and kind counting rules | pending | mid | github | 2027-01-01 | PASS | - |
+| 00007 | 00007-review-level-presets-and-cost-guardrails | Review level presets and cost guardrails | pending | mid | github | 2027-01-01 | PASS | - |
+| 00008 | 00008-steward-scoped-auto-fix-outcomes | Steward-scoped auto-fix outcomes | pending | mid | github | 2027-01-01 | PASS | - |
+| 00009 | 00009-machine-readable-review-report-artifact | Machine-readable review report artifact | pending | high | github | 2027-01-01 | PASS | - |
+| 00010 | 00010-reusable-consumer-review-workflow-and-ci | Reusable consumer review workflow and CI parity | pending | high | github | 2027-01-01 | PASS | - |
+| 00011 | 00011-large-pr-diff-packing-and-ci-tool-observ | Large-PR diff packing and CI tool observability | pending | high | github | 2027-01-01 | PASS | - |

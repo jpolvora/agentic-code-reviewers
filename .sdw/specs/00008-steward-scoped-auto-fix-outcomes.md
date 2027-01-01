@@ -1,8 +1,10 @@
 ---
-id: null
+id: "45"
 slug: 00008-steward-scoped-auto-fix-outcomes
 title: "Steward-scoped auto-fix outcomes"
-source: local
+source: github
+sourceIssue: 45
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/45
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,11 +20,17 @@ Scope: per-thread outcome taxonomy in the auto-fix prompt contract, deterministi
 Out of scope: a hosted Steward watch loop, fixing failing CI checks or merge conflicts, base-branch merging, and label/comment control surfaces.
 Human-owned decisions: whether minor threads remain skipped by default and the exact subagent classification heuristics for `design-level`.
 
+Tracker: [GitHub issue #45](https://github.com/jpolvora/agentic-code-reviewers/issues/45). The frontmatter `id: "45"`, `sourceIssue: 45`, and `source: github` make `sdw-ship-pr` append `Closes #45` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Claude Steward's transferable lesson (issue #35) is scoping discipline rather than its hosted watch loop: act only when the cause sits inside PR-touched files, reply instead of pushing for large/design requests, and make outcomes legible. Check-fixing and base-merging would change this runner's trust profile and stay rejected. Code inspection of `src/orchestrator/autofix-runner.ts` and `src/index.ts` surfaced three required adjustments: (1) `runAutoFixFlow` receives `diffStats.allChangedFiles` from `src/index.ts` to perform deterministic `cause-outside-diff` pre-filtering; (2) when a run has zero `fixed` threads and one or more `reply-only` threads, `autofix-runner.ts` posts replies and the summary directly instead of returning early (while mixed runs still gate replies behind commit, build, resolve, and push); and (3) because `reply-only` threads stay open, replies carry a hidden `<!-- auto-fix-reply-only -->` marker parsed into `ActiveThreadInfo` on both providers so subsequent runs skip already-replied threads (`already-replied`) unless a newer non-bot comment arrived.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `src/orchestrator/autofix-runner.ts` (`runAutoFixFlow`), `src/index.ts` (`diffStats.allChangedFiles` wiring), and the provider thread-reply capabilities.
 
 ### Steps
 

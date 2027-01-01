@@ -1,8 +1,10 @@
 ---
-id: null
+id: "46"
 slug: 00009-machine-readable-review-report-artifact
 title: "Machine-readable review report artifact"
-source: local
+source: github
+sourceIssue: 46
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/46
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,11 +20,17 @@ Scope: report builder from post-posting run state (`newFindings` + `openBotThrea
 Out of scope: approval seats or policy evaluation inside the runner, changing runner exit codes, and free-text prose inside the JSON payload.
 Human-owned decisions: whether report output stays strictly opt-in and the exact verdict vocabulary.
 
+Tracker: [GitHub issue #46](https://github.com/jpolvora/agentic-code-reviewers/issues/46). The frontmatter `id: "46"`, `sourceIssue: 46`, and `source: github` make `sdw-ship-pr` append `Closes #46` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Claude Approvals lives in the consumer/GitHub layer (issue #35): the reviewer emits structured facts and the consumer decides what blocks. Elevating this spec to `high` priority directly serves external consumers like `spec-driven-workflow` and pairs with spec 00006 (`origin`/`kind`) and spec 00010 (`review-remote.yml`). Crucially, schema v1 separates `newFindings` (posted in this run) from `openBotThreads` (all bot threads still open on the PR after posting/resolution, carrying `origin`/`kind`/`severity` parsed from thread markers) alongside precomputed `counts` (including `openIntroducedImportant`). Without `openBotThreads`, a Round 2 run with zero new findings and one still-open Round 1 bug would falsely pass a consumer `jq` gate. The report carries metadata only (zero comment, analysis, or suggestedFix prose), keeping CI artifact uploads safe, and runner exit codes remain unchanged (`0` on completed runs).
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: post-posting run state in `src/index.ts`/`src/ado/post-comments.ts`, round-state thread readers, and consumer GraphQL gating in `spec-driven-workflow`.
 
 ### Steps
 

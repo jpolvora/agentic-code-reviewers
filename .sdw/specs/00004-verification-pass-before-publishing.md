@@ -1,8 +1,10 @@
 ---
-id: null
+id: "41"
 slug: 00004-verification-pass-before-publishing
 title: "Verification pass before publishing"
-source: local
+source: github
+sourceIssue: 41
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/41
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,6 +20,8 @@ Scope: one verification pass over net-new publishable findings in sequential and
 Out of scope: downgrading severity, changing prompts of the investigating agent, verifier-specific model selection, and making verification the default.
 Human-owned decisions: the exact v1 drop reason-code taxonomy, and the eval threshold (spec 00003) that would justify enabling verification by default.
 
+Tracker: [GitHub issue #41](https://github.com/jpolvora/agentic-code-reviewers/issues/41). The frontmatter `id: "41"`, `sourceIssue: 41`, and `source: github` make `sdw-ship-pr` append `Closes #41` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 This replaces the narrow meta-reviewer cleanly instead of keeping legacy parallel-only scaffolding (per the repository's No-Legacy policy): `runMetaReviewer` only runs after parallel chunks, receives a 30 KB diff excerpt in Portuguese with no evidence files, and `runParallelReview` unconditionally merges original `critical` findings back so it cannot drop a false-positive critical (`src/orchestrator/parallel-runner.ts`). The verification pass is mode-independent, runs only on **net-new** findings after deduplication against `existingKeys` and round escalation (avoiding wasted tokens on already-posted or suppressed findings), short-circuits with zero engine calls when no candidates remain, re-reads cited `file:line` and bounded `impactPaths` with read-only sandbox tools available, returns `confirm | drop` verdicts keyed by candidate index, aggregates verifier tokens/wall time into run totals, and fails open — a broken verifier keeps all candidates and marks them unverified rather than silently losing a real critical.
@@ -25,6 +29,10 @@ This replaces the narrow meta-reviewer cleanly instead of keeping legacy paralle
 Borrowed from Claude Ship Code Review (issue #35): finder → independent verification against code → dedupe/rank → post.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `src/orchestrator/parallel-runner.ts` (`runMetaReviewer`, `runParallelReview`, `existingKeys` dedupe) and the Claude Ship finder/verifier pattern from issue #35.
 
 ### Steps
 

@@ -1,8 +1,10 @@
 ---
-id: null
+id: "44"
 slug: 00007-review-level-presets-and-cost-guardrails
 title: "Review level presets and cost guardrails"
-source: local
+source: github
+sourceIssue: 44
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/44
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,11 +20,17 @@ Scope: preset resolution onto existing knobs with per-knob explicit overrides, w
 Out of scope: opaque model/variant selection, runner-side draft/fork filtering, and mid-turn cancellation inside a single session.
 Human-owned decisions: exact quick/deep preset numeric thresholds and whether the token budget stays `0` (off) by default.
 
+Tracker: [GitHub issue #44](https://github.com/jpolvora/agentic-code-reviewers/issues/44). The frontmatter `id: "44"`, `sourceIssue: 44`, and `source: github` make `sdw-ship-pr` append `Closes #44` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Claude Ship exposes Quick / Standard / Deep per repo (issue #35); the borrowable part is the preset surface, not hidden model routing. Standard must reproduce today's defaults (`scoreMin` 6, `maxRounds` 10, `timeoutMs` 600000, `diffMaxBytes` 100000) so existing consumers see identical behaviour. Code inspection and live CI logs from `jpolvora/spec-driven-workflow` PR #579 revealed three prerequisites for presets and guardrails to work reliably: (1) `timeoutMs` does not exist on `ReviewerConfig` today — `cursor-sdk`, `opencode`, and `opencode-v2` each read `env.timeoutMs()` directly, so `loadConfig` must own `timeoutMs` and all three engines must consume `config.timeoutMs`; (2) `resolveOpencodeV2AssistantTurn` (`src/engine/opencode-v2/session.ts`) reads `assistant.tokens` from only the single final assistant message in `session.context`, throwing away all preceding tool-call turns (causing a 40m 47-file PR #579 run to report `2,099` total tokens); and (3) `runParallelReview` launches all chunks simultaneously via `Promise.all`, so enforcing a between-chunk token budget (`MAX_TOKENS_PER_RUN > 0`) requires executing chunks sequentially when a budget is configured while preserving concurrent `Promise.all` when the budget is `0`.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `src/config.ts`/`src/env.ts` intensity knobs (`scoreMin`, `timeoutMs`, `maxRounds`, `diffMaxBytes`), `src/engine/opencode-v2/session.ts` (`resolveOpencodeV2AssistantTurn`), and `src/orchestrator/parallel-runner.ts` (`runParallelReview`).
 
 ### Steps
 

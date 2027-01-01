@@ -1,8 +1,10 @@
 ---
-id: null
+id: "40"
 slug: 00003-eval-corpus-and-calibration
 title: "Eval corpus and calibration report"
-source: local
+source: github
+sourceIssue: 40
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/40
 type: feature
 status: awaiting-approval
 specDate: 2027-01-01
@@ -17,13 +19,19 @@ Scope: a versioned multi-stack fixture manifest, an offline post-gate scorer for
 Out of scope: merge gating, hosted dashboards, and replacing the existing seed test.
 Human-owned decisions: live eval cadence and exact v1 scenario count.
 
+Tracker: [GitHub issue #40](https://github.com/jpolvora/agentic-code-reviewers/issues/40). The frontmatter `id: "40"`, `sourceIssue: 40`, and `source: github` make `sdw-ship-pr` append `Closes #40` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Build on the scoring concepts of `src/seed/evaluate-response.ts` while fixing two structural limits of the seed harness: (1) live eval runs normal review mode inside disposable temporary git repositories containing only a base commit and PR-head commit (avoiding `--seed-test` and excluding `SEED-ISSUES.md` / `expected-scenarios.json` from the reviewed workspace); and (2) offline scoring passes captured outputs through the actual deterministic publication gate (`parseCodeReviewResponse` + `safeOutputs`) so calibration measures what the runner genuinely posts.
 
-Source analysis: GitHub issue #35 (`Borrow Claude Ship patterns`), P3 eval-corpus item. Tracker: https://github.com/jpolvora/agentic-code-reviewers/issues/35 — this batch of specs is authored as local specs referencing that issue; none of them closes it individually.
+Source analysis: GitHub issue #35 (`Borrow Claude Ship patterns`), P3 eval-corpus item. Tracker: https://github.com/jpolvora/agentic-code-reviewers/issues/35 — this spec's 1:1 tracker is issue #40 (see Tracker above); umbrella #35 is not closed by it.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `src/seed/evaluate-response.ts`, the `src/agent/prompt.ts` seed-test section, `src/parser/review-response.ts`, `src/ado/post-comments.ts`, and `src/ado/safe-outputs.ts`.
 
 ### Steps
 

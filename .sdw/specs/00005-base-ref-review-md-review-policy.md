@@ -1,8 +1,10 @@
 ---
-id: null
+id: "42"
 slug: 00005-base-ref-review-md-review-policy
 title: "Base-ref REVIEW.md review policy"
-source: local
+source: github
+sourceIssue: 42
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/42
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,11 +20,17 @@ Scope: base-ref file loading from `gitContext.targetRef` for `REVIEW.md` and rep
 Out of scope: per-directory policy files, prose-to-AST rule compilers, and base-ref pinning for `AGENTS.md`/`.cursor/rules`.
 Human-owned decisions: the character cap (default 20,000) and whether an unresolvable base ref warns or blocks.
 
+Tracker: [GitHub issue #42](https://github.com/jpolvora/agentic-code-reviewers/issues/42). The frontmatter `id: "42"`, `sourceIssue: 42`, and `source: github` make `sdw-ship-pr` append `Closes #42` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Claude Ship reads `REVIEW.md` from the base/default branch rather than from PR head changes (issue #35). Real external consumers such as `jpolvora/spec-driven-workflow` already maintain a repo policy file (`.github/agentic-code-reviewers-prompt.md`) passed via `--stack Custom --custom-prompt`. Securing only `REVIEW.md` while leaving repo-local `--custom-prompt` reading from the working tree (`src/config.ts`) would leave an identical prompt-injection hole for existing consumers. Furthermore, loading must happen **after** `prepareLocalReviewWorkspace` (`src/git/diff.ts`) using `gitContext.targetRef` (which resolves `origin/<target>` in CI detached-HEAD checkouts and the local branch locally), and policy-change detection must inspect `diffStats.allChangedFiles` (pre-filter) because `BASE_EXCLUDE` excludes `*.md` and `.cursor/rules/**` is outside default includes. Finally, allowing `--stack none` (or `Custom` satisfied by base-ref `REVIEW.md`) lets non-ABP/Angular consumers adopt `REVIEW.md` cleanly without falling back to `ABP/Angular` or losing `--include-patterns`.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `src/config.ts` repo-local `--custom-prompt` loading, `src/git/diff.ts` (`prepareLocalReviewWorkspace`, `gitContext.targetRef`), and `src/agent/prompt.ts` harness-file loading.
 
 ### Steps
 

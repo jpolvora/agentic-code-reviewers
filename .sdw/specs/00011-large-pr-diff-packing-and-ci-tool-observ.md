@@ -1,8 +1,10 @@
 ---
-id: null
+id: "48"
 slug: 00011-large-pr-diff-packing-and-ci-tool-observ
 title: "Large-PR diff packing and CI tool observability"
-source: local
+source: github
+sourceIssue: 48
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/48
 type: feature
 status: awaiting-approval
 specDate: 2027-01-01
@@ -17,6 +19,8 @@ Scope: priority-ordered skip-oversized diff packing in `src/git/diff-prompt.ts`,
 Out of scope: incremental commit-delta review state across pushes, changing `MAX_DIFF_PROMPT_BYTES` defaults, and modifying OpenCode v1 or Cursor SDK stream adapters.
 Human-owned decisions: the exact 3-tier file priority ranking (production/config → tests → markdown/specs/docs) and the maximum target-summary length in tool logs.
 
+Tracker: [GitHub issue #48](https://github.com/jpolvora/agentic-code-reviewers/issues/48). The frontmatter `id: "48"`, `sourceIssue: 48`, and `source: github` make `sdw-ship-pr` append `Closes #48` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Inspecting real CI run logs from `jpolvora/spec-driven-workflow` PR #579 (`53072170919`, `53090231086`, `53093948464`, `53098098042`) exposed three root causes in the runner itself:
@@ -25,6 +29,10 @@ Inspecting real CI run logs from `jpolvora/spec-driven-workflow` PR #579 (`53072
 3. `mapOpencodeV2Event` (`src/engine/opencode-v2/event-stream.ts`) formats tool events solely as `called — <callID>` without surfacing the tool name or a sanitized path/query summary when present in `event.data`.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `src/git/diff-prompt.ts` (`buildDiffPromptSection`), `src/agent/log-prompt.ts` (`logAgentPromptBeforeSend`), `src/engine/opencode-v2/event-stream.ts` (`mapOpencodeV2Event`), and live CI run logs from `spec-driven-workflow` PR #579.
 
 ### Steps
 

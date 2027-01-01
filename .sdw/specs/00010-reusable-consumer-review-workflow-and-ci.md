@@ -1,8 +1,10 @@
 ---
-id: null
+id: "47"
 slug: 00010-reusable-consumer-review-workflow-and-ci
 title: "Reusable consumer review workflow and CI parity"
-source: local
+source: github
+sourceIssue: 47
+sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/47
 type: feature
 status: draft
 specDate: 2027-01-01
@@ -18,11 +20,17 @@ Scope: updating `.github/workflows/review-remote.yml`, `.github/workflows/releas
 Out of scope: changing runner CLI internals (owned by specs 00004–00009), auto-fix reusable workflows, and Azure DevOps YAML templates.
 Human-owned decisions: whether `skip_on_missing_secrets` defaults to `false` (fail fast) or `true` (fork-friendly skip), and whether `review-remote.yml` writes a report by default or only when `report_path` / `upload_report_artifact` is requested.
 
+Tracker: [GitHub issue #47](https://github.com/jpolvora/agentic-code-reviewers/issues/47). The frontmatter `id: "47"`, `sourceIssue: 47`, and `source: github` make `sdw-ship-pr` append `Closes #47` to the delivery pull request body, so GitHub closes this issue automatically when the delivery PR merges.
+
 ### Design Intent
 
 Inspecting `jpolvora/spec-driven-workflow/.github/workflows/agentic-code-review.yml` showed why real consumers bypass `review-remote.yml` today: (1) `review-remote.yml` only validates and passes `OPENCODE_API_KEY` when `inputs.engine == 'opencode'`, breaking `opencode-v2` silently; (2) `.github/workflows/release.yml` deploys `dist/`, `skills/`, `package.json`, and `run.sh` to `release` without copying `.github/workflows/review-remote.yml` (and skips verifying `dist/engine/opencode-v2/engine.js`), even though docs tell consumers to reference `@release`; (3) consumers need `variant`, `stack`, `custom_prompt`, `include_patterns`, `extra_exclude_patterns`, `max_rounds`, `timeout_ms`, `verbose`, `runner_sha256`, fork-safe secret handling, and `workflow_dispatch` PR branch lookup (`gh pr view`); and (4) consumers need clean job outputs (`verdict`, `open_bot_threads`, `open_introduced_important`, `report_path`) driven by spec 00009's `review-report.json` so they can replace brittle GraphQL queries with a 5-line gate. To stay decoupled from delivery order of specs 00004–00009, optional new inputs are forwarded to `run.sh` / env only when non-empty.
 
 ## Implementation Plan
+
+### Prior Work Sweep
+
+- Reviewed existing workspace implementations and tracker references prior to specification formulation: `.github/workflows/review-remote.yml`, `.github/workflows/release.yml`, `run.sh`, and `examples/consumer-github-workflow.yml`, alongside the consumer wrapper workflow in `spec-driven-workflow`.
 
 ### Steps
 
