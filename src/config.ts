@@ -21,6 +21,10 @@ import {
   DEFAULT_MAX_COMMENT_CHARS,
 } from './ado/safe-outputs.js';
 import { ProjectValidationError, resolveProject } from './project.js';
+import {
+  REVIEW_POLICY_REF_MODES,
+  type ReviewPolicyRefMode,
+} from './project/review-policy.js';
 
 export interface StackConfig {
   name: string;
@@ -217,6 +221,10 @@ export interface ReviewerConfig {
   stackPromptPath: string | null;
   stackSource: 'cli' | 'env' | 'detected' | 'fallback';
   customPromptContent?: string;
+  /** Repo-relative POSIX path when `--custom-prompt` names a repo-local file (undefined for inline strings). */
+  customPromptPath?: string;
+  /** Ref mode for `REVIEW.md` / repo-local `--custom-prompt` loading (`base` default when unset). */
+  reviewPolicyRef?: ReviewPolicyRefMode;
 
   /** Safe Outputs gate — deterministic post-LLM validation. */
   safeOutputs: boolean;
@@ -285,6 +293,7 @@ export interface CliArgs {
   gh?: boolean;
   stack?: string;
   customPrompt?: string;
+  reviewPolicyRef?: string;
   includePatterns?: string;
   scoreMin?: number;
   diffMaxBytes?: number;
@@ -409,6 +418,22 @@ function resolveReviewLevel(raw: string | undefined): ReviewLevel | undefined {
   return normalized;
 }
 
+/** Resolve e valida o modo de ref da policy; default `base`, CLI sobre env. */
+function resolveReviewPolicyRef(cli: CliArgs): ReviewPolicyRefMode {
+  const raw = cli.reviewPolicyRef ?? env.reviewPolicyRef();
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed || isUnexpandedPipelineMacro(trimmed)) {
+    return 'base';
+  }
+  const normalized = trimmed.toLowerCase() as ReviewPolicyRefMode;
+  if (!(REVIEW_POLICY_REF_MODES as readonly string[]).includes(normalized)) {
+    throw new Error(
+      `Invalid review policy ref "${trimmed}": expected one of base, head, none.`,
+    );
+  }
+  return normalized;
+}
+
 function parseCsvPatterns(value: string | undefined): string[] {
   if (!value?.trim()) return [];
   return value
@@ -498,6 +523,10 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg.startsWith('--review-level=')) {
       args.reviewLevel = arg.slice(15);
+      continue;
+    }
+    if (arg.startsWith('--review-policy-ref=')) {
+      args.reviewPolicyRef = arg.slice(20);
       continue;
     }
     if (arg.startsWith('--timeout-ms=')) {
@@ -617,6 +646,10 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case '--review-level':
         args.reviewLevel = next;
+        i++;
+        break;
+      case '--review-policy-ref':
+        args.reviewPolicyRef = next;
         i++;
         break;
       case '--timeout-ms':
@@ -756,6 +789,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
 
   // Fail fast on an unknown level before any workspace preparation.
   const reviewLevel = resolveReviewLevel(cli.reviewLevel) ?? resolveReviewLevel(env.reviewLevel());
+  const reviewPolicyRef = resolveReviewPolicyRef(cli);
   const preset = reviewLevel ? REVIEW_LEVEL_PRESETS[reviewLevel] : undefined;
 
   const moduleUrl = import.meta.url;
@@ -872,6 +906,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
 
   let stackConfig = getStackConfig(stackName);
   let customPromptContent: string | undefined;
+  let customPromptPath: string | undefined;
   const rawCustomPrompt = cli.customPrompt ?? env.customPrompt()?.trim() ?? '';
   const customPromptVal = rawCustomPrompt && !isUnexpandedPipelineMacro(rawCustomPrompt) ? rawCustomPrompt : '';
 
@@ -896,7 +931,9 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
             `--custom-prompt / ${ENV.CUSTOM_PROMPT} só é permitido com --stack=Custom.`,
           );
         }
-        customPromptContent = resolveCustomPromptContent(customPromptVal, repoRoot);
+        const resolvedCustomPrompt = resolveCustomPromptContent(customPromptVal, repoRoot);
+        customPromptContent = resolvedCustomPrompt.content;
+        customPromptPath = resolvedCustomPrompt.relativePath;
         if (!customPromptContent?.trim()) {
           throw new Error(
             'A stack "Custom" requer prompt customizado com conteúdo não vazio.',
@@ -919,6 +956,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     stackName = stackConfig.name;
     stackSource = detected ? 'detected' : 'fallback';
     customPromptContent = undefined; // descarta o prompt customizado com problema
+    customPromptPath = undefined;
     includePatternsResetByFallback = Boolean(includePatternsVal);
 
     console.warn('\x1b[33m%s\x1b[0m', `\n⚠️  [agentic-code-reviewers] AVISO DE CONFIGURAÇÃO DE STACK/PROMPT:`);
@@ -1035,6 +1073,8 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     stackPromptPath,
     stackSource,
     customPromptContent,
+    customPromptPath,
+    reviewPolicyRef,
     safeOutputs: parseBool(env.safeOutputs(), true),
     requireDiffLine: parseBool(env.requireDiffLine(), true),
     maxCommentChars: parseNonNegativeInt(env.maxCommentChars(), DEFAULT_MAX_COMMENT_CHARS) || DEFAULT_MAX_COMMENT_CHARS,
@@ -1081,6 +1121,7 @@ Opções:
   --ado / --gh           Define a estratégia de execução/plataforma (Azure DevOps ou GitHub)
   --stack NAME           Stack tecnológica para o review (ABP/Angular, PHP/Laravel, Next.js/React, TypeScript, Custom. Default: ABP/Angular)
   --custom-prompt VAL    Caminho do arquivo ou string de prompt quando a stack é Custom (requerido para --stack=Custom)
+  --review-policy-ref M  Modo de leitura de REVIEW.md/--custom-prompt repo-local: base (default), head ou none
   --include-patterns VAL Lista separada por vírgulas de padrões glob de inclusão (sobrescreve o default da stack)
   --score-min N          Score mínimo (inclusive) para publicar issue como thread (default: 6)
   --diff-max-bytes BYTES Limite de bytes do diff embutido no prompt do reviewer (default: 100000)
@@ -1123,14 +1164,17 @@ function assertPathInsideRepo(resolvedPath: string, repoRoot: string): void {
   }
 }
 
-function resolveCustomPromptContent(customPromptVal: string, repoRoot: string): string {
+function resolveCustomPromptContent(
+  customPromptVal: string,
+  repoRoot: string,
+): { content: string; relativePath?: string } {
   const trimmed = customPromptVal.trim();
   if (!trimmed) {
-    return '';
+    return { content: '' };
   }
 
   if (trimmed.includes('\n') || trimmed.includes('\r')) {
-    return trimmed;
+    return { content: trimmed };
   }
 
   const p = resolve(repoRoot, trimmed);
@@ -1139,7 +1183,10 @@ function resolveCustomPromptContent(customPromptVal: string, repoRoot: string): 
     const canonicalRepoRoot = realpathSync(repoRoot);
     assertPathInsideRepo(canonicalPath, canonicalRepoRoot);
     try {
-      return readFileSync(canonicalPath, 'utf8');
+      return {
+        content: readFileSync(canonicalPath, 'utf8'),
+        relativePath: relative(canonicalRepoRoot, canonicalPath).replace(/\\/g, '/'),
+      };
     } catch (err: any) {
       throw new Error(`Erro ao ler o arquivo de prompt customizado em "${p}": ${err.message}`);
     }
@@ -1161,5 +1208,5 @@ function resolveCustomPromptContent(customPromptVal: string, repoRoot: string): 
     throw new Error(`Arquivo de prompt customizado não encontrado: "${trimmed}"`);
   }
 
-  return trimmed;
+  return { content: trimmed };
 }

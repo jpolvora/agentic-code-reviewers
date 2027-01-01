@@ -31,6 +31,11 @@ import {
 import { createLogger, type Logger } from './logger.js';
 import { parseAgentReviewOutput } from './parser/review-response.js';
 import { buildRulesMap } from './project/rules-map.js';
+import {
+  findChangedPolicyFiles,
+  loadBaseRefFile,
+  loadReviewPolicy,
+} from './project/review-policy.js';
 import { formatCommentForPosting } from './ado/format-thread.js';
 import { getProvider } from './provider/index.js';
 import {
@@ -143,6 +148,43 @@ async function main(): Promise<void> {
   logDiffFileSummaries(logger, 'Arquivos elegíveis (pós-filtro)', diffFileSummaries);
   logger.info(`${diffStats.fileCount} arquivo(s) elegível(is) no diff.`);
 
+  // Base-ref review policy: loaded only after gitContext.targetRef is resolved,
+  // and policy-change detection reads the pre-filter allChangedFiles (INV1).
+  const reviewPolicy = await loadReviewPolicy(
+    config.repoRoot,
+    gitContext.targetRef,
+    config.reviewPolicyRef ?? 'base',
+  );
+  if (reviewPolicy.warning) {
+    logger.warn(reviewPolicy.warning);
+  }
+  if (reviewPolicy.present) {
+    logger.info(
+      `Review policy: REVIEW.md from ${reviewPolicy.sourceRef} (sha256:${reviewPolicy.sha256.slice(0, 12)})`,
+    );
+  } else {
+    logger.info('Review policy: none');
+  }
+  for (const changedPolicyFile of findChangedPolicyFiles(diffStats.allChangedFiles, config.customPromptPath)) {
+    logger.warn(
+      `⚠ WARNING: review policy file changed in PR (pre-filter diff): ${changedPolicyFile} — ` +
+        `reviewing under the base-ref policy; the PR-head copy is ignored.`,
+    );
+  }
+  if (config.reviewPolicyRef === 'base' && config.customPromptPath) {
+    const customPolicy = await loadBaseRefFile(
+      config.repoRoot,
+      gitContext.targetRef,
+      config.customPromptPath,
+      'base',
+    );
+    if (customPolicy.warning && !reviewPolicy.warning) {
+      logger.warn(customPolicy.warning);
+    }
+    // Never fall back to the PR-head working-tree copy in base mode.
+    config.customPromptContent = customPolicy.present ? customPolicy.content : undefined;
+  }
+
   const diffSection = buildDiffPromptSection(
     config.repoRoot,
     gitContext.diffRange,
@@ -228,6 +270,7 @@ async function main(): Promise<void> {
       diffSection,
       diffStats,
       gitContext,
+      reviewPolicyContext: reviewPolicy,
     }, engine, logger, {
       commitMessage: config.generateCommitMessage,
       prDescription: config.generatePrDescription,
@@ -250,6 +293,7 @@ async function main(): Promise<void> {
     diffSection,
     diffStats,
     gitContext,
+    reviewPolicyContext: reviewPolicy,
   };
   // Default runs (parallelChunks <= 1) take the single-session branch below
   // and never reach runParallelReview's preflight warning, so emit it here.

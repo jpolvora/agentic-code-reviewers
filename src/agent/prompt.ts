@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import type { ReviewerConfig } from '../config.js';
 import type { DiffPromptSection } from '../git/diff-prompt.js';
 import type { LocalReviewGitContext } from '../git/diff.js';
+import type { LoadedReviewPolicy } from '../project/review-policy.js';
 import { loadPromptModuleContents, selectPromptModuleIds } from './prompt-modules.js';
 import {
   buildMcpPromptSection,
@@ -17,6 +18,8 @@ export interface PromptContext {
   diffSection: DiffPromptSection;
   diffStats: { fileCount: number; files: string[] };
   gitContext: LocalReviewGitContext;
+  /** Base-ref `REVIEW.md` policy loaded by the caller; absent/empty in `head`/`none` or legacy runs. */
+  reviewPolicyContext?: LoadedReviewPolicy;
   /** When set (e.g. parallel chunks), skips per-chunk MCP prefetch in buildAgentPrompt. */
   mcpObservations?: McpObservation[];
 }
@@ -39,6 +42,24 @@ function buildSkillSection(skillContent: string): string[] {
     '',
     skillContent,
   ];
+}
+
+function buildReviewPolicySection(policy: LoadedReviewPolicy): string[] {
+  if (!policy.present || !policy.content) {
+    return [];
+  }
+  const lines = [
+    '---',
+    '',
+    `## Review Policy (REVIEW.md from \`${policy.sourceRef}\`)`,
+    '',
+    policy.content,
+  ];
+  if (policy.truncated && !/truncat/i.test(policy.content)) {
+    lines.push('', '[truncated: review policy content was truncated]');
+  }
+  lines.push('');
+  return lines;
 }
 
 function buildDiffSection(diffSection: DiffPromptSection): string[] {
@@ -259,6 +280,10 @@ export function buildAgentPrompt(config: ReviewerConfig, context: PromptContext)
       stackPromptContent,
       '',
     );
+  }
+
+  if (context.reviewPolicyContext) {
+    sections.push(...buildReviewPolicySection(context.reviewPolicyContext));
   }
 
   const moduleIds = selectPromptModuleIds(context.diffStats.files, config.promptModules ?? []);
