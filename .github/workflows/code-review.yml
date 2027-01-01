@@ -57,8 +57,6 @@ jobs:
       max-parallel: ${{ (github.event.inputs.execution_mode || vars.AGENTIC_CODE_REVIEWERS_EXECUTION_MODE || 'parallel') == 'sequential' && 1 || 10 }}
       matrix:
         include:
-          - engine: cursor-sdk
-            model: composer-2.5
           - engine: opencode-v2
             model: opencode-go/deepseek-v4-flash
 
@@ -77,8 +75,7 @@ jobs:
 
       - run: npm ci
 
-      - if: matrix.engine == 'cursor-sdk'
-        run: npm run typecheck
+      - run: npm run typecheck
 
       - name: Validate engine secret
         env:
