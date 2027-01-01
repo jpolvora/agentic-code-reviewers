@@ -542,6 +542,53 @@ function assembleOutcomes(
   );
 }
 
+/**
+ * Posts drafted replies for `reply-only` outcomes (spec 00008 AC4/AC5),
+ * tagged with `AUTO_FIX_REPLY_ONLY_MARKER` and leaving threads unresolved.
+ * Failures surface as warnings only — they never fail a completed push.
+ * Callers must invoke this only after commit/build/resolve/push succeed on
+ * mixed runs (AC6), or directly when no thread was fixed.
+ */
+async function postReplyOnlyOutcomes(
+  config: ReviewerConfig,
+  provider: PlatformProvider,
+  activeThreads: ActiveThreadInfo[],
+  outcomeByThreadId: Map<string, ThreadOutcomeRecord>,
+  logger: Logger,
+): Promise<void> {
+  const replyOutcomes = [...outcomeByThreadId.values()].filter(
+    (outcome) => outcome.outcome === 'reply-only' && outcome.replyBody,
+  );
+  for (const outcome of replyOutcomes) {
+    const thread = activeThreads.find((t) => String(t.threadId) === outcome.threadId);
+    if (!thread) continue;
+    if (config.dryRun) {
+      logger.info(`[dry-run] Reply-only comment would be posted on thread ${outcome.threadId}.`);
+      continue;
+    }
+    const markedBody = outcome.replyBody!.includes(AUTO_FIX_REPLY_ONLY_MARKER)
+      ? outcome.replyBody!
+      : `${AUTO_FIX_REPLY_ONLY_MARKER}\n\n${outcome.replyBody}`;
+    try {
+      const posted = await provider.replyToThread?.(
+        config.botTag,
+        thread,
+        markedBody,
+        (msg) => logger.info(msg),
+      );
+      if (!posted) {
+        logger.warn(
+          `Reply-only comment failed for thread ${outcome.threadId} — warning only; the completed push is not failed.`,
+        );
+      }
+    } catch (err: any) {
+      logger.warn(
+        `Reply-only comment failed for thread ${outcome.threadId}: ${err instanceof Error ? err.message : String(err)} — warning only; the completed push is not failed.`,
+      );
+    }
+  }
+}
+
 function accumulateEngineMetrics(target: Record<string, number>, source: Record<string, number> | undefined): void {
   for (const [key, value] of Object.entries(source ?? {})) {
     target[key] = (target[key] ?? 0) + (value ?? 0);
@@ -755,7 +802,19 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
   }
 
   if (resolvedItems.length === 0) {
-    logger.info('Nenhuma correção foi aplicada com sucesso.');
+    const hasReplyOnly = [...outcomeByThreadId.values()].some(
+      (outcome) => outcome.outcome === 'reply-only',
+    );
+    if (!hasReplyOnly) {
+      logger.info('Nenhuma correção foi aplicada com sucesso.');
+      return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
+    }
+    // Reply-only run without fixes (spec 00008): no commit, build, resolution,
+    // or push — post the drafted replies and the summary directly.
+    logger.info('Sem correções aplicadas; publicando respostas reply-only diretamente.');
+    await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
+    const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles);
+    await postAutoFixSummary(config, reviewContext, provider, summary, logger);
     return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
   }
 
@@ -819,6 +878,10 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
       'Gate cooperativo: push falhou após resolução de threads — PR e remoto podem estar inconsistentes.',
     );
   }
+
+  // Reply-only replies post strictly after a successful push (spec 00008 AC6):
+  // build/push failures above throw before any reply is posted.
+  await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
 
   const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles);
   await postAutoFixSummary(config, reviewContext, provider, summary, logger);

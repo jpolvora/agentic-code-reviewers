@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import type { ReviewerConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { formatCommentForPosting } from '../ado/format-thread.js';
-import { getReviewSummaryFromComment, getThreadDescription } from '../ado/review-context.js';
+import { getReviewSummaryFromComment, getThreadDescription, hasAutoFixReplyOnlyComment } from '../ado/review-context.js';
 import {
   filterValidResolvedItems,
   isActiveOrPendingStatus,
@@ -22,6 +22,7 @@ import { canonicalFilePath, reviewDedupKey } from '../ado/utils.js';
 import { BOT_TAG_PREFIX, extractAgenticBotTagLine, isAgenticReviewerComment, stripAgenticBotTags } from '../bot-tag.js';
 
 import {
+  AUTO_FIX_REPLY_ONLY_MARKER,
   commentBodyHasResolutionReply,
   OUT_OF_DIFF_FALLBACK_MARKER,
   parseFindingMetaMarker,
@@ -152,6 +153,10 @@ export class GithubProvider implements PlatformProvider {
             description: getThreadDescription(rawContent, botTag),
             botCommentId: firstComment.databaseId,
             hasResolutionReply,
+            hasAutoFixReplyOnly: hasAutoFixReplyOnlyComment(
+              comments.map((c) => ({ content: c.body })),
+              botTag,
+            ),
             origin: meta?.origin ?? 'introduced',
             kind: meta?.kind ?? 'important',
             severity: meta?.severity,
@@ -409,6 +414,32 @@ These issues were reported in a previous round and already resolved/closed. Do *
     }
 
     return resolvedCount;
+  }
+
+  async replyToThread(
+    botTag: string,
+    thread: ActiveThreadInfo,
+    replyBody: string,
+    log: (msg: string) => void,
+  ): Promise<boolean> {
+    const inReplyTo = Number(thread.botCommentId);
+    if (!Number.isFinite(inReplyTo)) {
+      log(`Error: reply-only comment skipped for thread ${thread.threadId} without a valid bot comment id.`);
+      return false;
+    }
+    const markedBody = replyBody.includes(AUTO_FIX_REPLY_ONLY_MARKER)
+      ? replyBody
+      : `${AUTO_FIX_REPLY_ONLY_MARKER}\n\n${replyBody}`;
+    const content = [botTag, '', markedBody].join('\n');
+    try {
+      const replyPath = `/repos/${this.config.organization}/${this.config.repositoryName}/pulls/${this.config.pullRequestId}/comments`;
+      await this.client.restPost(replyPath, { body: content, in_reply_to: inReplyTo });
+      log(`Posted reply-only comment on thread ${thread.threadId} (thread left unresolved).`);
+      return true;
+    } catch (error) {
+      log(`Error: failed to post reply-only comment on thread ${thread.threadId}: ${String(error)}`);
+      return false;
+    }
   }
 
   private async resolveGithubThread(threadId: string): Promise<void> {

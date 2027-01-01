@@ -1,6 +1,7 @@
 import { AdoClient } from './client.js';
 import { canonicalFilePath, normalizeFilePath, stripHtml } from './utils.js';
 import {
+  AUTO_FIX_REPLY_ONLY_MARKER,
   commentBodyHasResolutionReply,
   parseFindingMetaMarker,
   RESOLUTION_MARKER,
@@ -39,6 +40,32 @@ export function getThreadDescription(content: string, botTag: string): string {
   let description = content.replace(/<details>[\s\S]*?<\/details>/gi, '');
   description = stripAgenticBotTags(description);
   return description;
+}
+
+/**
+ * True when the thread carries a bot reply-only reply (spec 00008) with no
+ * newer non-bot comment after it; a newer human comment re-enables evaluation.
+ */
+export function hasAutoFixReplyOnlyComment(
+  comments: ReadonlyArray<{ content: string; isDeleted?: boolean }>,
+  botTag: string,
+): boolean {
+  const isBotComment = (content: string): boolean =>
+    isAgenticReviewerComment(content) || (Boolean(botTag) && content.includes(botTag));
+  let markerIndex = -1;
+  comments.forEach((comment, index) => {
+    if (
+      !comment.isDeleted &&
+      comment.content?.includes(AUTO_FIX_REPLY_ONLY_MARKER) &&
+      isBotComment(comment.content)
+    ) {
+      markerIndex = index;
+    }
+  });
+  if (markerIndex < 0) return false;
+  return !comments
+    .slice(markerIndex + 1)
+    .some((comment) => !comment.isDeleted && Boolean(comment.content) && !isBotComment(comment.content));
 }
 
 function getFirstVisibleComment(thread: AdoThread) {
@@ -178,6 +205,7 @@ export async function getPullRequestReviewContext(
           description: getThreadDescription(rootComment.content, botTag),
           botCommentId: rootComment.id,
           hasResolutionReply,
+          hasAutoFixReplyOnly: hasAutoFixReplyOnlyComment(thread.comments, botTag),
           origin: meta?.origin ?? 'introduced',
           kind: meta?.kind ?? 'important',
           severity: meta?.severity,

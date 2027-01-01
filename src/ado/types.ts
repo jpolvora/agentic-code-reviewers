@@ -75,6 +75,8 @@ export interface ActiveThreadInfo {
   description: string;
   botCommentId: string | number;
   hasResolutionReply: boolean;
+  /** True when an unanswered reply-only bot reply exists (spec 00008); false when a newer non-bot comment follows it. */
+  hasAutoFixReplyOnly?: boolean;
   origin?: FindingOrigin;
   kind?: FindingKind;
   severity?: ReviewSeverity;

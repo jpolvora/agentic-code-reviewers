@@ -25,6 +25,7 @@ The Auto-Fix cycle coordinates two separate pipelines: **review** (`code-review.
 - **`AGENTIC_CODE_REVIEWERS_SCORE_MIN`** defines what the **reviewer** publishes as a new thread.
 - The **review summary comment** ("PR ready to merge") is posted only **at the end** of a review round, when there are **no remaining** active/pending bot threads.
 - The **auto-fix summary comment** is posted after each successful auto-fix push, detailing files changed, resolved threads, and thread links — giving the developer visibility into what was fixed and triggering the next code review round.
+- **Reply-only outcomes:** when a thread needs a human/design decision instead of a code change, auto-fix posts the drafted reply tagged with `<!-- auto-fix-reply-only -->` and leaves the thread **unresolved**, without modifying repository files for that thread. On mixed runs, reply-only replies post only after commit, build, resolution, and push succeed — a build or push failure posts no replies. A run with only reply-only threads posts the replies and summary directly, with no commit or push. A failed reply posts a warning but does not fail a completed push.
 
 ## System protections
 
