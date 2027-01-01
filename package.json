@@ -21,6 +21,7 @@
     "review:local": "tsx --env-file-if-exists=.env src/index.ts --dry-run",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && tsx --test test/**/*.test.ts",
+    "test:eval": "tsx src/eval/run-eval.ts",
     "test:seed": "tsx src/seed/run-seed-test.ts",
     "seed:install": "tsx src/seed/install-fixtures.ts",
     "seed:uninstall": "tsx src/seed/uninstall-fixtures.ts",
