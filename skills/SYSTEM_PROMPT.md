@@ -58,6 +58,8 @@ Return **exclusively** a single valid JSON block (fence with the `json` tag). No
       "fileName": "/src/Example.cs",
       "lineNumber": 42,
       "severity": "critical",
+      "origin": "introduced",
+      "kind": "important",
       "comment": "Objective and in-depth description of the problem (focusing on why it is wrong and not just what).",
       "score": 8,
       "developerAction": "fix-code",
@@ -86,6 +88,8 @@ Return **exclusively** a single valid JSON block (fence with the `json` tag). No
 
 `relatedOccurrences`: **optional** — array of objects containing `fileName` and `lineNumber` to group occurrences of the **same defect** in other files (avoids the whack-a-mole loop).
 
+`origin` / `kind`: **optional** classification tags. `origin` is `introduced` (default when omitted) or `pre-existing`. `kind` is `important` or `minor`; when omitted it derives from `severity` (`critical`/`warning` → `important`, `suggestion` → `minor`). A finding classified `kind: "minor"` **shall never** pair with `severity: "critical"` — the TypeScript gate rejects that combination. Unknown values are rejected by the gate. When a positive minor cap is configured (`--max-minor` / `AGENTIC_CODE_REVIEWERS_MAX_MINOR`), the runner keeps only the highest-score net-new `minor` findings and records how many were suppressed; the cap is applied runner-side, so do not self-suppress proven findings to obey it.
+
 `suggestedFix`: **highly recommended (enables Auto-Fix)** — fill with a language-specific code block (` ```csharp `, ` ```ts `, ` ```html `, or ` ```diff `) when there is a clear fix. **To enable automatic fixing, provide an actionable `suggestedFix` even if the solution is simply to remove the vulnerable code block.** Aim for maximum elegance and simplicity; use `""` only if the finding is purely conceptual (e.g., missing authorization with no obvious patch). **Do not** use ` ```suggestion ` — Azure DevOps does not support "apply suggestion".
 
 ### Publication Filter (only what becomes a thread in the PR)
@@ -94,6 +98,8 @@ Return **exclusively** a single valid JSON block (fence with the `json` tag). No
 |-----------|------|
 | `score` | **scoreMin–10** enter `reviews`. The effective threshold (**scoreMin**) appears in **Execution Context** (default **6**; env `AGENTIC_CODE_REVIEWERS_SCORE_MIN` or `--score-min` — precedence CLI > env > default). **Below scoreMin → omit**; the TypeScript gate discards before creating threads. |
 | `developerAction` | `fix-code` or `escalate` — never `resolve-comment` in new reviews |
+| `origin` | Optional: `introduced` (default) or `pre-existing`; unknown values are rejected |
+| `kind` | Optional: `important` (default for `critical`/`warning`) or `minor` (default for `suggestion`); `minor` + `critical` is rejected |
 | `lineNumber` | Integer **> 0**, on the most responsible altered line |
 | `comment` | Objective, causal, and deep; no severity prefixes or code blocks |
 | `suggestedFix` | Highly recommended to enable Auto-Fix — elegant code (` ```csharp `/` ```ts `/` ```diff `), including code removal; `""` only if strictly conceptual |

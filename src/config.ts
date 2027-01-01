@@ -269,6 +269,8 @@ export interface ReviewerConfig {
   timeoutMs?: number;
   /** Orçamento de tokens por run (0 = desligado); consumido pelas tarefas de guardrail. */
   maxTokensPerRun?: number;
+  /** Cap on net-new minor findings per run (0 = unlimited, default). */
+  maxMinor?: number;
   /** Caminho do relatório JSON do run (opcional; `""` = desligado). */
   reportPath: string;
 }
@@ -337,6 +339,7 @@ export interface CliArgs {
   timeoutMs?: number;
   maxRounds?: number;
   maxTokensPerRun?: number;
+  maxMinor?: number;
   engine?: string;
   variant?: string;
   generateCommitMessage?: boolean;
@@ -668,6 +671,10 @@ function parseArgs(argv: string[]): CliArgs {
       args.maxTokensPerRun = Number(arg.slice(21));
       continue;
     }
+    if (arg.startsWith('--max-minor=')) {
+      args.maxMinor = Number(arg.slice(12));
+      continue;
+    }
     if (arg.startsWith('--engine=')) {
       args.engine = arg.slice(9);
       continue;
@@ -807,6 +814,10 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case '--max-tokens-per-run':
         args.maxTokensPerRun = Number(next);
+        i++;
+        break;
+      case '--max-minor':
+        args.maxMinor = Number(next);
         i++;
         break;
       case '--engine':
@@ -1214,6 +1225,10 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     parseExplicitInt(cli.maxTokensPerRun, 0) ??
     parseExplicitInt(env.maxTokensPerRun(), 0) ??
     DEFAULT_MAX_TOKENS_PER_RUN;
+  const resolvedMaxMinor =
+    parseExplicitInt(cli.maxMinor, 0) ??
+    parseExplicitInt(env.maxMinor(), 0) ??
+    0;
 
   return {
     repoRoot,
@@ -1251,6 +1266,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     reviewLevel,
     timeoutMs: resolvedTimeoutMs,
     maxTokensPerRun: resolvedMaxTokensPerRun,
+    maxMinor: resolvedMaxMinor,
     reportPath: (() => {
       const raw = cli.reportPath ?? env.reportPath() ?? '';
       const trimmed = raw.trim();
@@ -1321,6 +1337,7 @@ Opções:
   --timeout-ms MS        Timeout dos engines em ms (sobrepõe o preset; default: 600000)
   --max-rounds N         Máximo de rodadas fix→review (sobrepõe o preset; default: 10)
   --max-tokens-per-run N Orçamento de tokens por run, 0 = desligado (default: 0)
+  --max-minor N          Cap on net-new minor findings per run, 0 = unlimited (default: 0; env ${ENV.MAX_MINOR})
   --generate-commit-message  Gera mensagem de commit convencional (stdout)
   --generate-pr-description  Gera descrição de PR (stdout)
   --artifacts-only       Gera artefatos sem executar review

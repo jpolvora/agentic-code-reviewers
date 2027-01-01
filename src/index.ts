@@ -1,5 +1,6 @@
 import { evaluateGate, formatGateSummary } from './ado/gate.js';
 import {
+  applyMinorCap,
   getCodeReviewPostingPlan,
   getNewReviewsFromPlan,
   parseCodeReviewResponse,
@@ -529,6 +530,25 @@ async function main(): Promise<void> {
       )
     : wouldPostReviewsPre;
   funnel.netNew = wouldPostReviews.length;
+
+  // Minor cap (spec 00006 AC5): trim net-new minors after dedup/escalation,
+  // before verification and posting; suppressed minors are recorded in the
+  // report's suppressedMinorCount (same counter as escalation suppression).
+  const minorCapResult = applyMinorCap(wouldPostReviews, config.maxMinor ?? 0);
+  if (minorCapResult.suppressedMinorCount > 0) {
+    suppressedMinorCount += minorCapResult.suppressedMinorCount;
+    logger.warn(
+      `Minor cap: suppressed ${minorCapResult.suppressedMinorCount} net-new minor finding(s) (maxMinor=${config.maxMinor ?? 0}).`,
+    );
+    wouldPostReviews = minorCapResult.reviews;
+    funnel.netNew = wouldPostReviews.length;
+    effectiveParsed = {
+      ...effectiveParsed,
+      reviews: minorCapResult.reviews,
+      reviewsJson: JSON.stringify({ reviews: minorCapResult.reviews }),
+      hasCriticalReviews: minorCapResult.reviews.some((review) => review.severity === 'critical'),
+    };
+  }
 
   // Verification pass (AC1-AC3): opt-in, over net-new findings only, after
   // dedup/escalation and strictly before any thread posting. Zero candidates

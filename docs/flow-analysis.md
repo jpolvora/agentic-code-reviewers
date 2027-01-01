@@ -229,7 +229,7 @@ Include in `reviews` only if **all** are true:
 
 In `ado/review-validation.ts` + `post-comments.ts`, `isPublishableReview(review, scoreMin)` requires **all** of:
 
-`score` finite, **AGENTIC_CODE_REVIEWERS_SCORE_MIN ≤ score ≤ 10** (default 6–10; configurable via env `AGENTIC_CODE_REVIEWERS_SCORE_MIN` or `--score-min`); non-empty `fileName`; `lineNumber` integer > 0; valid `severity` (`critical`/`warning`/`suggestion`); non-empty `comment` and `analysis`; non-empty `impactPaths` with non-empty paths; `developerAction` ∈ {`fix-code`, `escalate`} (never `resolve-comment`). `suggestedFix` is **optional**. **Omitting** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` keeps the default **6** — existing pipelines without the variable need no change.
+`score` finite, **AGENTIC_CODE_REVIEWERS_SCORE_MIN ≤ score ≤ 10** (default 6–10; configurable via env `AGENTIC_CODE_REVIEWERS_SCORE_MIN` or `--score-min`); non-empty `fileName`; `lineNumber` integer > 0; valid `severity` (`critical`/`warning`/`suggestion`); valid `origin` (`introduced`/`pre-existing`, omitted = `introduced`) and `kind` (`important`/`minor`, omitted = severity-derived: `suggestion` → `minor`, otherwise `important`) when present, with **`kind: minor` rejected when paired with `critical` severity**; non-empty `comment` and `analysis`; non-empty `impactPaths` with non-empty paths; `developerAction` ∈ {`fix-code`, `escalate`} (never `resolve-comment`). `suggestedFix` is **optional**. **Omitting** `AGENTIC_CODE_REVIEWERS_SCORE_MIN` keeps the default **6** — existing pipelines without the variable need no change.
 
 Reviews outside this contract are **discarded** before posting. The authoritative filter runs once in `parseCodeReviewResponse`; `setPullRequestComments` keeps a defensive filter at the ADO POST boundary. Double protection: prompt + code.
 
@@ -256,6 +256,8 @@ Exit codes:
 ## Post-parse publication policies
 
 **Review threads:** `score_min` (`AGENTIC_CODE_REVIEWERS_SCORE_MIN`) defines what becomes a thread — only reviews with `score >= scoreMin` pass `parseCodeReviewResponse` and are posted via `setPullRequestComments`. Findings below the threshold do not become threads (auto-fix won't see them).
+
+**Minor cap:** when a positive cap is configured (`--max-minor`, precedence over `AGENTIC_CODE_REVIEWERS_MAX_MINOR`; `0` = unlimited, the default), `applyMinorCap` in `src/ado/post-comments.ts` trims **net-new** minors (after dedup against existing open threads and round escalation, before verification/posting): keeps the highest-score minors by `score` desc, then `fileName` asc, then `lineNumber` asc, and records the suppressed count in the run log and the review report (`counts.suppressedMinorCount`). A finding counts as minor via its explicit `kind: minor`, or — when `kind` is omitted — via the severity-derived default (`suggestion` → `minor`).
 
 **Out-of-diff findings (GitHub):** GitHub only accepts inline review threads on lines inside the PR diff hunk. When the inline POST is rejected with `422` (`pull_request_review_thread.line: could not be resolved`), the runner retries the same finding as a **PR-level comment** prefixed with `<!-- agentic-code-reviewers:out-of-diff -->` and the `file:line` location, instead of failing the run with zero comments posted. The fallback finding still counts as posted (gate, step summary, pipeline annotations). On later runs, dedup keys are seeded from those marker comments so the same out-of-diff finding is not re-posted on every push. Any other posting error (5xx, auth, or the fallback itself failing) still fails the run.
 

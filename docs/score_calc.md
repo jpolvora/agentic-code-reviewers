@@ -227,6 +227,8 @@ export const MAX_PUBLISHABLE_SCORE = 10;
 | `fileName` | Non-empty |
 | `lineNumber` | Integer **> 0** |
 | `severity` | `critical` \| `warning` \| `suggestion` |
+| `origin` | Optional: `introduced` (default when omitted) \| `pre-existing`; unknown values rejected |
+| `kind` | Optional: `important` \| `minor`; omitted derives from severity (`critical`/`warning` → `important`, `suggestion` → `minor`); **`minor` paired with `critical` severity is rejected** |
 | `comment` | Non-empty |
 | `analysis` | Non-empty |
 | `impactPaths` | Non-empty array; each path non-empty |
@@ -238,6 +240,10 @@ Reviews that fail are discarded in `parseCodeReviewResponse` **before** the ADO 
 > Policy: N review(s) discarded — score < AGENTIC_CODE_REVIEWERS_SCORE_MIN, missing required fields or invalid contract.
 
 (With the default, equivalent to `score < 6`.)
+
+### Finding kind and the minor cap (spec 00006)
+
+`kind: minor` never pairs with `severity: critical` — `isPublishableReview` rejects that combination regardless of `origin`. When a positive minor cap is configured (`--max-minor` CLI, precedence over `AGENTIC_CODE_REVIEWERS_MAX_MINOR` env; `0` = unlimited, the default), the runner applies the cap to **net-new** minor findings only (after deduplication against existing open threads): it keeps the highest-score minors ordered by `score` descending, then `fileName` ascending, then `lineNumber` ascending, and records the suppressed count in the run log and in the review report (`counts.suppressedMinorCount`). Findings without an explicit `kind` count as minor only when their severity derives minor (`suggestion`); explicit `kind: important` is never capped.
 
 ### Parser normalization
 

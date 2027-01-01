@@ -413,6 +413,49 @@ export async function setPullRequestComments(
   return posted;
 }
 
+export interface MinorCapResult {
+  reviews: CodeReviewItem[];
+  suppressedMinorCount: number;
+}
+
+function isMinorReview(review: CodeReviewItem): boolean {
+  return (review.kind ?? (review.severity === 'suggestion' ? 'minor' : 'important')) === 'minor';
+}
+
+/**
+ * Applies the minor cap to net-new reviews (already deduplicated against
+ * existingKeys): keeps the highest-score minors ordered by score desc,
+ * fileName asc, lineNumber asc, and records how many minors were suppressed.
+ * A cap of 0 (or invalid/negative) means unlimited.
+ */
+export function applyMinorCap(
+  reviews: readonly CodeReviewItem[],
+  maxMinor: number,
+): MinorCapResult {
+  const cap = Number.isInteger(maxMinor) && maxMinor > 0 ? maxMinor : 0;
+  const minorIndexes = reviews
+    .map((review, index) => (isMinorReview(review) ? index : -1))
+    .filter((index) => index >= 0);
+  if (cap === 0 || minorIndexes.length <= cap) {
+    return { reviews: [...reviews], suppressedMinorCount: 0 };
+  }
+  const rankedMinorIndexes = [...minorIndexes].sort((a, b) => {
+    const left = reviews[a]!;
+    const right = reviews[b]!;
+    const byScore = (right.score ?? 0) - (left.score ?? 0);
+    if (byScore !== 0) return byScore;
+    if (left.fileName !== right.fileName) return left.fileName < right.fileName ? -1 : 1;
+    return left.lineNumber - right.lineNumber;
+  });
+  const keptMinorIndexes = new Set(rankedMinorIndexes.slice(0, cap));
+  return {
+    reviews: reviews.filter(
+      (review, index) => !isMinorReview(review) || keptMinorIndexes.has(index),
+    ),
+    suppressedMinorCount: minorIndexes.length - cap,
+  };
+}
+
 export function getNewReviewsFromPlan(
   reviewsJson: string,
   existingKeys: Map<string, boolean>,

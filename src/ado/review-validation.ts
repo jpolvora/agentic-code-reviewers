@@ -36,6 +36,9 @@ export function isPublishableReview(
   if (review.kind != null && !VALID_KINDS.has(review.kind)) {
     return false;
   }
+  if (review.kind === 'minor' && review.severity === 'critical') {
+    return false;
+  }
   if (!review.comment?.trim()) {
     return false;
   }
