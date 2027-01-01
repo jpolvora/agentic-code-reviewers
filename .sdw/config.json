@@ -197,9 +197,9 @@
   "turboGuardrailMaxAcs": 10,
   "turboGuardrailMaxTargetFiles": 4,
   "dag": {
-    "maxUnits": 5,
+    "maxUnits": 8,
     "maxAcsPerUnit": 5,
-    "maxFilesPerUnit": 3
+    "maxFilesPerUnit": 5
   },
   "activeProfile": "opencode-agy",
   "profiles": {

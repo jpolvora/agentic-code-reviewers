@@ -6,7 +6,7 @@ source: github
 sourceIssue: 48
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/48
 type: feature
-status: awaiting-approval
+status: ready-to-implement
 specDate: 2027-01-01
 priority: high
 ---
@@ -59,6 +59,7 @@ Exact files and symbols: `src/git/diff-prompt.ts` `buildDiffPromptSection`, `src
 - AC5: When `GITHUB_ACTIONS=true` is set, the prompt logger shall wrap the emitted prompt in `::group::` and `::endgroup::` collapsible markers using English labels.
 - AC6: When OpenCode v2 emits a tool event containing tool name or input path metadata, the event mapper shall include the tool name and a single-line bounded target summary (at most 100 characters) alongside the call ID.
 - AC7: When OpenCode v2 emits a tool event without tool name or input metadata, the event mapper shall fall back cleanly to logging the call ID without throwing.
+- AC8: When the diff packing priority and GitHub Actions log collapsing behavior change, the documentation (`README.md`, `AGENTS.md`, and `docs/flow-analysis.md`) shall describe the updated 3-tier packing priority and collapsible prompt markers in English.
 
 ## Invariants & Edge Cases
 
