@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -1468,6 +1469,178 @@ describe('base-ref review policy (AC1, AC2, AC3, INV1, INV2)', () => {
       } finally {
         cleanup();
       }
+    }
+  });
+});
+
+describe('base-ref review policy workflows (AC4, AC5)', () => {
+  const RUNNER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const BASE_REVIEW = 'BASE_REVIEW_POLICY_TRUSTED\n';
+  const HEAD_REVIEW = 'PR_HEAD_UNTRUSTED_REVIEW_POLICY\n';
+  const CUSTOM_PROMPT_PATH = '.github/agentic-code-reviewers-prompt.md';
+  const BASE_CUSTOM = 'BASE_CUSTOM_PROMPT_TRUSTED\n';
+
+  function createPolicyRepo(withRootReview: boolean, withCustomPrompt: boolean): {
+    repoRoot: string;
+    cleanup: () => void;
+  } {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'acr-policy-workflow-'));
+    const git = (args: string[]) => {
+      const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+      if (result.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${result.stderr ?? ''}`);
+      }
+    };
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    if (withRootReview) writeFileSync(join(repoRoot, 'REVIEW.md'), BASE_REVIEW, 'utf8');
+    if (withCustomPrompt) {
+      const full = join(repoRoot, CUSTOM_PROMPT_PATH);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, BASE_CUSTOM, 'utf8');
+    }
+    git(['add', '.']);
+    git(['commit', '-m', 'base policy']);
+    git(['checkout', '-b', 'feature']);
+    if (withRootReview) writeFileSync(join(repoRoot, 'REVIEW.md'), HEAD_REVIEW, 'utf8');
+    if (withCustomPrompt) writeFileSync(join(repoRoot, CUSTOM_PROMPT_PATH), 'PR_HEAD_UNTRUSTED_CUSTOM\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'pr edits policy']);
+    return { repoRoot, cleanup: () => rmSync(repoRoot, { recursive: true, force: true }) };
+  }
+
+  function runReviewerCli(repoRoot: string, extraArgs: string[] = []): string {
+    const isolated: Record<string, string | undefined> = {
+      ...process.env,
+      ...ISOLATED_CI_ENV,
+      NODE_TEST_CONTEXT: undefined,
+      CURSOR_API_KEY: undefined,
+      AGENTIC_CODE_REVIEWERS_ENGINE: 'opencode',
+      AGENTIC_CODE_REVIEWERS_STACK: undefined,
+      AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT: undefined,
+      AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF: undefined,
+      SYSTEM_PULLREQUEST_SOURCEBRANCH: undefined,
+      SYSTEM_PULLREQUEST_TARGETBRANCH: undefined,
+    };
+    const env = Object.fromEntries(
+      Object.entries(isolated).filter(([, value]) => value !== undefined),
+    ) as NodeJS.ProcessEnv;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        join(RUNNER_ROOT, 'src/index.ts'),
+        '--dry-run',
+        '--repo-root',
+        repoRoot,
+        '--source-branch',
+        'refs/heads/feature',
+        '--target-branch',
+        'refs/heads/main',
+        ...extraArgs,
+      ],
+      { cwd: RUNNER_ROOT, env, encoding: 'utf8', timeout: 60_000 },
+    );
+    return `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  }
+
+  function assertPolicyLogLine(output: string, expectedContent: string, label: string): void {
+    const expectedHashes = [expectedContent, expectedContent.trimEnd()].map((content) =>
+      createHash('sha256').update(content, 'utf8').digest('hex'),
+    );
+    const line = output
+      .split('\n')
+      .find((l) => /sha256:[a-f0-9]{8,12}\b/i.test(l) && new RegExp(label, 'i').test(l));
+    assert.ok(line, `expected source ref and short SHA-256 log for ${label}:\n${output}`);
+    assert.match(line, /main/, `policy log must report the source ref: ${line}`);
+    const hash = line.match(/sha256:([a-f0-9]{8,12})\b/i)![1];
+    assert.ok(
+      expectedHashes.some((expected) => expected.startsWith(hash)),
+      `policy log hash mismatch: ${hash} vs ${expectedHashes.join(', ')}`,
+    );
+  }
+
+  it('AC4: run log reports policy source ref and short SHA-256 hash consistently across repeated runs', () => {
+    const { repoRoot, cleanup } = createPolicyRepo(true, false);
+    try {
+      const first = runReviewerCli(repoRoot);
+      assertPolicyLogLine(first, BASE_REVIEW, 'REVIEW\\.md');
+      const second = runReviewerCli(repoRoot);
+      assertPolicyLogLine(second, BASE_REVIEW, 'REVIEW\\.md');
+      assert.equal(
+        first.match(/sha256:([a-f0-9]{8,12})\b/i)![1],
+        second.match(/sha256:([a-f0-9]{8,12})\b/i)![1],
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('AC4: run log reports source ref and short SHA-256 hash for a loaded repo-local --custom-prompt policy', () => {
+    const { repoRoot, cleanup } = createPolicyRepo(false, true);
+    try {
+      const output = runReviewerCli(repoRoot, [
+        '--stack',
+        'custom',
+        '--custom-prompt',
+        CUSTOM_PROMPT_PATH,
+      ]);
+      assertPolicyLogLine(output, BASE_CUSTOM, 'agentic-code-reviewers-prompt\\.md|custom');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('AC5: --stack none selects a generic stack with **/* include and no built-in stack prompt', () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'acr-stack-none-'));
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '));
+    try {
+      withEnv(
+        { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_STACK: undefined },
+        () => {
+          const config = loadConfig([
+            '--dry-run',
+            '--repo-root',
+            repoRoot,
+            '--source-branch',
+            'refs/heads/feature',
+            '--stack',
+            'none',
+          ]);
+          assert.equal(config.stackSource, 'cli');
+          assert.ok(!/ABP\/Angular/i.test(config.stack), `unexpected stack fallback: ${config.stack}`);
+          assert.equal(config.stackPromptPath, null);
+          assert.ok(config.includePatterns.includes('**/*'), `expected generic include, got ${config.includePatterns}`);
+          assert.ok(!warnings.join('\n').includes('Fallback ativado'), 'none stack must not trigger fallback');
+        },
+      );
+    } finally {
+      console.warn = originalWarn;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('AC5: --stack none and Custom with base REVIEW.md avoid ABP/Angular fallback without --custom-prompt', () => {
+    const { repoRoot, cleanup } = createPolicyRepo(true, false);
+    try {
+      for (const stack of ['none', 'custom']) {
+        const output = runReviewerCli(repoRoot, ['--stack', stack]);
+        assert.ok(
+          !/Fallback ativado|AVISO DE CONFIGURAÇÃO DE STACK/i.test(output),
+          `--stack ${stack} triggered stack fallback:\n${output}`,
+        );
+        assert.ok(
+          !/requer a definição do parâmetro --custom-prompt|requer prompt customizado/i.test(output),
+          `--stack ${stack} must not require --custom-prompt when base REVIEW.md exists:\n${output}`,
+        );
+        assertPolicyLogLine(output, BASE_REVIEW, 'REVIEW\\.md');
+      }
+    } finally {
+      cleanup();
     }
   });
 });

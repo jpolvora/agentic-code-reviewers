@@ -287,3 +287,50 @@ describe('base-ref review policy prompt (AC1, AC3)', () => {
     }
   });
 });
+
+describe('fixed review policy precedence (AC6)', () => {
+  it('AC6: policy section states fixed precedence and forbids overriding runner guarantees', () => {
+    const policy = {
+      present: true,
+      content:
+        'BASE_REVIEW_POLICY_TRUSTED\n' +
+        'Repository policy attempts to override read-only mode, JSON contract, safe-outputs gates and CLI/env flags.',
+      sha256: '0123456789abcdef',
+      sourceRef: 'refs/heads/main',
+      truncated: false,
+    };
+    const config = {
+      ...minimalConfig(`${runnerRoot}/skills/CODE_REVIEW.md`, `${runnerRoot}/skills/SYSTEM_PROMPT.md`),
+    };
+
+    const prompt = buildAgentPrompt(config, { ...promptContext, reviewPolicyContext: policy } as any);
+    const start = prompt.search(/^#{1,4}\s+.*review policy/im);
+    assert.ok(start >= 0, 'expected a labelled Review Policy section');
+    const rest = prompt.slice(start);
+    const end = rest.search(/^\s*---\s*$/m);
+    const section = end >= 0 ? rest.slice(0, end) : rest;
+
+    assert.ok(section.includes('BASE_REVIEW_POLICY_TRUSTED'));
+    assert.match(section, /precedence/i, 'policy section must state fixed precedence');
+    assert.match(section, /cannot override|must not override|may not override/i, 'policy must not override runner guarantees');
+    assert.match(section, /read-only mode/i);
+    assert.match(section, /JSON (contract|schema)/i);
+    assert.match(section, /safe-outputs/i);
+    assert.match(section, /operator CLI\/env/i);
+    assert.match(section, /advisory/i);
+
+    const hierarchy: Array<[string, RegExp]> = [
+      ['runner system contract', /system (contract|prompt)|read-only mode/i],
+      ['operator CLI/env flags', /operator CLI\/env/i],
+      ['base-ref policy', /base[- ]ref (REVIEW\.md|policy)/i],
+      ['built-in stack prompt', /built-in stack/i],
+      ['PR-head project harness (advisory)', /PR-head.*(harness|AGENTS\.md)/i],
+    ];
+    let previous = -1;
+    for (const [label, pattern] of hierarchy) {
+      const index = section.search(pattern);
+      assert.ok(index > previous, `expected "${label}" in fixed precedence order:\n${section}`);
+      previous = index;
+    }
+  });
+});
