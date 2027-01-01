@@ -1,4 +1,4 @@
-import type { CodeReviewResponse, DeveloperAction, ResolvedThreadItem, ReviewSeverity } from '../ado/types.js';
+import type { CodeReviewResponse, DeveloperAction, FindingKind, FindingOrigin, ResolvedThreadItem, ReviewSeverity } from '../ado/types.js';
 
 const JSON_FENCE_OPEN = /```(?:json)?\s*/gi;
 const JSON_STRING_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u']);
@@ -331,6 +331,15 @@ function normalizeReviewItem(item: unknown) {
 
   const lineNumber = Number(record.lineNumber ?? 0);
   const score = record.score != null ? Number(record.score) : undefined;
+  const rawOrigin = record.origin != null ? String(record.origin).trim() : '';
+  const origin: FindingOrigin = rawOrigin === 'pre-existing' || rawOrigin === 'introduced' ? rawOrigin : 'introduced';
+  const rawKind = record.kind != null ? String(record.kind).trim() : '';
+  const kind: FindingKind =
+    rawKind === 'minor' || rawKind === 'important'
+      ? rawKind
+      : severity === 'suggestion'
+        ? 'minor'
+        : 'important';
 
   return {
     fileName: String(record.fileName ?? '').trim(),
@@ -344,6 +353,8 @@ function normalizeReviewItem(item: unknown) {
       ? record.impactPaths.map(String).map((path) => path.trim()).filter((path) => path.length > 0)
       : undefined,
     suggestedFix: record.suggestedFix ? String(record.suggestedFix).trim() : undefined,
+    origin,
+    kind,
     relatedOccurrences: Array.isArray(record.relatedOccurrences)
       ? record.relatedOccurrences
           .map((occ): { fileName: string; lineNumber: number } | null => {

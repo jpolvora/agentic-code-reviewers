@@ -175,6 +175,46 @@ Required secrets: `CURSOR_API_KEY`, `OPENCODE_API_KEY`. Optional `AGENTIC_CODE_R
 
 ---
 
+## Machine-readable review report (schema v1)
+
+With `--report-path <FILE>` or `AGENTIC_CODE_REVIEWERS_REPORT_PATH` set (CLI wins over env; unset = disabled, no file written), a completed run writes a metadata-only `review-report.json`: parent directories are created, the write is atomic (temp file + rename), and it is also emitted on the zero-diff/no-context early exit. A write failure logs a warning and leaves the run outcome and exit code unchanged — blocking is a consumer workflow decision, never the runner's. The payload carries zero comment/analysis/suggestedFix prose, so it is safe to retain as a CI artifact.
+
+Top-level keys (stable order): `schemaVersion` (always `1`), `generatedAt`, `dryRun`, `provider`, `engine`, `model`, `variant`, `botTag`, `pullRequestId`, `reviewLevel`, `policyHash`, `policyRef`, `funnel`, `newFindings`, `openBotThreads`, `counts`, `round`, `metrics`, `verdict`.
+
+- `newFindings[]`: `{ file, line, severity, score, origin, kind, action }` for findings posted in this run, sorted by `file` then `line`. `origin` is `introduced` (default) or `pre-existing`; `kind` is `important`, or `minor` when explicit or when `severity` is `suggestion` (`critical`/`warning` default to `important`).
+- `openBotThreads[]`: `{ threadId, file, line, severity, origin, kind, status }` for every runner thread still open after posting/resolution, sorted by `file`, `line`, `threadId`. Origin/kind/severity are parsed from the hidden `<!-- acr-meta: origin=… kind=… severity=… -->` marker on the thread; legacy markerless threads default to `introduced`/`important`/`warning`.
+- `counts`: `{ newTotal, newByOrigin, newByKind, newBySeverity, openBotTotal, openByOrigin, openByKind, openIntroducedImportant, resolvedCount, suppressedMinorCount }`. `openIntroducedImportant` counts open threads with `origin: introduced` and `kind: important`.
+- `verdict`: `clean` when `counts.openBotTotal === 0` and `counts.newTotal === 0`, else `issues`.
+
+**Pattern 1 — observe first (upload the artifact only):**
+
+```yaml
+- name: Run code reviewer
+  env:
+    AGENTIC_CODE_REVIEWERS_REPORT_PATH: ${{ runner.temp }}/review-report.json
+  run: |
+    bash run.sh --local --gh --pr-id "${{ github.event.pull_request.number }}" \
+      --source-branch "refs/heads/${{ github.head_ref }}" \
+      --target-branch "refs/heads/${{ github.event.pull_request.base.ref }}"
+- name: Upload review report
+  if: always()
+  uses: actions/upload-artifact@v4
+  with:
+    name: review-report-pr-${{ github.event.pull_request.number }}
+    path: ${{ runner.temp }}/review-report.json
+```
+
+**Pattern 2 — gate on the counts with `jq` (replaces raw GraphQL thread counting):**
+
+```yaml
+- name: Gate on introduced important findings
+  run: jq -e '.counts.openIntroducedImportant == 0' "${{ runner.temp }}/review-report.json"
+```
+
+This blocks only on introduced, important open threads: pre-existing and minor open threads stay visible in `openBotThreads` without failing the gate, and a Round 2 run with zero new findings but one still-open Round 1 issue still reports `openIntroducedImportant: 1`.
+
+---
+
 ## 4. GitHub Actions — consumer repos
 
 ### Consumer trigger guidance

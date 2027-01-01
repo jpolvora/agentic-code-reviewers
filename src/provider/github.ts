@@ -2,6 +2,7 @@ import { writeFileSync } from 'node:fs';
 import type { ReviewerConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { formatCommentForPosting } from '../ado/format-thread.js';
+import { formatFindingMetaMarker, parseFindingMetaMarker } from '../ado/review-report.js';
 import { getReviewSummaryFromComment, getThreadDescription } from '../ado/review-context.js';
 import {
   filterValidResolvedItems,
@@ -134,6 +135,7 @@ export class GithubProvider implements PlatformProvider {
         );
 
         if (!isResolved) {
+          const meta = parseFindingMetaMarker(rawContent);
           existingKeys.set(reviewDedupKey(canonicalPath, lineNumber), true);
           activeContextRows.push({
             filePath: canonicalPath,
@@ -150,6 +152,9 @@ export class GithubProvider implements PlatformProvider {
             description: getThreadDescription(rawContent, botTag),
             botCommentId: firstComment.databaseId,
             hasResolutionReply,
+            origin: meta?.origin,
+            kind: meta?.kind,
+            severity: meta?.severity,
           });
           pendingThreads.push({
             threadId: thread.id,
@@ -160,6 +165,9 @@ export class GithubProvider implements PlatformProvider {
             isBot,
             botTag: detectedBotTag,
             summary: summary || rawContent.slice(0, 160),
+            origin: meta?.origin,
+            kind: meta?.kind,
+            severity: meta?.severity,
           });
         } else {
           resolvedContextRows.push({
@@ -413,8 +421,9 @@ These issues were reported in a previous round and already resolved/closed. Do *
 
     const failures: string[] = [];
     for (const review of newReviews) {
-      // Use true for isGithub to keep ```suggestion fences intact
-      const body = formatCommentForPosting(review, botTag, true);
+      // Use true for isGithub to keep ```suggestion fences intact; append the
+      // hidden acr-meta marker so later rounds recover origin/kind/severity.
+      const body = `${formatCommentForPosting(review, botTag, true)}\n\n${formatFindingMetaMarker(review)}`;
       const filePath = review.fileName.replace(/^\/+/, '');
 
       try {

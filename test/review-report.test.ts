@@ -15,6 +15,9 @@ import type {
 } from '../src/ado/types.js';
 import { loadConfig } from '../src/config.js';
 import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
+import { parseAgentReviewOutput } from '../src/parser/review-response.js';
+import { getPullRequestReviewContext as getAdoReviewContext } from '../src/ado/review-context.js';
+import { GithubProvider } from '../src/provider/github.js';
 
 // Contract exercised here (spec 00009 Step 1):
 //   buildReviewReport(params): pure schema-v1 builder.
@@ -411,6 +414,29 @@ describe('review report — metadata only, counts and multi-round separation (AC
     }
   });
 
+  it('derives kind from severity when kind is absent (suggestion -> minor, warning -> important) (CR-001)', async () => {
+    const report = await build({
+      newReviews: [
+        review({ fileName: '/src/A.cs', lineNumber: 1, severity: 'suggestion', kind: undefined, origin: 'pre-existing' }),
+        review({ fileName: '/src/B.cs', lineNumber: 2, severity: 'warning', kind: undefined }),
+        review({ fileName: '/src/C.cs', lineNumber: 3, severity: 'suggestion', kind: 'important' }),
+      ],
+      pendingThreads: [
+        thread({ threadId: '900', severity: 'suggestion', kind: undefined, origin: 'pre-existing' }),
+      ],
+    });
+
+    assert.deepEqual(report.newFindings.map((f) => [f.kind, f.origin]), [
+      ['minor', 'pre-existing'],
+      ['important', 'introduced'],
+      ['important', 'introduced'],
+    ]);
+    assert.equal(report.openBotThreads[0].kind, 'minor');
+    assert.equal(report.openBotThreads[0].origin, 'pre-existing');
+    assert.equal(report.counts.openIntroducedImportant, 0);
+    assert.deepEqual(report.counts.newByKind, { important: 2, minor: 1 });
+  });
+
   it('keeps a Round 2 open introduced/important thread visible to the consumer jq gate', async () => {
     // Consumer: jpolvora/spec-driven-workflow/.github/workflows/agentic-code-review.yml
     // replaces its raw GraphQL unresolved-thread count with `.counts.openIntroducedImportant == 0`.
@@ -531,6 +557,138 @@ describe('review report — run state, metadata and metrics (AC3)', () => {
   });
 });
 
+describe('review report — production metadata plumbing (CR-001)', () => {
+  const BOT_TAG = 'agentic-code-reviewers v0.8.1 (opencode-v2)';
+  const MARKED_BODY =
+    `${BOT_TAG}\n\n<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->\n\nOld minor issue`;
+
+  function agentOutput(reviews: unknown[]): string {
+    return `\`\`\`json\n${JSON.stringify({ reviews, resolvedThreads: [], reviewSummary: '' })}\n\`\`\``;
+  }
+
+  it('parser preserves agent origin/kind and defaults omitted/unknown values by severity', () => {
+    const [explicit] = parseAgentReviewOutput(
+      agentOutput([
+        { fileName: 'a.ts', lineNumber: 1, severity: 'suggestion', comment: 'x', score: 6, origin: 'pre-existing', kind: 'minor' },
+      ]),
+    ).reviews;
+    assert.equal(explicit.origin, 'pre-existing');
+    assert.equal(explicit.kind, 'minor');
+
+    const defaults = parseAgentReviewOutput(
+      agentOutput([
+        { fileName: 'a.ts', lineNumber: 1, severity: 'suggestion', comment: 'x', score: 6 },
+        { fileName: 'b.ts', lineNumber: 2, severity: 'warning', comment: 'y', score: 7 },
+        { fileName: 'c.ts', lineNumber: 3, severity: 'critical', comment: 'z', score: 9, origin: 'bogus', kind: 'nit' },
+      ]),
+    ).reviews;
+    assert.deepEqual(defaults.map((r) => [r.origin, r.kind]), [
+      ['introduced', 'minor'],
+      ['introduced', 'important'],
+      ['introduced', 'important'],
+    ]);
+  });
+
+  it('marker codec round-trips and ignores unknown or missing fields', async () => {
+    const mod = await loadReportModule();
+    const marker = mod.formatFindingMetaMarker({ origin: 'pre-existing', kind: 'minor', severity: 'suggestion' });
+    assert.equal(marker, '<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->');
+    assert.deepEqual(mod.parseFindingMetaMarker(`body ${marker} tail`), {
+      origin: 'pre-existing',
+      kind: 'minor',
+      severity: 'suggestion',
+    });
+    assert.deepEqual(
+      mod.parseFindingMetaMarker('<!-- acr-meta: origin=bogus kind=minor -->'),
+      { origin: undefined, kind: 'minor', severity: undefined },
+    );
+    assert.equal(mod.parseFindingMetaMarker('no marker here'), undefined);
+    // Suggestion without explicit kind formats as minor (same default as the report).
+    assert.match(mod.formatFindingMetaMarker({ severity: 'suggestion' }), /kind=minor/);
+  });
+
+  it('ADO thread reader parses acr-meta into PendingPrThread/ActiveThreadInfo feeding the report', async () => {
+    const adoThread = {
+      id: 55,
+      status: 'active',
+      threadContext: { filePath: '/src/Old.cs', rightFileStart: { line: 4 } },
+      comments: [{ id: 1, parentCommentId: 0, commentType: 1, content: MARKED_BODY, author: { displayName: 'bot' } }],
+    };
+    const client = { get: async () => ({ value: [adoThread] }) } as never;
+    const context = await getAdoReviewContext(client, 46, BOT_TAG, () => {});
+
+    assert.equal(context.pendingThreads[0].origin, 'pre-existing');
+    assert.equal(context.pendingThreads[0].kind, 'minor');
+    assert.equal(context.pendingThreads[0].severity, 'suggestion');
+    assert.equal(context.fileReviewThreads[0].origin, 'pre-existing');
+    assert.equal(context.fileReviewThreads[0].kind, 'minor');
+
+    const report = await build({ pendingThreads: context.pendingThreads });
+    assert.equal(report.openBotThreads[0].origin, 'pre-existing');
+    assert.equal(report.openBotThreads[0].kind, 'minor');
+    assert.equal(report.openBotThreads[0].severity, 'suggestion');
+    assert.equal(report.counts.openIntroducedImportant, 0);
+  });
+
+  it('GitHub thread reader parses acr-meta into PendingPrThread/ActiveThreadInfo feeding the report', async () => {
+    const provider = new GithubProvider() as never as Record<string, unknown>;
+    provider.config = { pullRequestId: 46, organization: 'o', repositoryName: 'r' };
+    provider.client = {
+      fetchPullRequestContextData: async () => ({
+        headRefOid: 'abc123',
+        reviewThreads: [
+          {
+            id: 'T1',
+            path: 'src/Old.cs',
+            line: 4,
+            isResolved: false,
+            comments: [{ body: MARKED_BODY, databaseId: 11, author: { login: 'bot' } }],
+          },
+        ],
+        prComments: [],
+      }),
+    };
+    const context = await (provider as unknown as GithubProvider).getPullRequestReviewContext(BOT_TAG, () => {});
+
+    assert.equal(context.pendingThreads[0].origin, 'pre-existing');
+    assert.equal(context.pendingThreads[0].kind, 'minor');
+    assert.equal(context.pendingThreads[0].severity, 'suggestion');
+    assert.equal(context.fileReviewThreads[0].origin, 'pre-existing');
+    assert.equal(context.fileReviewThreads[0].kind, 'minor');
+
+    const report = await build({ pendingThreads: context.pendingThreads });
+    assert.equal(report.openBotThreads[0].origin, 'pre-existing');
+    assert.equal(report.counts.openIntroducedImportant, 0);
+  });
+});
+
+describe('review report — documentation sync (CR-002)', () => {
+  const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  it('documents REPORT_PATH/--report-path and the schema-v1 consumer patterns in all operator surfaces', () => {
+    for (const rel of ['.env.example', 'README.md', 'AGENTS.md']) {
+      const text = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      assert.ok(text.includes('AGENTIC_CODE_REVIEWERS_REPORT_PATH'), `${rel} missing REPORT_PATH env var`);
+      assert.ok(text.includes('--report-path'), `${rel} missing --report-path flag`);
+    }
+    const workflows = fs.readFileSync(path.join(ROOT, 'docs/workflows.md'), 'utf8');
+    for (const needle of [
+      'AGENTIC_CODE_REVIEWERS_REPORT_PATH',
+      '--report-path',
+      'review-report.json',
+      'schemaVersion',
+      'newFindings',
+      'openBotThreads',
+      'openIntroducedImportant',
+      'verdict',
+      "jq -e '.counts.openIntroducedImportant == 0'",
+      'actions/upload-artifact',
+    ]) {
+      assert.ok(workflows.includes(needle), `docs/workflows.md missing: ${needle}`);
+    }
+  });
+});
+
 describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', () => {
   const RUNNER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const ISOLATED_CLI_ENV: Record<string, undefined> = {
@@ -571,7 +729,7 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     return repoRoot;
   }
 
-  function makeEngineStub(): string {
+  function makeEngineStub(stubReviews: unknown[] = []): string {
     const dir = makeTempDir();
     const stubModule = path.join(dir, 'stub-engine.mjs');
     const preload = path.join(dir, 'preload.mjs');
@@ -582,7 +740,7 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
         '  return {',
         '    validateModel: async () => {},',
         '    run: async () => ({',
-        '      fullText: JSON.stringify({ reviews: [], resolvedThreads: [], reviewSummary: "" }),',
+        `      fullText: JSON.stringify({ reviews: ${JSON.stringify(stubReviews)}, resolvedThreads: [], reviewSummary: "" }),`,
         "      sessionId: 'stub', runId: 'stub-run', status: 'completed', metrics: {},",
         '    }),',
         '  };',
@@ -614,6 +772,7 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     repoRoot: string,
     extraArgs: string[] = [],
     envOverrides: Record<string, string | undefined> = {},
+    stubReviews: unknown[] = [],
   ): { status: number | null; output: string } {
     const merged: Record<string, string | undefined> = {
       ...process.env,
@@ -630,7 +789,7 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
         '--import',
         'tsx',
         '--import',
-        makeEngineStub(),
+        makeEngineStub(stubReviews),
         path.join(RUNNER_ROOT, 'src/index.ts'),
         '--dry-run',
         '--repo-root',
@@ -787,5 +946,65 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     assert.equal(report.schemaVersion, 1);
     assert.equal(report.dryRun, true);
     assert.deepEqual(fs.readdirSync(path.dirname(cliPath)), ['from-cli.json']);
+  });
+
+  it('CLI findings carry agent origin/kind/severity into the report (CR-001)', () => {
+    const repoRoot = makeReviewRepo();
+    const reportPath = path.join(makeTempDir(), 'ci', 'review-report.json');
+    const stubReview = {
+      fileName: 'sample.ts',
+      lineNumber: 1,
+      severity: 'suggestion',
+      score: 6,
+      developerAction: 'fix-code',
+      comment: 'Pre-existing minor finding',
+      origin: 'pre-existing',
+      kind: 'minor',
+      analysis:
+        '1. Evidence: sample.ts line 1 changed in the diff. 2. Scenario: a minor pre-existing issue persists. ' +
+        '3. Protection: the suggestion tier does not block introduced/important gates. 4. Discards: introduced/important classification rejected.',
+      impactPaths: ['sample.ts'],
+    };
+
+    const result = runReviewerCli(repoRoot, ['--report-path', reportPath], {}, [stubReview]);
+
+    assert.equal(result.status, 0, result.output);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(report.newFindings.length, 1);
+    assert.deepEqual(
+      [report.newFindings[0].severity, report.newFindings[0].origin, report.newFindings[0].kind],
+      ['suggestion', 'pre-existing', 'minor'],
+    );
+    assert.deepEqual(report.counts.newByOrigin, { introduced: 0, 'pre-existing': 1 });
+    assert.deepEqual(report.counts.newByKind, { important: 0, minor: 1 });
+    assert.equal(report.counts.openIntroducedImportant, 0);
+  });
+
+  it('writes a schema-v1 report on the zero-diff/no-context early exit (CR-003)', () => {
+    const repoRoot = makeTempDir();
+    git(repoRoot, ['init', '-q', '-b', 'main']);
+    git(repoRoot, ['config', 'user.email', 'test@example.com']);
+    git(repoRoot, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoRoot, 'sample.ts'), 'export const a = 1;\n');
+    git(repoRoot, ['add', '.']);
+    git(repoRoot, ['commit', '-qm', 'base']);
+    git(repoRoot, ['checkout', '-qb', 'feature']);
+    const reportPath = path.join(makeTempDir(), 'empty', 'review-report.json');
+
+    const result = runReviewerCli(repoRoot, ['--report-path', reportPath], {
+      AGENTIC_CODE_REVIEWERS_PR_ID: undefined,
+      AGENTIC_CODE_REVIEWERS_ADO_ORG: undefined,
+      AGENTIC_CODE_REVIEWERS_ADO_PROJECT: undefined,
+      AGENTIC_CODE_REVIEWERS_ADO_REPO: undefined,
+    });
+
+    assert.equal(result.status, 0, result.output);
+    assert.equal(fs.existsSync(reportPath), true);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(report.schemaVersion, 1);
+    assert.equal(report.dryRun, true);
+    assert.equal(report.verdict, 'clean');
+    assert.equal(report.counts.newTotal, 0);
+    assert.equal(report.counts.openBotTotal, 0);
   });
 });
