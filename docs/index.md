@@ -142,6 +142,7 @@ Layered on top of the CI runtime prompts in `skills/`, the repo ships the [Spec-
 | `sdw-code-review` / `sdw-fixer` | Deep review and surgical remediation |
 | `sdw-ship-pr` / `sdw-security-checks` | PR shipping and secrets gate |
 | `sdw-memory` / `sdw-retro` / `sdw-changelog` | Traps, retrospectives, delivery records |
+| `sdw-cleanup` | Working-tree hygiene scan and confirmed, reversible cleanup |
 
 Autoload contract and update commands: [`../AGENTS.md`](../AGENTS.md#sdw-autoload).
 

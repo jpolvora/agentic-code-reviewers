@@ -3216,9 +3216,11 @@ async function runShipPr(options = {}, customExecutor = null) {
             const site = spawnSync(process.execPath, [siteScript, '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
             if (site.status !== 0) throwWithOutput('build-site regeneration', site);
           }
-          const checkRes = spawnSync(process.execPath, [projectScript, 'check', '--root', projectRoot], { cwd: projectRoot, encoding: 'utf8' });
+          const checkArgs = [projectScript, 'check', '--root', projectRoot];
+          if (config.constitution && config.constitution.strict === true) checkArgs.push('--strict');
+          const checkRes = spawnSync(process.execPath, checkArgs, { cwd: projectRoot, encoding: 'utf8' });
           if (checkRes.status !== 0) throwWithOutput('sdw-project check', checkRes);
-          boardRow('constitution', 'pass', `sdw-project update --spec ${specSlug} exited 0`);
+          boardRow('constitution', 'pass', `sdw-project update --spec ${specSlug} exited 0${config.constitution && config.constitution.strict === true ? ' (strict check)' : ''}`);
         } catch (constitutionErr) {
           failGate('constitution', `constitution gate failed: ${constitutionErr.message}`);
         }

@@ -84,6 +84,38 @@ export function buildOpencodeV2PermissionReply(
   return { sessionID, requestID, decision: 'reject' };
 }
 
+const TOOL_TARGET_MAX_CHARS = 100;
+const TOOL_TARGET_FIELDS = ['path', 'filePath', 'pattern', 'command'] as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Single-line summary text: control chars/newlines become spaces, whitespace collapses. */
+function sanitizeSummaryText(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function boundedToolTarget(data: Record<string, unknown>): string | undefined {
+  const containers = [data.input, data.args].filter(isRecord);
+  for (const field of TOOL_TARGET_FIELDS) {
+    for (const container of containers) {
+      const raw = container[field];
+      if (typeof raw !== 'string') continue;
+      // Only the command binary name is a safe locator; never log its arguments.
+      const sanitized = sanitizeSummaryText(raw);
+      const firstToken = sanitized.split(' ')[0] ?? '';
+      const value =
+        field === 'command'
+          ? (firstToken.split(/[\\/]/).filter(Boolean).pop() ?? firstToken)
+          : sanitized;
+      const bounded = value.slice(0, TOOL_TARGET_MAX_CHARS).trimEnd();
+      if (bounded) return bounded;
+    }
+  }
+  return undefined;
+}
+
 /** Mapeia o evento v2 para a linha de log (`tag`, `message`) usada pelo adapter v1. */
 export function mapOpencodeV2Event(event: unknown): OpencodeV2LogEntry | undefined {
   const parsed = readEvent(event);
@@ -105,10 +137,23 @@ export function mapOpencodeV2Event(event: unknown): OpencodeV2LogEntry | undefin
     case 'session.tool.called':
     case 'session.tool.success':
     case 'session.tool.failed': {
-      const callID = typeof data.id === 'string' ? data.id : 'unknown';
+      const rawCallID = typeof data.id === 'string' ? sanitizeSummaryText(data.id) : '';
+      const callID = rawCallID || 'unknown';
+      const phase = parsed.type.slice('session.tool.'.length);
+      const toolName = [data.tool, data.name]
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => sanitizeSummaryText(value).slice(0, TOOL_TARGET_MAX_CHARS).trimEnd())
+        .find((value) => value.length > 0);
+      const target = boundedToolTarget(data);
+      const details = [
+        toolName || undefined,
+        target ? `(${target})` : undefined,
+      ]
+        .filter((part): part is string => !!part)
+        .join(' ');
       return {
         tag: '[tool]',
-        message: `${parsed.type.slice('session.tool.'.length)} — ${callID}`,
+        message: details ? `${phase} — ${details} [${callID}]` : `${phase} — ${callID}`,
       };
     }
     case 'session.reasoning.delta': {

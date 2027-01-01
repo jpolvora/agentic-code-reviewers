@@ -9,7 +9,7 @@ This guide explains how consumer repositories configure `sdw-router` as an alway
 Modern LLMs provide powerful reasoning and planning capabilities. Traditional monolithic prompt instructions consume thousands of tokens on every interaction, causing context exhaustion and higher latency.
 
 The Spec-Driven Workflow (SDW) architecture adopts a **progressive disclosure** model:
-- **Tier 1 (`SKILL.md`)**: A compact dispatch table under 120 lines that activates on session start.
+- **Tier 1 (`SKILL.md`)**: A compact dispatch table at most 150 lines that activates on session start.
 - **Tier 2 (`references/`)**: Deep domain documentation and schemas loaded only when a specialized skill is invoked.
 - **Tier 3 (`scripts/`)**: Deterministic Node.js helpers executing discrete commands with empirical exit codes.
 

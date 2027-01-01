@@ -200,3 +200,51 @@ then `config.availableModels`, then host CLI (`agy models` before
 `opencode models` when the active harness is `antigravity`; `opencode models`
 before `agy models` otherwise). If the CLI is missing or fails on a read-only
 filesystem, `sdw-config check` degrades cleanly to a skipped-catalog warning.
+
+## Claude Code (`claude-code`) Profile
+
+Claude Code 2.1.358 has no `claude models` subcommand, so `sdw-config check`
+never invokes `claude models`. Under a `claude-code` harness it validates
+against the deterministic built-in `claude-aliases` catalog source instead:
+precedence stays `--models <file>` > non-empty `config.availableModels` >
+`claude-aliases`. That source recognizes the host aliases (`opus`, `sonnet`,
+`haiku`, `fable`) and any `ANTHROPIC_*MODEL` env model IDs, and canonical
+`claude-(opus|sonnet|haiku|fable)-*` model IDs validate against it by pattern.
+Host-subagent dispatch maps canonical IDs to those aliases
+(`claude-opus-*` to `opus`, `claude-sonnet-*` to `sonnet`, `claude-haiku-*`
+to `haiku`, `claude-fable-*` to `fable`) and fails closed on unmapped IDs;
+headless `claude -p` keeps canonical `--model` IDs verbatim.
+
+`agent: "claude"` remains accepted as config input and normalizes to the
+canonical `claude-code` agent in `resolveRoleConfig`. Mixed-family models
+(`opencode-go/*`, `gemini-*`) under `claude-code` fail `sdw-config check`
+(`llm_profile_harness`) whether or not `enableMultiAgent` is set.
+
+```json
+{
+  "enableMultiAgent": true,
+  "activeProfile": "claude",
+  "harness": { "adapter": "auto" },
+  "profiles": {
+    "claude": {
+      "implement": { "agent": "claude", "model": "claude-sonnet-4-5", "effort": "high" },
+      "test": { "agent": "claude", "model": "opus", "effort": "medium" },
+      "judge": { "agent": "claude", "model": "haiku", "effort": "low" },
+      "reviewer": { "agent": "claude", "model": "fable", "effort": "default" },
+      "fixer": { "agent": "claude", "model": "current", "effort": "default" },
+      "ship": { "agent": "claude", "model": "current", "effort": "default" },
+      "retro": { "agent": "claude", "model": "current", "effort": "default" },
+      "refine": { "agent": "claude", "model": "current", "effort": "default" }
+    }
+  }
+}
+```
+
+Claude child processes receive only the exact `ANTHROPIC_*` allowlist
+(auth, endpoint, and model variables) alongside `CLAUDE_*` and the generic
+allowlist; unrelated `ANTHROPIC_*` keys and foreign harness markers are
+stripped, and non-Claude children never receive `ANTHROPIC_*` variables.
+
+Automatic `claude` profile selection in `AGENTS.md` section 5.6 is out of
+scope: this document is the Claude profile guidance, and `.sdw/config.json`
+or user profiles are not auto-edited to select it.

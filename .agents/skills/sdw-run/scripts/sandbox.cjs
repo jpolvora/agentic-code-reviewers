@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const cleanupCore = require('../../sdw-cleanup/scripts/cleanup_core.cjs');
 
 const MARKER_REL = path.join('.sdw', 'sandbox', '.sandbox-marker.json');
 
@@ -167,16 +168,66 @@ function copySpecIfMissing(sourceRoot, cloneRoot, specPath, metadata) {
   return { ...metadata, specCopied: true };
 }
 
-function removeTree(dir) {
-  // Windows keeps a junction locked while the directory tree is walked, so drop
-  // the node_modules link first, then retry the recursive removal.
-  const nodeModules = path.join(dir, 'node_modules');
-  if (fs.existsSync(nodeModules)) {
-    try { fs.unlinkSync(nodeModules); } catch (e) {
-      try { fs.rmdirSync(nodeModules); } catch (err) {}
-    }
+// Sandbox removal delegates to the shared cleanup core (00531 AC15): every
+// removal writes a cleanup plan under stateDir/cleanup-plans/ first and then
+// deletes through cleanupCore.applyPlan, confined to the project root or the
+// resolved sandbox parent passed as an allowed root. The explicit
+// `sandbox clean --run-id` invocation (or a confirmed promote removal) is the
+// confirmation bound to that plan.
+function removeSandboxTree(sourceRoot, targetAbs, options = {}) {
+  const rootAbs = path.resolve(sourceRoot);
+  const target = path.resolve(targetAbs);
+  // Windows keeps a junction locked while the tree is walked, so drop the
+  // node_modules link inside the clone first; unlinking the link itself
+  // never touches the linked target tree.
+  for (const linkAbs of [path.join(target, 'node_modules'), path.join(target, 'repo', 'node_modules')]) {
+    try {
+      if (fs.lstatSync(linkAbs).isSymbolicLink()) fs.unlinkSync(linkAbs);
+    } catch (e) {}
   }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  let dirs;
+  try {
+    dirs = cleanupCore.resolveProjectDirs(rootAbs);
+  } catch (e) {
+    dirs = { stateDir: path.join(rootAbs, '.sdw', 'state') };
+  }
+  const insideRoot = cleanupCore.isInside(rootAbs, target);
+  const displayPath = insideRoot ? cleanupCore.normalizeRel(path.relative(rootAbs, target)) : normalizePath(target);
+  const entry = {
+    path: displayPath,
+    category: 'disposable',
+    reason: options.reason || 'sandbox subtree removed by explicit sandbox clean confirmation',
+    evidence: options.evidence || 'sandbox subtree inventory under the resolved sandboxDir; sandbox run metadata names this subtree for the requested run',
+    action: 'delete after confirmed cleanup plan',
+    proposedAction: 'delete after confirmed cleanup plan',
+    risk: cleanupCore.riskForCategory('disposable')
+  };
+  const safeRun = String(options.runId || 'sandbox').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[._-]+/, '') || 'sandbox';
+  const planId = options.planId || `sandbox-clean-${safeRun}`;
+  const scope = {
+    root: '.',
+    kind: 'sandbox',
+    runId: options.runId || null,
+    keepSubpaths: options.keepSubpaths || [],
+    allowedRoots: (options.allowedRoots || []).map((p) => normalizePath(path.resolve(p)))
+  };
+  const plan = cleanupCore.writePlan(cleanupCore.buildPlan({ entries: [entry] }, planId, scope), dirs.stateDir);
+  return cleanupCore.applyPlan(plan, { yes: true, planId: plan.planId }, {
+    root: rootAbs,
+    stateDir: dirs.stateDir,
+    paths: [displayPath],
+    scan: { entries: [entry], worktrees: [] },
+    allowedRoots: options.allowedRoots || []
+  });
+}
+
+function sandboxRemovalFailure(result) {
+  const failed = (result && Array.isArray(result.failed)) ? result.failed : [];
+  const reasons = ((result && result.results) || [])
+    .filter((row) => row.status === 'failed')
+    .map((row) => row.reason)
+    .filter(Boolean);
+  return reasons.length > 0 ? reasons.join('; ') : failed.join(', ');
 }
 
 function copyGitIdentity(sourceRoot, cloneRoot) {
@@ -220,7 +271,13 @@ function cloneSource(sourceRoot, cloneRoot) {
   }
 
   // Rare fallback: a shallow clone that cannot reproduce the exact HEAD commit.
-  removeTree(cloneRoot);
+  const fallbackRemoval = removeSandboxTree(sourceRoot, cloneRoot, {
+    reason: 'shallow sandbox clone did not reproduce the source HEAD; removing it before the local clone fallback',
+    allowedRoots: [path.dirname(path.dirname(path.resolve(cloneRoot)))]
+  });
+  if (fallbackRemoval.failed && fallbackRemoval.failed.length > 0) {
+    throw new Error(`failed to remove shallow sandbox clone at ${normalizePath(cloneRoot)} before fallback clone: ${sandboxRemovalFailure(fallbackRemoval)}`);
+  }
   runGit(sourceRoot, ['clone', '--local', sourceRoot, cloneRoot]);
   runGit(cloneRoot, ['checkout', '--detach', head.sha]);
   return { sourceBranch: head.branch, sourceSha: head.sha, depth: null, singleBranch: false, fallback: true };
@@ -256,7 +313,13 @@ function createSandbox(options = {}) {
     runGit(cloneRoot, ['switch', '-c', branch]);
     runGit(cloneRoot, ['remote', 'remove', 'origin']);
   } catch (err) {
-    try { removeTree(sandboxDir); } catch (cleanupErr) {}
+    try {
+      removeSandboxTree(sourceRoot, sandboxDir, {
+        runId,
+        reason: 'sandbox creation failed; removing the partial sandbox directory',
+        allowedRoots: [parentDir]
+      });
+    } catch (cleanupErr) {}
     throw new Error(`Failed to create sandbox clone: ${err.message}`);
   }
 
@@ -1254,13 +1317,23 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
   if (!originalBranch) {
     refuse('real workspace HEAD is detached (detached HEAD); promotion refused with the real workspace unchanged.');
   }
-  const porcelain = tryGitZ(sourceRoot, ['status', '--porcelain', '-z']);
+  const porcelain = tryGitZ(sourceRoot, ['status', '--porcelain', '-z', '--untracked-files=all']);
   if (porcelain === null) {
     refuse('cannot read the real workspace git status; promotion refused.');
   }
   if (porcelain) {
-    const dirtyFiles = parsePorcelainFiles(porcelain);
-    refuse(`real workspace is dirty (${dirtyFiles.join(', ')}); commit, stash, or remove the dirty files before promoting. Nothing was mutated.`);
+    // Cleanup plan artifacts written by sandbox clean through the shared
+    // core are generated evidence under stateDir/cleanup-plans/, never
+    // promoted work, so they do not dirty the real workspace for promote.
+    let dirtyFiles = parsePorcelainFiles(porcelain);
+    try {
+      const dirs = cleanupCore.resolveProjectDirs(path.resolve(sourceRoot));
+      const plansPrefix = `${normalizePath(path.relative(path.resolve(sourceRoot), path.join(dirs.stateDir, 'cleanup-plans'))).replace(/^\.\//, '')}/`;
+      dirtyFiles = dirtyFiles.filter((file) => !normalizePath(file).replace(/^\.\//, '').startsWith(plansPrefix));
+    } catch (e) {}
+    if (dirtyFiles.length > 0) {
+      refuse(`real workspace is dirty (${dirtyFiles.join(', ')}); commit, stash, or remove the dirty files before promoting. Nothing was mutated.`);
+    }
   }
 
   const slug = metadata.slug || state.specSlug || null;
@@ -1578,13 +1651,19 @@ function promoteSandbox(sourceRootInput, runIdInput, sandboxDir, options = {}) {
 
 function cleanSandbox(sourceRoot, runId, sandboxDir) {
   const metadata = readMetadata(sourceRoot, runId, sandboxDir);
+  const allowedRoots = [sandboxParent(sourceRoot, sandboxDir)];
   if (!metadata) {
     // An interrupted creation can leave the target directory without metadata.
     const orphanDir = getSandboxDir(sourceRoot, runId, sandboxDir);
     if (!fs.existsSync(orphanDir)) throw new Error(`Unknown sandbox run id "${runId}".`);
-    removeTree(orphanDir);
+    const orphanResult = removeSandboxTree(sourceRoot, orphanDir, {
+      runId,
+      reason: 'orphaned sandbox directory without metadata removed by explicit sandbox clean confirmation',
+      allowedRoots
+    });
     if (fs.existsSync(orphanDir)) {
-      throw new Error(`Failed to remove orphaned sandbox directory at ${normalizePath(orphanDir)}. Remove it manually and retry.`);
+      const detail = sandboxRemovalFailure(orphanResult);
+      throw new Error(`Failed to remove orphaned sandbox directory at ${normalizePath(orphanDir)}. Remove it manually and retry.${detail ? ` (${detail})` : ''}`);
     }
     return { runId, status: 'cleaned', orphan: true, removedAt: new Date().toISOString() };
   }
@@ -1594,9 +1673,20 @@ function cleanSandbox(sourceRoot, runId, sandboxDir) {
     console.warn(`[sandbox] Warning: could not refresh report before cleanup: ${err.message}`);
   }
   const cloneRoot = clonePathFromMetadata(sourceRoot, metadata);
-  removeTree(cloneRoot);
+  const keepSubpaths = [
+    normalizePath(path.relative(sourceRoot, getMetadataPath(sourceRoot, runId, sandboxDir))),
+    normalizePath(path.relative(sourceRoot, getReportPath(sourceRoot, runId, sandboxDir)))
+  ];
+  const result = removeSandboxTree(sourceRoot, cloneRoot, {
+    runId,
+    reason: 'sandbox clone subtree removed by explicit sandbox clean confirmation; sandbox.json and report.md are kept',
+    evidence: 'sandbox subtree inventory under the resolved sandboxDir; sandbox.json metadata names this clone subtree for the requested run',
+    keepSubpaths,
+    allowedRoots
+  });
   if (fs.existsSync(cloneRoot)) {
-    throw new Error(`Failed to remove sandbox clone at ${normalizePath(cloneRoot)}. Remove it manually and retry "sandbox clean".`);
+    const detail = sandboxRemovalFailure(result);
+    throw new Error(`Failed to remove sandbox clone at ${normalizePath(cloneRoot)}. Remove it manually and retry "sandbox clean".${detail ? ` (${detail})` : ''}`);
   }
   return updateMetadata(sourceRoot, runId, { status: 'cleaned', cleanedAt: new Date().toISOString() }, sandboxDir);
 }

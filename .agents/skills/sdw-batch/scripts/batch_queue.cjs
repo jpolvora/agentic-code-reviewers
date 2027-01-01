@@ -88,8 +88,7 @@ function loadConfig(targetRoot) {
   let raw = {};
   if (fs.existsSync(configFile)) {
     try {
-      raw = JSON.parse(fs.readFileSync(configFile, 'utf8'))
-        || {};
+      raw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     } catch (e) {
       throw new Error(`invalid .sdw/config.json: ${e.message}`);
     }
@@ -116,6 +115,9 @@ function loadConfig(targetRoot) {
     automation: raw.automation && typeof raw.automation === 'object' && !Array.isArray(raw.automation) ? raw.automation : {},
     branching: raw.branching && typeof raw.branching === 'object' && !Array.isArray(raw.branching) ? raw.branching : {},
     scmProvider: typeof raw.scmProvider === 'string' && raw.scmProvider.trim() ? raw.scmProvider.trim() : 'none',
+    // 00531 AC12: cleanup stays manual unless autoCleanUp is literally true;
+    // absent or false (or any non-boolean) never invokes the cleanup core.
+    autoCleanUp: raw.autoCleanUp === true,
     turboBatch: turboBatchPresent ? raw.turboBatch : 'off',
     turboBatchPresent,
     turboGuardrailMaxAcs: turboGuardrailLimits.acLimit,
@@ -124,6 +126,136 @@ function loadConfig(targetRoot) {
       ? raw.contextCompaction
       : undefined
   };
+}
+
+// Spec 00572: reloadable keys re-read from the primary .sdw/config.json at
+// each item boundary. The snapshot comes from the raw file because
+// loadConfig above returns only the reduced batch config; manifest.policy
+// snapshots stay untouched by reloads. CR-006: keys/stable-stringify/
+// snapshot/digest/candidate/harness resolution are the one shared helper
+// in sdw-config, consumed here and by sdw-run, so the boundary validators
+// cannot drift (batch snapshot semantics are preserved: raw-file values).
+let configReloadHelper = null;
+function getConfigReloadHelper() {
+  if (!configReloadHelper) {
+    const sdwConfig = require('../../sdw-config/scripts/sdw_config.cjs');
+    if (!sdwConfig || typeof sdwConfig.stableConfigStringify !== 'function'
+      || typeof sdwConfig.reloadableSnapshotFromConfig !== 'function'
+      || typeof sdwConfig.configDigestFromSnapshot !== 'function') {
+      throw new Error('sdw-config config-reload helper is unavailable; cannot snapshot reloadable config');
+    }
+    configReloadHelper = sdwConfig;
+  }
+  return configReloadHelper;
+}
+function stableConfigStringify(value) {
+  return getConfigReloadHelper().stableConfigStringify(value);
+}
+
+function readReloadableSnapshot(root) {
+  const resolvedRoot = root ? path.resolve(root) : process.cwd();
+  const configFile = path.join(resolvedRoot, '.sdw', 'config.json');
+  let raw = {};
+  if (fs.existsSync(configFile)) {
+    try {
+      raw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    } catch (e) {
+      throw new Error(`invalid .sdw/config.json: ${e.message}`);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('invalid .sdw/config.json: expected a JSON object');
+    }
+  }
+  return getConfigReloadHelper().reloadableSnapshotFromConfig(raw);
+}
+
+function configDigestFromSnapshot(snapshot) {
+  return getConfigReloadHelper().configDigestFromSnapshot(snapshot);
+}
+
+// Spec 00572 AC4: validate the raw primary-root config at an item boundary
+// before the manifest digest moves or the next item is delegated. The
+// snapshot reader already fails closed on malformed JSON; here the merged
+// schema rules (with the specsDir default filled, as loadConfig does) and
+// the sdw-config (model, agent) compatibility rules name the failing key.
+function validateReloadedBatchConfig(root, options) {
+  const resolvedRoot = root ? path.resolve(root) : process.cwd();
+  const configFile = path.join(resolvedRoot, '.sdw', 'config.json');
+  if (!fs.existsSync(configFile)) return;
+  let raw = null;
+  try {
+    raw = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  } catch (e) {
+    throw new Error(`invalid .sdw/config.json: ${e.message}`);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('invalid .sdw/config.json: expected a JSON object');
+  }
+  // CR-006: the shared candidate builder (specsDir default filled, legacy
+  // profiles-less activeProfile removed) lives in sdw-config.
+  const reloadHelper = getConfigReloadHelper();
+  const candidate = typeof reloadHelper.buildConfigReloadCandidate === 'function'
+    ? reloadHelper.buildConfigReloadCandidate(raw)
+    : { ...raw };
+  const sdwConfig = reloadHelper;
+  if (sdwConfig && typeof sdwConfig.validateConfigSchema === 'function') {
+    const schemaRes = sdwConfig.validateConfigSchema(candidate, resolvedRoot);
+    if (schemaRes && schemaRes.valid === false) {
+      throw new Error(`invalid .sdw/config.json schema: ${(schemaRes.errors || []).join('; ')}`);
+    }
+  }
+  try {
+    const llmConfig = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmConfig && typeof llmConfig.validateProfileHarnessCompatibility === 'function') {
+      // CR-004: resolve the harness explicit-adapter-first via the shared
+      // sdw-config helper (a pinned harness.adapter wins over session
+      // detection, as in sdw-config check and sdw-run), never session-only.
+      let harness = null;
+      try {
+        const env = (options && options.env) || process.env;
+        if (typeof reloadHelper.resolveHarnessForConfigReload === 'function') {
+          harness = reloadHelper.resolveHarnessForConfigReload(candidate, env);
+        } else if (typeof llmConfig.resolveHostHarness === 'function') {
+          harness = llmConfig.resolveHostHarness(candidate, env);
+        } else if (typeof llmConfig.detectSessionHarness === 'function') {
+          harness = llmConfig.detectSessionHarness(env);
+        }
+      } catch (_) {}
+      const mismatches = llmConfig.validateProfileHarnessCompatibility(candidate, harness, {});
+      if (mismatches && mismatches.length > 0) {
+        const detail = mismatches.map((m) => (m && m.message) || `role "${m && m.role}" model "${m && m.model}" is incompatible`).join('\n');
+        throw new Error(`incompatible (model, agent) binding in .sdw/config.json: ${detail}`);
+      }
+    }
+  } catch (e) {
+    if (e && /incompatible \(model, agent\)/.test(e.message || '')) throw e;
+    // Compatibility helper unavailable: schema + JSON checks above still fail closed.
+  }
+}
+
+// One boundary reload per delegated item: establish the baseline digest
+// silently on legacy manifests, emit a single-line notice only when the
+// reloadable subset changed, and persist the digest in the manifest.
+function reloadBatchConfigAtBoundary({ config, manifest, options }) {
+  const snapshot = readReloadableSnapshot(config.root);
+  validateReloadedBatchConfig(config.root, options);
+  const digest = configDigestFromSnapshot(snapshot);
+  if (manifest.configReloadError !== undefined) delete manifest.configReloadError;
+  const priorDigest = typeof manifest.lastConfigDigest === 'string' && manifest.lastConfigDigest ? manifest.lastConfigDigest : null;
+  if (!priorDigest) {
+    manifest.lastConfigDigest = digest;
+    manifest.lastConfigSnapshot = snapshot;
+    saveManifest(config, manifest);
+    return { changed: false, changedKeys: [] };
+  }
+  if (priorDigest === digest) return { changed: false, changedKeys: [] };
+  const prior = manifest.lastConfigSnapshot && typeof manifest.lastConfigSnapshot === 'object' ? manifest.lastConfigSnapshot : {};
+  const changedKeys = getConfigReloadHelper().RELOADABLE_CONFIG_KEYS.filter((key) => stableConfigStringify(prior[key] === undefined ? null : prior[key]) !== stableConfigStringify(snapshot[key]));
+  manifest.lastConfigDigest = digest;
+  manifest.lastConfigSnapshot = snapshot;
+  say(options, `[sdw-batch] config.json reloaded (changed: ${changedKeys.length > 0 ? changedKeys.join(', ') : 'config'}).`);
+  saveManifest(config, manifest);
+  return { changed: true, changedKeys };
 }
 
 function runStateDir(config) {
@@ -381,6 +513,8 @@ function createManifest({ specs, options, config }) {
     },
     total: queue.length,
     currentIndex: 0,
+    lastConfigDigest: configDigestFromSnapshot(readReloadableSnapshot(config.root)),
+    lastConfigSnapshot: readReloadableSnapshot(config.root),
     queue
   };
   saveManifest(config, manifest);
@@ -1814,6 +1948,15 @@ function printSummary(manifest, options = {}) {
       (followUp.failures || []).forEach(failure => console.log(`  ! ${failure.candidateId || 'candidate'}: ${failure.error}`));
     });
   }
+  if (manifest.cleanup && typeof manifest.cleanup === 'object') {
+    const cleanup = manifest.cleanup;
+    console.log('------------------------------------------------------------');
+    console.log('Cleanup');
+    console.log(`cleanup plan ${cleanup.planId || '(none)'}: deleted ${(cleanup.deleted || []).length}, skipped ${(cleanup.skipped || []).length}, failed ${(cleanup.failed || []).length}`);
+    (cleanup.deleted || []).forEach(deletedPath => console.log(`  deleted ${deletedPath}`));
+    (cleanup.reportOnly || []).forEach(entry => console.log(`  report-only ${entry.path} (${entry.category})`));
+    if (cleanup.error) console.log(`  cleanup error: ${cleanup.error}`);
+  }
 }
 
 // Spec 00163 AC2/AC3: terminal transitions stamp the wall-clock end through
@@ -1825,6 +1968,100 @@ function stampItemEndedAt(item) {
 
 function stampManifestEndedAt(manifest) {
   if (manifest && !manifest.endedAt) manifest.endedAt = new Date(Date.now()).toISOString();
+}
+
+// 00531 AC12/AC13: automatic cleanup hook at the terminal queue transition.
+// Absent or false autoCleanUp performs no cleanup call and writes no plan.
+// With autoCleanUp true, the shared sdw-cleanup core scans once, writes a
+// plan scoped to the manifest touched set (batchId, item spec slugs, item
+// run ids), and applies only disposable entries inside that scope. Every
+// other classified path stays report-only. A hook failure is recorded on
+// the manifest and printed in the summary; item statuses and the batch
+// exit code never change (INV10).
+function batchCleanupTouchedSet(manifest) {
+  const tokens = [];
+  const specSlugs = [];
+  const runIds = [];
+  const addTo = (list, value) => {
+    const token = String(value || '').trim();
+    if (token && !list.includes(token)) list.push(token);
+    return token;
+  };
+  addTo(tokens, manifest && manifest.batchId);
+  const items = [
+    ...((manifest && Array.isArray(manifest.queue)) ? manifest.queue : []),
+    ...((manifest && Array.isArray(manifest.items)) ? manifest.items : [])
+  ];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const slug = addTo(specSlugs, item.slug || item.specSlug)
+      || addTo(specSlugs, item.spec ? path.basename(String(item.spec), path.extname(String(item.spec))) : null);
+    if (slug) addTo(tokens, slug);
+    const runId = addTo(runIds, item.runId);
+    if (runId) addTo(tokens, runId);
+  }
+  return { tokens, specSlugs, runIds };
+}
+
+function runAutoCleanupOnFinish(manifest, config) {
+  if (!config || config.autoCleanUp !== true) return;
+  const safeBatch = String((manifest && manifest.batchId) || 'batch').replace(/[^A-Za-z0-9._-]+/g, '-');
+  const planId = `batch-cleanup-${safeBatch}`;
+  try {
+    const core = require('../../sdw-cleanup/scripts/cleanup_core.cjs');
+    const data = core.scanProject(config.root);
+    const dirs = core.resolveProjectDirs(config.root);
+    const touched = batchCleanupTouchedSet(manifest);
+    const tokens = touched.tokens;
+    const inScopePaths = (data.entries || [])
+      .filter((entry) => entry.category === 'disposable')
+      .filter((entry) => tokens.some((token) => core.normalizeRel(entry.path).includes(token)))
+      .map((entry) => core.normalizeRel(entry.path));
+    const scope = {
+      root: '.',
+      batchId: manifest.batchId || null,
+      specSlugs: touched.specSlugs,
+      runIds: touched.runIds,
+      touched: tokens,
+      paths: inScopePaths
+    };
+    const plan = core.writePlan(core.buildPlan(data, planId, scope), dirs.stateDir);
+    let result = { deleted: [], skipped: [], failed: [], results: [] };
+    if (plan.entries.length > 0) {
+      result = core.applyPlan(plan, { yes: true, planId: plan.planId }, {
+        root: config.root,
+        stateDir: dirs.stateDir,
+        paths: plan.entries.map((entry) => entry.path)
+      });
+    }
+    const plannedPaths = new Set(plan.entries.map((entry) => entry.path));
+    const reportOnly = (plan.reportEntries || [])
+      .filter((entry) => !plannedPaths.has(entry.path))
+      .map((entry) => ({ path: entry.path, category: entry.category, risk: entry.risk }));
+    manifest.cleanup = {
+      planId: plan.planId,
+      entryHash: plan.entryHash || plan.hash,
+      counts: data.counts || {},
+      deleted: result.deleted || [],
+      skipped: result.skipped || [],
+      failed: result.failed || [],
+      reportOnly,
+      error: (result.failed && result.failed.length > 0)
+        ? `cleanup apply failed for ${result.failed.join(', ')}`
+        : null
+    };
+  } catch (err) {
+    manifest.cleanup = {
+      planId,
+      entryHash: null,
+      counts: {},
+      deleted: [],
+      skipped: [],
+      failed: [],
+      reportOnly: [],
+      error: String((err && err.message) || err)
+    };
+  }
 }
 
 function finishFailure(manifest, config, item, exitCode, message, options, continueOnError) {
@@ -2068,6 +2305,18 @@ function executeQueue(manifest, config, options) {
         say(options, `[sdw-batch] Context check at item boundary for "${item.slug}": proceed (${gate.reason}).`);
       }
       saveManifest(config, manifest);
+    }
+
+    // Spec 00572: reload primary-root reloadable config before delegating
+    // this item; an invalid file fails closed without delegating the item.
+    try {
+      reloadBatchConfigAtBoundary({ config, manifest, options });
+    } catch (err) {
+      manifest.status = 'paused';
+      manifest.configReloadError = err && err.message ? err.message : String(err);
+      saveManifest(config, manifest);
+      say(options, `[sdw-batch] config.json reload failed: ${manifest.configReloadError}`);
+      return 1;
     }
 
     manifest.currentIndex = i;
@@ -2317,6 +2566,8 @@ function executeQueue(manifest, config, options) {
   if (manifest.status === 'completed') delete manifest.loopError;
   stampManifestEndedAt(manifest);
   saveManifest(config, manifest);
+  runAutoCleanupOnFinish(manifest, config);
+  saveManifest(config, manifest);
   printSummary(manifest, options);
   return manifest.status === 'completed' ? 0 : 1;
 }
@@ -2380,6 +2631,13 @@ function runBatch(specs, options = {}) {
 }
 
 function resumeBatch(batchId, options = {}) {
+  // Spec 00572: the options-only overload resumes the latest manifest, so a
+  // schema/JSON-invalid config fails closed at the item boundary instead of
+  // being masked by a missing-manifest lookup against the wrong root.
+  if (batchId && typeof batchId === 'object' && !Array.isArray(batchId)) {
+    options = batchId;
+    batchId = options.batchId || undefined;
+  }
   const config = loadConfig(options.root);
   const manifest = loadManifest(config, batchId);
   if (!manifest) {
@@ -2666,6 +2924,8 @@ module.exports = {
   reconcileBatchIssueClosure,
   recoverFollowUps,
   resolveAutoMerge,
+  reloadBatchConfigAtBoundary,
+  readReloadableSnapshot,
   resolveSpec,
   resumeBatch,
   runBatch,

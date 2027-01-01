@@ -37,29 +37,25 @@ Written at `{areasDir}/area-<slug>.md` (default `{fileDir}/constitution/area-<sl
 <!-- sdw-constitution:agent-state area:<slug> -->
 <!-- synthesized-through: 12 -->
 ## Current state
-<synthesized prose written by the agent from whole-specification reading>
-## Requirements
-- <requirement bullets>
-## Acceptance criteria
-- <acceptance bullets, including invariants and failure cases>
+<2–4 paragraphs of human-friendly prose explaining what the area does, how it works end to end, and how it fits with neighboring areas>
 ## Architecture & stack
 - <architecture/stack bullets; binding observable contracts distinguished from the current replaceable stack choice>
 ## Business rules
-- <business-rule bullets>
+- <present-tense invariants and key rules in plain prose>
 ## Features / behavior
-- <feature/behavior bullets>
+- <concise capability summary explaining how features behave today>
 ## Data & state
-- <data/state bullets>
+- <files, schemas, and state artifacts persisted or read>
 ## Configuration
-- <concrete config-key bullets>
+- <concrete config keys and defaults>
 ## Interfaces
-- <concrete interface, CLI, and exit-code bullets>
+- <concrete CLI commands, flags, APIs, and exit codes>
 ## Constraints
-- <constraint bullets>
+- <runtime, portability, dependency, and safety boundaries>
 ## Vocabulary
-- <vocabulary bullets>
+- <authoritative domain terms>
 ## Target files
-- `<concrete target file path declared by the constitution>`
+- `<optional concrete target file path declared by the constitution>`
 <!-- /sdw-constitution:agent-state -->
 
 ## Delivered features
@@ -68,6 +64,8 @@ Written at `{areasDir}/area-<slug>.md` (default `{fileDir}/constitution/area-<sl
 | 00001 | <specification title> |
 <!-- /sdw-constitution:managed -->
 ```
+
+Write every area as a concise technical guide for a human reader, **not** a copy of specification bodies: avoid raw `## Requirements` / `## Acceptance criteria` dumps, never paste `ACn:` / `Criterion n:` prefixes, and never repeat the same bullet across sections. History lives only in *Delivered features* and the router ledger.
 
 The agent-state block spans the whole area body (Current state plus the reconstructive sections) between the managed frame and the script-written *Delivered features* table. The script never regenerates sections the agent owns. When split, the router keeps only the one-line area summary, the specification count per area, and a relative, resolvable link to each subfile.
 
@@ -83,7 +81,7 @@ The agent-state block spans the whole area body (Current state plus the reconstr
 
 - The agent authors the reconstructive sections inside the area's agent-state block from its understanding of the implemented specifications as whole artifacts. The format is independent of the specification body shape: the script never reads or classifies specification body headings, paragraphs, or bullets.
 - Architecture/stack content (per area, and projected into the router's *Project architecture* section from the areas' agent-state architecture sections) distinguishes binding observable contracts (CLI surface, configuration schema, interfaces, file formats, exit codes) from the current stack choice, which is recorded as replaceable by an equivalent stack.
-- Completeness gate: `check` reads the bundle on disk and emits `warning:` lines naming the area (or the project-level architecture) and the section when a reconstructive section (architecture/stack, business rules, features/behavior, data/state, interfaces, configuration, constraints, vocabulary) is missing or placeholder-only (empty or `TBD`/`TODO`/`placeholder`-style body). A missing agent-state block is drift (`current-state-missing: <area>`). Warnings do not fail a default `check` (exit stays `0` unless drift is present); `check --strict` fails on warnings.
+- Completeness and prose-hygiene gate: `check` reads the bundle on disk and emits `warning:` lines naming the area (or the project-level architecture) and the section when a reconstructive section (architecture/stack, business rules, features/behavior, data/state, interfaces, configuration, constraints, vocabulary) is missing or placeholder-only (empty or `TBD`/`TODO`/`placeholder`-style body). It also emits `prose-hygiene:` warnings when an area's `agent-state` block contains raw `ACn:`/`Criterion n:` bullets or repeats duplicate bullets (40+ chars normalized). A missing agent-state block is drift (`current-state-missing: <area>`). Warnings do not fail a default `check` (exit stays `0` unless drift is present); `check --strict` fails on warnings.
 - Code evidence (constitution-declared surfaces): only concrete surfaces the constitution itself declares in its area bodies are checked, and only target files the constitution names are read. A declared config key, interface, or exit code is confirmed only when it appears in the constitution's declared target files; a declared target file is confirmed only when it exists inside the project root. Unconfirmed surfaces are reported by `check` as `spec-vs-code discrepancy:` drift lines naming the surface; undeclared code is never flagged and the script never parses a specification body for surfaces.
 - A failed fold writes nothing: `update --spec` with no slug value (or an empty `--spec=`/`--root` value) is rejected with a descriptive `--spec requires a slug value` style error before any constitution file is written.
 

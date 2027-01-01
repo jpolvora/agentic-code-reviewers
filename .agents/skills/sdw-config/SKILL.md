@@ -36,7 +36,7 @@ The active skills directory is resolved from `--skills-root`, then `SDW_SKILLS_R
 
 1. `--models <path>`: a text file with one model ID per line; blank lines and `#` comments are ignored.
 2. `availableModels`: an array of model ID strings in `.sdw/config.json`.
-3. `opencode models`: the host command, read once and matched exactly.
+3. The active harness models command, read once and matched exactly: `claude-aliases` (the built-in `opus`/`sonnet`/`haiku`/`fable` aliases plus any `ANTHROPIC_*MODEL` env model IDs) under claude-code, which never shells out to a `claude models` command; `agy models` then `opencode models` under antigravity; `opencode models` then `agy models` otherwise.
 4. No catalog: an absent automatic catalog (no `--models`, no `availableModels`, missing or empty host command) skips the check with a warning and an unchanged exit code. An explicitly passed `--models` file that is missing or unreadable fails the check.
 
 `current` is the default for every `llmConfig` role: it inherits the host agent's model and is never looked up in the catalog.

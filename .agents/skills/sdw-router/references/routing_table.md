@@ -277,6 +277,19 @@ When evaluating a user turn, the router applies four strict precedence tiers:
   - "Append changelog entry for spec 00403"
   - "/sdw-changelog"
 
+### Skill: `sdw-cleanup`
+- **Skill Reference**: [`skills/sdw-cleanup/SKILL.md`](../../sdw-cleanup/SKILL.md)
+- **Domain**: Working-tree hygiene authority that scan-classifies every dirty path, worktree, and sandbox subtree and mutates only through confirmed, plan-bound cleanup actions.
+- **Explicit Invocations**: `/sdw-cleanup`, `@sdw-cleanup`, `sdw-cleanup`
+- **Subcommands**: `sdw-cleanup scan`, `sdw-cleanup clean`, `sdw-cleanup stash`, `sdw-cleanup restore`, `sdw-cleanup branches`, `sdw-cleanup worktrees`
+- **Trigger Keywords**:
+  - `sdw-cleanup`, `clean up my working tree`, `clean up the working tree`, `working tree cleanup`, `working-tree cleanup`, `working tree hygiene`, `working-tree hygiene`
+  - `cleanup my working tree`, `hygiene scan`, `disposable artifacts`, `cleanup plan`
+- **Typical Prompts**:
+  - "clean up my working tree"
+  - "scan my working tree for disposable artifacts"
+  - "/sdw-cleanup scan"
+
 ### Skill: `sdw-retro`
 - **Skill Reference**: [`skills/sdw-retro/SKILL.md`](../../sdw-retro/SKILL.md)
 - **Domain**: Retrospective over a completed `sdw-run` session reporting evidence-bound friction signals, transcript command slips, and improvement candidates.

@@ -388,6 +388,14 @@ function buildJudgeEnvelope(options) {
   } catch (_) {
     // keep judge-provided values
   }
+  // Spec 00515 AC4: fail closed before any judge prompt/envelope emission
+  // when the judge role is the host agent with an incompatible model.
+  if (merged.enableMultiAgent === true) {
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmMod && typeof llmMod.resolveDispatchChannel === 'function') {
+      llmMod.resolveDispatchChannel(merged, 'judge', { env: (options && options.env) || process.env });
+    }
+  }
   // Spec 00080 AC8: unavailable configured model falls back to "current".
   // Spec 00221 AC4: record requestedModel/fallback provenance on the envelope.
   if (resolvedModel && resolvedModel !== 'current' && requestedModel && requestedModel !== resolvedModel) {
@@ -490,8 +498,36 @@ function buildJudgeEnvelope(options) {
         maxRetries: runnerConfig.maxRetries
       });
       envelope.agent = agent;
-      envelope.multiAgent = { agent, model: resolvedModel, effort: effectiveEffort, role: 'judge', cwd, promptFile: paths.promptFileAbs };
-      envelope.runnerCommand = command;
+      // Spec 00515 AC1/AC2: llm_config is the sole dispatchChannel producer;
+      // host-subagent judges omit the CLI runner command entirely.
+      const dispatchChannel = (resolvedRole && resolvedRole.dispatchChannel) || 'cli-runner';
+      envelope.dispatchChannel = dispatchChannel;
+      envelope.multiAgent = { agent, model: resolvedModel, effort: effectiveEffort, role: 'judge', cwd, promptFile: paths.promptFileAbs, dispatchChannel };
+      if (dispatchChannel !== 'host-subagent') {
+        envelope.runnerCommand = command;
+      } else if (typeof runner.writeNativeDispatchRecord === 'function') {
+        // Spec 00515 AC6: a host-subagent judge dispatch writes a
+        // lightweight native record (no PID); score submit closes it by
+        // the dispatchId carried on this envelope.
+        try {
+          const native = runner.writeNativeDispatchRecord({
+            stateDir: resolvedStateDir,
+            role: 'judge',
+            agent,
+            model: resolvedModel || null,
+            effort: effectiveEffort || null,
+            runId: runId || null,
+            step: 5,
+            promptFile: paths.promptFileAbs,
+            evidenceFile: paths.verdictFileAbs,
+            timeoutMs: (judge && judge.timeoutMs) || (merged.implementation && merged.implementation.timeoutMs) || null
+          });
+          if (native) {
+            envelope.dispatchId = native.dispatchId;
+            envelope.multiAgent.dispatchId = native.dispatchId;
+          }
+        } catch (_) {}
+      }
     } catch (_) {}
   }
   // Forward the Step 4 gate-reuse descriptor to the fresh-context judge so it
@@ -876,6 +912,31 @@ function buildJudgePrompt(options) {
   lines.push('');
   lines.push(renderJudgeGateSection(options.gateReuse));
   lines.push('');
+  // Spec 00515 AC11: emit concrete host-native subagent instruction block for judge prompts when host-subagent.
+  const judgeMulti = options.multiAgent && typeof options.multiAgent === 'object' ? options.multiAgent : null;
+  if (judgeMulti && judgeMulti.dispatchChannel === 'host-subagent') {
+    let nativeBlock = '';
+    try {
+      const harnessAdapters = require('./harness_adapters.cjs');
+      if (harnessAdapters && typeof harnessAdapters.formatHostNativeDispatch === 'function') {
+        const formatted = harnessAdapters.formatHostNativeDispatch(judgeMulti.agent, {
+          role: 'judge',
+          model: judgeMulti.model || options.model || (judge && judge.model) || 'current',
+          effort: judgeMulti.effort || options.effort || (judge && judge.effort) || 'default',
+          promptFile: judgeMulti.promptFile || ''
+        }, { config: options.config, env: options.env });
+        nativeBlock = (formatted && (formatted.instruction || formatted.block || formatted.text)) || '';
+      }
+    } catch (e) {
+      if (e && /fail-closed/i.test(String(e.message || ''))) throw e;
+    }
+    if (!nativeBlock) {
+      nativeBlock = `Dispatch this task through the native subagent mechanism of host harness "${judgeMulti.agent}" (model: ${judgeMulti.model || options.model || 'current'}, effort: ${judgeMulti.effort || options.effort || 'default'}). No CLI runner command is used for this role.`;
+    }
+    lines.push('## Multi-Agent Dispatch');
+    lines.push(`- ${nativeBlock}`);
+    lines.push('');
+  }
 
   const judgeMeta = [];
   if (judge && judge.model) judgeMeta.push(`model=${judge.model}`);

@@ -7,14 +7,16 @@
 // Node.js built-ins only; no shell interpolation of prompt content.
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const harnessAdapters = require('./harness_adapters.cjs');
+const runnerRegistry = require('./runners/registry.cjs');
 
 const LLM_ROLES = ['implement', 'test', 'judge', 'reviewer', 'fixer', 'ship', 'retro', 'refine'];
 const DEFAULT_TIMEOUT_MS = 1800000;
-const PREFLIGHT_PROBE_TIMEOUT_MS = 3000;
+const PREFLIGHT_PROBE_TIMEOUT_MS = 15000;
 const RUNNER_DEFAULTS = {
   pollIntervalMs: 5000,
   idleTimeoutMs: 300000,
@@ -32,29 +34,6 @@ function isFatalNonRetryableOutput(text) {
   if (text === undefined || text === null || text === '') return false;
   return FATAL_NON_RETRYABLE_PATTERN.test(String(text));
 }
-
-// Canonical agent -> CLI binary on PATH (spec 00411 settled decision 2).
-const AGENT_BINARIES = {
-  antigravity: 'agy',
-  opencode: 'opencode',
-  dsh: 'dsh',
-  'claude-code': 'claude',
-  claude: 'claude',
-  cursor: 'agent',
-  muse: 'muse'
-};
-// Agents with no external CLI subprocess: host-native instruction mode only.
-const NO_CLI_AGENTS = new Set(['generic', 'cursor-sdk', 'auto']);
-
-const AGY_ROLE_MODES = {
-  judge: 'plan',
-  reviewer: 'plan',
-  implement: 'accept-edits',
-  test: 'accept-edits',
-  fixer: 'accept-edits'
-};
-const ENV_ALLOWLIST = ['PATH', 'HOME', 'USERPROFILE', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'NODE_OPTIONS'];
-const ENV_PREFIXES = ['OPENCODE_', 'ANTIGRAVITY_', 'AGY_', 'CLAUDE_', 'CURSOR_', 'MUSE_', 'DSH_'];
 
 const TASK_ROLE_TO_LLM_ROLE = {
   implementation: 'implement', implement: 'implement', implementation_worker: 'implement',
@@ -74,16 +53,33 @@ function taskRoleToLlmRole(role) {
 function normalizeAgent(agent) {
   if (typeof agent !== 'string' || !agent.trim()) return null;
   const trimmed = agent.trim().toLowerCase();
-  const canonical = harnessAdapters.resolveCanonicalAdapter(trimmed);
-  if (canonical) return canonical;
-  if (trimmed === 'claude') return 'claude-code';
-  return trimmed;
+  try {
+    return runnerRegistry.createRunner(trimmed, {}).descriptor.id;
+  } catch (_) {
+    return trimmed;
+  }
 }
 
 function agentBinaryFor(agent) {
   const canonical = normalizeAgent(agent);
-  if (!canonical || NO_CLI_AGENTS.has(canonical)) return null;
-  return AGENT_BINARIES[canonical] || null;
+  if (!canonical) return null;
+  try {
+    return runnerRegistry.createRunner(canonical, {}).descriptor.binary || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function buildAgentBinariesMap() {
+  const map = {};
+  for (const RunnerClass of runnerRegistry.RUNNER_REGISTRY) {
+    const descriptor = RunnerClass.descriptor || {};
+    if (!descriptor.binary) continue;
+    map[descriptor.id] = descriptor.binary;
+    for (const alias of descriptor.aliases || []) map[alias] = descriptor.binary;
+    for (const configId of descriptor.configAgentIds || []) map[configId] = descriptor.binary;
+  }
+  return map;
 }
 
 function isExecutableFile(file) {
@@ -115,17 +111,13 @@ function findBinaryOnPath(binary, env) {
 
 function sanitizedEnv(env, agent) {
   const source = env && typeof env === 'object' ? env : process.env;
-  const out = {};
-  for (const key of ENV_ALLOWLIST) {
-    if (source[key] !== undefined) out[key] = source[key];
+  const canonical = normalizeAgent(agent);
+  if (canonical) {
+    try {
+      return runnerRegistry.createRunner(canonical, {}).sanitizeEnv(source);
+    } catch (_) {}
   }
-  for (const key of Object.keys(source)) {
-    if (ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) && source[key] !== undefined) {
-      out[key] = source[key];
-    }
-  }
-  delete out.NODE_TEST_CONTEXT;
-  return out;
+  return runnerRegistry.createRunner('generic', {}).sanitizeEnv(source);
 }
 
 function loadConfigAtRoot(root) {
@@ -385,7 +377,64 @@ function runnerRecordDeadlineExceeded(record, nowMs = Date.now()) {
   return Number.isFinite(startedMs) && Number.isFinite(timeoutMs) && timeoutMs > 0 && nowMs - startedMs >= timeoutMs;
 }
 
-function runnerRecordStale(record, nowMs = Date.now()) {
+// Spec 00515 INV5: legacy runner records written before the dispatch
+// channel existed (no `dispatchChannel` field) read as `cli-runner` and
+// keep the PID-based watchdog semantics below.
+function normalizedDispatchChannel(record) {
+  return record && record.dispatchChannel === 'host-subagent' ? 'host-subagent' : 'cli-runner';
+}
+
+function loadRunStatesById(stateDir) {
+  const byId = new Map();
+  let names = [];
+  try {
+    names = fs.readdirSync(stateDir).filter((name) => name.endsWith('.state.json'));
+  } catch (_) {
+    return byId;
+  }
+  for (const name of names) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      byId.set(String(parsed.runId || name.replace(/\.state\.json$/, '')), parsed);
+    } catch (_) {}
+  }
+  return byId;
+}
+
+// Spec 00515 AC7: a host-subagent record is advanced past when its step
+// is no longer the run's awaiting step (step status terminal, or the
+// run's current step moved beyond the record's step).
+function nativeRecordAdvanced(record, runState) {
+  if (!record || !runState || typeof runState !== 'object') return false;
+  const recordStep = Number(record.step);
+  if (!Number.isFinite(recordStep)) return false;
+  const steps = runState.steps && typeof runState.steps === 'object' && !Array.isArray(runState.steps)
+    ? runState.steps
+    : null;
+  const stepEntry = steps ? steps[String(recordStep)] : null;
+  const stepStatus = stepEntry && typeof stepEntry.status === 'string' ? stepEntry.status : null;
+  if (stepStatus && !/await|pending|in_progress|dispatched|running/i.test(stepStatus)) return true;
+  let currentStep = null;
+  const rawCurrent = runState.step !== undefined && runState.step !== null
+    ? Number(runState.step)
+    : (typeof runState.currentStep === 'number' ? runState.currentStep : null);
+  if (Number.isFinite(rawCurrent)) currentStep = rawCurrent;
+  if (currentStep === null && steps) {
+    const keys = Object.keys(steps).map((key) => Number(key)).filter((n) => Number.isFinite(n));
+    if (keys.length > 0) currentStep = Math.max(...keys);
+  }
+  return currentStep !== null && recordStep < currentStep;
+}
+
+function runnerRecordStale(record, nowMs = Date.now(), runState = null) {
+  if (!record) return false;
+  if (normalizedDispatchChannel(record) === 'host-subagent') {
+    // Spec 00515 AC7/INV4: host-subagent records never use PID liveness;
+    // stale means timed out or left behind by an advanced step.
+    if (record.status !== 'native_dispatched') return false;
+    return runnerRecordDeadlineExceeded(record, nowMs) || nativeRecordAdvanced(record, runState);
+  }
   if (!isActiveRunnerRecord(record)) return false;
   const pid = Number.isInteger(record.pid) ? record.pid : null;
   const dead = pid !== null && pid > 0 && !isPidAlive(pid);
@@ -445,6 +494,97 @@ function writeRunnerRecordFile(recordPath, record) {
   }
 }
 
+// Keep dispatch IDs and derived runner record filenames strictly single-segment
+// inside `{stateDir}/runner/` (no separators, traversal dots, or control chars).
+function sanitizeDispatchId(value, fallback = 'dispatch') {
+  const cleaned = String(value === undefined || value === null ? '' : value)
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '');
+  return cleaned || fallback;
+}
+
+// Spec 00515 AC6/INV4: host-subagent dispatches write a lightweight
+// record under `{stateDir}/runner/` with no pid/pgid and no watchdog
+// semantics; the matching finish command closes it by dispatchId.
+// Re-emitting the identical envelope (same run/role/step/task plus
+// agent/model/effort/promptFile/evidenceFile/timeoutMs while still
+// native_dispatched) returns the existing record instead of duplicating.
+function writeNativeDispatchRecord(input = {}) {
+  if (!input.stateDir) return null;
+  const stateDir = path.resolve(String(input.stateDir));
+  const role = input.role || 'dispatch';
+  const runId = input.runId || null;
+  const stepRaw = Number(input.step);
+  const step = Number.isInteger(stepRaw) && input.step !== undefined && input.step !== null && String(input.step).trim() !== ''
+    ? stepRaw
+    : null;
+  const taskId = input.taskId || null;
+  const agent = input.agent || null;
+  const model = input.model || null;
+  const effort = input.effort || null;
+  const promptFile = input.promptFile || null;
+  const evidenceFile = input.evidenceFile || null;
+  const timeoutMs = Number(input.timeoutMs) > 0 ? Number(input.timeoutMs) : null;
+  const hasExplicitDispatchId = input.dispatchId !== undefined && input.dispatchId !== null && String(input.dispatchId).trim() !== '';
+  const requestedDispatchId = hasExplicitDispatchId ? sanitizeDispatchId(input.dispatchId, '') : null;
+  const dispatchId = requestedDispatchId || makeDispatchId(role);
+  try {
+    const { entries } = listRunnerRecords(stateDir);
+    const existing = entries.map((entry) => entry.record).find((record) => record
+      && record.dispatchChannel === 'host-subagent'
+      && record.status === 'native_dispatched'
+      && (!requestedDispatchId || record.dispatchId === requestedDispatchId)
+      && record.role === role
+      && (record.runId || null) === runId
+      && (Number.isInteger(record.step) ? record.step : null) === step
+      && (record.taskId || null) === taskId
+      && (record.agent || null) === agent
+      && (record.model || null) === model
+      && (record.effort || null) === effort
+      && (record.promptFile || null) === promptFile
+      && (record.evidenceFile || null) === evidenceFile
+      && (Number(record.timeoutMs) > 0 ? Number(record.timeoutMs) : null) === timeoutMs);
+    if (existing) return existing;
+  } catch (_) {}
+  const runnerDir = path.resolve(stateDir, 'runner');
+  const recordPath = path.resolve(runnerDir, `${dispatchId}.json`);
+  if (!recordPath.startsWith(runnerDir + path.sep)) return null;
+  const record = {
+    dispatchId,
+    dispatchChannel: 'host-subagent',
+    status: 'native_dispatched',
+    role,
+    agent,
+    model,
+    effort,
+    runId,
+    step,
+    startedAt: new Date().toISOString(),
+    timeoutMs
+  };
+  if (taskId) record.taskId = taskId;
+  if (promptFile) record.promptFile = promptFile;
+  if (evidenceFile) record.evidenceFile = evidenceFile;
+  writeRunnerRecordFile(recordPath, record);
+  return record;
+}
+
+function closeNativeDispatchRecord(input = {}) {
+  if (!input.stateDir || !input.dispatchId) return null;
+  const stateDir = path.resolve(String(input.stateDir));
+  const status = input.status === 'failed' ? 'failed' : 'completed';
+  const { entries } = listRunnerRecords(stateDir);
+  const entry = entries.find((candidate) => candidate.record
+    && candidate.record.dispatchId === input.dispatchId
+    && candidate.record.dispatchChannel === 'host-subagent'
+    && candidate.record.status === 'native_dispatched');
+  if (!entry) return null;
+  const updated = { ...entry.record, status, endedAt: new Date().toISOString() };
+  writeRunnerRecordFile(entry.recordPath, updated);
+  return updated;
+}
+
 async function reconcileRunnerRecords(input, maybeOptions = {}) {
   const { root, stateDir, runnerConfig } = normalizeRunnerLookup(input, maybeOptions);
   const { entries, warnings } = listRunnerRecords(stateDir);
@@ -452,6 +592,9 @@ async function reconcileRunnerRecords(input, maybeOptions = {}) {
   const nowMs = Date.now();
   for (const entry of entries) {
     const record = entry.record;
+    // Spec 00515 AC7: PID orphan reconciliation never touches
+    // host-subagent records (they carry no PID by construction).
+    if (normalizedDispatchChannel(record) === 'host-subagent') continue;
     if (!isActiveRunnerRecord(record)) continue;
     const pid = Number.isInteger(record.pid) ? record.pid : null;
     const pgid = Number.isInteger(record.pgid) ? record.pgid : pid;
@@ -492,15 +635,25 @@ async function reconcileRunnerRecords(input, maybeOptions = {}) {
 function getRunnerStatus(input, maybeOptions = {}) {
   const { stateDir } = normalizeRunnerLookup(input, maybeOptions);
   const { entries, warnings } = listRunnerRecords(stateDir);
+  const runStates = loadRunStatesById(stateDir);
   const nowMs = Date.now();
-  const records = entries.map((entry) => ({ ...entry.record, stale: runnerRecordStale(entry.record, nowMs) }));
+  const records = entries.map((entry) => ({
+    ...entry.record,
+    dispatchChannel: normalizedDispatchChannel(entry.record),
+    stale: runnerRecordStale(
+      entry.record,
+      nowMs,
+      entry.record.runId ? runStates.get(String(entry.record.runId)) || null : null
+    )
+  }));
   return { ok: true, records, warnings };
 }
 
 function makeDispatchId(role) {
   dispatchCounter += 1;
   const suffix = crypto.randomBytes(4).toString('hex');
-  return `${role || 'dispatch'}-${Date.now()}-${process.pid}-${dispatchCounter}-${suffix}`;
+  const safeRole = sanitizeDispatchId(role, 'dispatch');
+  return `${safeRole}-${Date.now()}-${process.pid}-${dispatchCounter}-${suffix}`;
 }
 
 function resolveRoleAgent(role, config, env) {
@@ -509,29 +662,77 @@ function resolveRoleAgent(role, config, env) {
     if (llmMod && typeof llmMod.resolveRoleConfig === 'function') {
       const resolved = llmMod.resolveRoleConfig(config || {}, role, { env: env || process.env });
       if (resolved && resolved.agent) {
+        const host = typeof llmMod.resolveHostHarness === 'function'
+          ? (normalizeAgent(llmMod.resolveHostHarness(config || {}, env || process.env)) || resolved.agent)
+          : resolved.agent;
         return {
           agent: normalizeAgent(resolved.agent) || resolved.agent,
           model: resolved.model || null,
-          effort: resolved.effort || null
+          effort: resolved.effort || null,
+          dispatchChannel: resolved.dispatchChannel !== undefined ? resolved.dispatchChannel : null,
+          incompatible: resolved.dispatchChannel === null,
+          host
         };
       }
     }
   } catch (_) {}
-  return { agent: null, model: null, effort: null };
+  return { agent: null, model: null, effort: null, dispatchChannel: null, incompatible: false, host: null };
 }
 
-function probeRunnable(binaryPath, env, options = {}) {
-  if (typeof options.probe === 'function') return options.probe(binaryPath);
-  const result = spawnSync(binaryPath, ['--version'], {
-    encoding: 'utf8',
-    timeout: options.probeTimeoutMs || PREFLIGHT_PROBE_TIMEOUT_MS,
-    env: sanitizedEnv(env, null)
-  });
-  if (result.error) {
-    if (result.error.code === 'ETIMEDOUT') return false;
-    return false;
+function normalizeProbeResult(raw) {
+  if (raw === true) return { ok: true, errorCode: null, signal: null, timedOut: false };
+  if (raw === false || raw === undefined || raw === null) {
+    return { ok: false, errorCode: null, signal: null, timedOut: false };
   }
-  return true;
+  if (typeof raw === 'object') {
+    const errorCode = raw.errorCode || raw.code || (raw.error && raw.error.code) || null;
+    return {
+      ok: Boolean(raw.ok),
+      errorCode,
+      signal: raw.signal || null,
+      timedOut: Boolean(raw.timedOut || errorCode === 'ETIMEDOUT')
+    };
+  }
+  return { ok: Boolean(raw), errorCode: null, signal: null, timedOut: false };
+}
+
+// Spec 00549 AC2/AC3: retry exactly once on a transient ETIMEDOUT; every
+// other failure (ENOENT, EACCES, ...) fails immediately, fail-closed.
+function probeRunnable(binaryPath, env, options = {}) {
+  const attemptProbe = () => {
+    if (typeof options.probe === 'function') {
+      try {
+        return normalizeProbeResult(options.probe(binaryPath));
+      } catch (err) {
+        const errorCode = err && err.code ? err.code : null;
+        return { ok: false, errorCode, signal: null, timedOut: errorCode === 'ETIMEDOUT' };
+      }
+    }
+    const result = spawnSync(binaryPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: options.probeTimeoutMs || PREFLIGHT_PROBE_TIMEOUT_MS,
+      env: sanitizedEnv(env, null)
+    });
+    if (result.error) {
+      const errorCode = result.error.code || null;
+      return { ok: false, errorCode, signal: result.signal || null, timedOut: errorCode === 'ETIMEDOUT' };
+    }
+    if (result.signal) {
+      return { ok: false, errorCode: null, signal: result.signal, timedOut: false };
+    }
+    if (result.status !== 0) {
+      return {
+        ok: false,
+        errorCode: result.status === null ? null : `EXIT_${result.status}`,
+        signal: null,
+        timedOut: false
+      };
+    }
+    return { ok: true, errorCode: null, signal: null, timedOut: false };
+  };
+  const first = attemptProbe();
+  if (first.ok || !first.timedOut) return first;
+  return attemptProbe();
 }
 
 function runPreflight(options = {}) {
@@ -548,10 +749,42 @@ function runPreflight(options = {}) {
     : [...LLM_ROLES];
   const checked = [];
   const failures = [];
+  // Spec 00549 AC1/NS3: probe each unique binaryPath at most once per
+  // runPreflight() call and reuse the cached outcome for every role
+  // sharing that binary, so shared roles never disagree within a call.
+  const probeCache = new Map();
   for (const role of requested) {
     const resolved = resolveRoleAgent(role, config, env);
     const agent = normalizeAgent(resolved.agent) || resolved.agent || 'generic';
     const binary = agentBinaryFor(agent);
+    // Spec 00515 AC4: fail closed when llm_config marks a host-agent role
+    // incompatible with the detected host instead of masking null or
+    // reporting ok.
+    if (resolved.incompatible) {
+      let reason = `Dispatch fail-closed: role "${role}" agent "${agent}" model "${resolved.model}" is incompatible with host "${resolved.host || agent}".`;
+      try {
+        const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+        if (llmMod && typeof llmMod.resolveDispatchChannel === 'function') {
+          llmMod.resolveDispatchChannel(config, role, { env });
+        }
+      } catch (err) {
+        if (err && err.message) reason = err.message;
+      }
+      failures.push({ role, agent, binary, ok: false, dispatchChannel: null, reason });
+      checked.push({ role, agent, binary, ok: false, dispatchChannel: null });
+      continue;
+    }
+    // Spec 00515 AC5: host-subagent roles run inside the host harness and
+    // never spawn a CLI binary, so preflight skips their probe entirely;
+    // only cli-runner roles are probed (and fail closed when missing).
+    if (resolved.dispatchChannel === 'host-subagent') {
+      checked.push({
+        role, agent, binary, binaryPath: null,
+        model: resolved.model, effort: resolved.effort,
+        dispatchChannel: 'host-subagent', ok: true, skipped: true
+      });
+      continue;
+    }
     if (!binary) {
       checked.push({ role, agent, binary: null, ok: true, skipped: true });
       continue;
@@ -560,21 +793,27 @@ function runPreflight(options = {}) {
     if (!binaryPath) {
       failures.push({
         role, agent, binary, ok: false,
+        dispatchChannel: resolved.dispatchChannel,
         reason: `role "${role}" agent "${agent}" CLI "${binary}" is missing or unrunnable (not found executable on PATH)`
       });
-      checked.push({ role, agent, binary, ok: false });
+      checked.push({ role, agent, binary, ok: false, dispatchChannel: resolved.dispatchChannel });
       continue;
     }
-    const runnable = probeRunnable(binaryPath, env, options);
-    if (!runnable) {
+    if (!probeCache.has(binaryPath)) {
+      probeCache.set(binaryPath, probeRunnable(binaryPath, env, options));
+    }
+    const runnable = normalizeProbeResult(probeCache.get(binaryPath));
+    if (!runnable.ok) {
+      const detail = runnable.errorCode || (runnable.signal ? `signal ${runnable.signal}` : null);
       failures.push({
         role, agent, binary, ok: false,
-        reason: `role "${role}" agent "${agent}" CLI "${binary}" is missing or unrunnable (probe failed at ${binaryPath})`
+        dispatchChannel: resolved.dispatchChannel,
+        reason: `role "${role}" agent "${agent}" CLI "${binary}" is missing or unrunnable (probe failed at ${binaryPath}${detail ? `: ${detail}` : ''})`
       });
-      checked.push({ role, agent, binary, binaryPath, ok: false });
+      checked.push({ role, agent, binary, binaryPath, ok: false, dispatchChannel: resolved.dispatchChannel });
       continue;
     }
-    checked.push({ role, agent, binary, binaryPath, model: resolved.model, effort: resolved.effort, ok: true });
+    checked.push({ role, agent, binary, binaryPath, model: resolved.model, effort: resolved.effort, dispatchChannel: resolved.dispatchChannel, ok: true });
   }
   return { ok: failures.length === 0, skipped: false, enableMultiAgent: true, checked, failures };
 }
@@ -583,63 +822,31 @@ function formatPreflightFailure(failure) {
   return failure && failure.reason ? failure.reason : String(failure || 'pre-flight failed');
 }
 
-function buildDispatchArgv(opts = {}) {
-  const agent = normalizeAgent(opts.agent);
-  const binary = agentBinaryFor(agent);
-  if (!agent || !binary) return null;
-  const model = typeof opts.model === 'string' && opts.model.trim() && opts.model.trim() !== 'current'
-    ? opts.model.trim() : null;
-  const effort = typeof opts.effort === 'string' && harnessAdapters.VALID_EFFORTS.includes(opts.effort.trim().toLowerCase())
-    ? opts.effort.trim().toLowerCase() : null;
-  const promptText = opts.promptText || '';
-  const llmRole = taskRoleToLlmRole(opts.role) || opts.role || null;
-  const timeoutMs = Number(opts.timeoutMs) > 0 ? Math.ceil(Number(opts.timeoutMs)) : 0;
-  switch (agent) {
-    case 'antigravity': {
-      const modelHasEffortSuffix = Boolean(model && /-(?:none|low|medium|high|xhigh|max)$/.test(model));
-      const argv = ['-p', promptText, '--disable-slash-commands'];
-      const mode = llmRole && AGY_ROLE_MODES[llmRole] ? AGY_ROLE_MODES[llmRole] : null;
-      if (mode) argv.push('--mode', mode);
-      if (model) argv.push('--model', model);
-      if (effort && !modelHasEffortSuffix && effort !== 'default') argv.push('--effort', effort);
-      if (timeoutMs > 0) argv.push('--print-timeout', `${Math.ceil(timeoutMs / 1000)}s`);
-      return { binary, argv };
-    }
-    case 'opencode': {
-      const argv = ['run', '--auto'];
-      if (model) {
-        const encodedModel = effort && effort !== 'default' && !model.includes('#')
-          ? `${model}#${effort}`
-          : model;
-        argv.push('-m', encodedModel);
-      }
-      argv.push(promptText);
-      return { binary, argv };
-    }
-    case 'dsh':
-      return { binary, argv: ['headless', promptText] };
-    case 'claude-code':
-    case 'claude': {
-      const argv = ['-p', promptText];
-      if (model) argv.push('--model', model);
-      return { binary, argv };
-    }
-    case 'cursor': {
-      const argv = ['-p', '--trust', '--force'];
-      if (model) argv.push('--model', model);
-      argv.push(promptText);
-      return { binary, argv };
-    }
-    case 'muse': {
-      const argv = ['exec'];
-      if (model) argv.push('--model', model);
-      if (effort && effort !== 'default') argv.push('--reasoning-effort', effort);
-      argv.push(promptText);
-      return { binary, argv };
-    }
-    default:
-      return null;
+function buildDispatchArgv(a = {}, b) {
+  let opts = {};
+  if (typeof a === 'string') {
+    opts = { ...(b && typeof b === 'object' ? b : {}), agent: a };
+  } else if (a && typeof a === 'object') {
+    opts = a;
+  } else if (b && typeof b === 'object') {
+    opts = b;
   }
+  const agent = normalizeAgent(opts.agent);
+  if (!agent) return null;
+  let runner;
+  try {
+    runner = runnerRegistry.createRunner(agent, {});
+  } catch (_) {
+    return null;
+  }
+  if (!runner.descriptor || !runner.descriptor.binary) return null;
+  const ctx = {
+    ...opts,
+    agent,
+    role: taskRoleToLlmRole(opts.role) || opts.role || null,
+    nonInteractive: true
+  };
+  return runner.buildArgv(ctx);
 }
 
 function quoteShellValue(value) {
@@ -711,6 +918,7 @@ function runSingleDispatchAttempt(ctx) {
 
     const record = {
       dispatchId: ctx.dispatchId,
+      dispatchChannel: 'cli-runner',
       pid: null,
       pgid: null,
       role: ctx.role,
@@ -1059,8 +1267,24 @@ function dispatchEnvelope(options = {}) {
   try { cwdStat = fs.statSync(cwd); } catch (_) {}
   if (!cwdStat || !cwdStat.isDirectory()) return fail(`dispatch cwd not found: "${cwd}".`);
 
+  let dispatchRunner = null;
+  try {
+    dispatchRunner = runnerRegistry.createRunner(agent, {});
+  } catch (_) {
+    dispatchRunner = null;
+  }
+  const dshSuffixEffort = (ref) => {
+    if (!ref || !dispatchRunner || typeof dispatchRunner.parseModelRef !== 'function') return null;
+    const parsedRef = dispatchRunner.parseModelRef(ref);
+    return (parsedRef && parsedRef.suffixEffort) || null;
+  };
+  const isEffortUnsetOrDefault = (val) => !val || String(val).trim().toLowerCase() === 'default';
   let model = options.model || null;
   let effort = options.effort || null;
+  if (isEffortUnsetOrDefault(effort)) {
+    const fromModel = dshSuffixEffort(model);
+    if (fromModel) effort = fromModel;
+  }
   if ((!model || !effort) && options.config) {
     try {
       const resolved = harnessAdapters.resolveDispatchModel(
@@ -1069,11 +1293,66 @@ function dispatchEnvelope(options = {}) {
       if (!effort) effort = resolved.effort;
     } catch (_) {}
   }
+  if (isEffortUnsetOrDefault(effort)) {
+    const fromModel = dshSuffixEffort(model);
+    if (fromModel) effort = fromModel;
+  }
+  // Spec 00515 AC4: fail closed before building argv or spawning when the
+  // requested agent equals the detected host and the model is incompatible
+  // with that host.
+  try {
+    const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
+    if (llmMod && typeof llmMod.resolveHostHarness === 'function' && typeof llmMod.isModelCompatibleWithAgent === 'function') {
+      const hostCanon = normalizeAgent(llmMod.resolveHostHarness(effectiveConfig, env));
+      const llmRole = taskRoleToLlmRole(role) || role;
+      const effectiveModel = model || (effectiveConfig.enableMultiAgent === true && typeof llmMod.resolveRoleConfig === 'function'
+        ? (llmMod.resolveRoleConfig(effectiveConfig, llmRole, { env }) || {}).model
+        : null);
+      if (hostCanon && hostCanon !== 'generic' && hostCanon !== 'auto'
+        && agent === hostCanon
+        && effectiveModel && !llmMod.isModelCompatibleWithAgent(agent, effectiveModel)) {
+        return fail(
+          `Dispatch fail-closed: role "${role}" agent "${agent}" model "${effectiveModel}" is incompatible with host "${hostCanon}". ` +
+          `Set ${role}.agent to the matching harness or override llmConfig.${role} with a model compatible with host ${hostCanon}.`
+        );
+      }
+    }
+  } catch (_) {}
   const promptText = `Read ${base.promptFile} and execute it exactly as written, then report back per its report contract.`;
-  const built = buildDispatchArgv({ agent, role, model, effort, promptText, timeoutMs: base.timeoutMs });
-  if (!built) return fail(`dispatch agent "${agent}" has no external CLI binary to spawn.`);
+  let preparedPatch = { patchFile: null, cleanup() {} };
+  if (dispatchRunner && typeof dispatchRunner.prepare === 'function') {
+    try {
+      preparedPatch = dispatchRunner.prepare({
+        model,
+        effort,
+        dispatchId,
+        stateDir,
+        tmpDir: os.tmpdir()
+      }) || { patchFile: null, cleanup() {} };
+    } catch (_) {
+      preparedPatch = { patchFile: null, cleanup() {} };
+    }
+  }
+  let dshPatchFile = preparedPatch && preparedPatch.patchFile ? preparedPatch.patchFile : null;
+  const cleanupDshPatch = () => {
+    if (preparedPatch && typeof preparedPatch.cleanup === 'function') {
+      try { preparedPatch.cleanup(); } catch (_) {}
+    }
+    preparedPatch = null;
+    dshPatchFile = null;
+  };
+  if (preparedPatch && preparedPatch.error) {
+    const message = agent === 'dsh'
+      ? `dispatch failed to materialize dsh --patch overlay for agent "${agent}".`
+      : `dispatch failed to materialize --patch overlay for agent "${agent}".`;
+    cleanupDshPatch();
+    return fail(message);
+  }
+  const built = buildDispatchArgv({ agent, role, model, effort, promptText, timeoutMs: base.timeoutMs, patchFile: dshPatchFile });
+  if (!built) { cleanupDshPatch(); return fail(`dispatch agent "${agent}" has no external CLI binary to spawn.`); }
   const binaryPath = findBinaryOnPath(built.binary, env);
   if (!binaryPath) {
+    cleanupDshPatch();
     const missingError = `dispatch CLI "${built.binary}" for agent "${agent}" is missing or unrunnable on PATH.`;
     return enrichFailure({
       ...base, model, effort, binary: built.binary, commandArgs: built.argv, ok: false, status: 'failed', exitCode: 1, timedOut: false,
@@ -1082,6 +1361,7 @@ function dispatchEnvelope(options = {}) {
   }
 
   if (typeof options.spawnSync === 'function') {
+    try {
     const result = options.spawnSync(binaryPath, built.argv, {
       cwd, env: sanitizedEnv(env, agent), timeout: base.timeoutMs, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024
     });
@@ -1111,10 +1391,17 @@ function dispatchEnvelope(options = {}) {
       error,
       durationMs: Date.now() - startedAt
     };
+    } finally {
+      cleanupDshPatch();
+    }
   }
 
-  const runnerDir = path.join(stateDir, 'runner');
-  const recordPath = path.join(runnerDir, `${dispatchId}.json`);
+  const runnerDir = path.resolve(stateDir, 'runner');
+  const recordPath = path.resolve(runnerDir, `${dispatchId}.json`);
+  if (!recordPath.startsWith(runnerDir + path.sep)) {
+    cleanupDshPatch();
+    return fail(`dispatch record path escaped runner directory for dispatchId "${dispatchId}".`);
+  }
   const baselineSnapshot = snapshotWatchedFiles(cwd, runnerDir);
   const ctx = {
     base,
@@ -1143,7 +1430,7 @@ function dispatchEnvelope(options = {}) {
       await reconcileRunnerRecords({ root, stateDir, config: effectiveConfig, runner: runnerConfig });
     } catch (_) {}
     return runWatchdogDispatch(ctx);
-  })();
+  })().finally(() => cleanupDshPatch());
 }
 
 const runCli = dispatchEnvelope;
@@ -1288,7 +1575,7 @@ if (require.main === module) {
 
 module.exports = {
   LLM_ROLES,
-  AGENT_BINARIES,
+  AGENT_BINARIES: buildAgentBinariesMap(),
   DEFAULT_TIMEOUT_MS,
   normalizeAgent,
   taskRoleToLlmRole,
@@ -1296,6 +1583,8 @@ module.exports = {
   findBinaryOnPath,
   sanitizedEnv,
   runPreflight,
+  probeRunnable,
+  PREFLIGHT_PROBE_TIMEOUT_MS,
   formatPreflightFailure,
   buildDispatchArgv,
   buildDispatchCommand,
@@ -1308,5 +1597,7 @@ module.exports = {
   resolveRunnerConfig,
   isValidContractOutput,
   reconcileRunnerRecords,
-  getRunnerStatus
+  getRunnerStatus,
+  writeNativeDispatchRecord,
+  closeNativeDispatchRecord
 };

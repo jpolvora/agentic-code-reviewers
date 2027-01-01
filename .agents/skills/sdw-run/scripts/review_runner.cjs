@@ -92,6 +92,13 @@ function buildReviewerRunnerCommand(options = {}) {
     const llmMod = require('../../sdw-config/scripts/llm_config.cjs');
     const resolvedRole = llmMod && typeof llmMod.resolveRoleConfig === 'function'
       ? llmMod.resolveRoleConfig(config, 'reviewer', { env: options.env || process.env }) : null;
+    // Spec 00515 AC1/AC4: host-subagent reviewers are spawned natively by
+    // the host (no CLI command); an incompatible host/model pair fails
+    // closed instead of silently returning a command or null.
+    if (resolvedRole && resolvedRole.dispatchChannel === 'host-subagent') return null;
+    if (resolvedRole && resolvedRole.dispatchChannel === null && llmMod && typeof llmMod.resolveDispatchChannel === 'function') {
+      llmMod.resolveDispatchChannel(config, 'reviewer', { env: options.env || process.env });
+    }
     const root = options.projectRoot ? path.resolve(options.projectRoot) : process.cwd();
     const resolveProjectPath = (raw) => {
       if (!raw) return null;
@@ -117,6 +124,7 @@ function buildReviewerRunnerCommand(options = {}) {
       maxRetries: runnerConfig.maxRetries
     });
   } catch (e) {
+    if (e && /incompatible with host/.test(e.message || '')) throw e;
     return null;
   }
 }

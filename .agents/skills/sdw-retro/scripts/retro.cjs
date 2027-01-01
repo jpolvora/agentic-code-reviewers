@@ -919,10 +919,14 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}, 
 
   let findings;
   let blockingCount;
+  let duplicatesCollapsed = 0;
   if (localRounds) {
     findings = [];
     let blockingSum = 0;
     let hasRoundBlockingCount = false;
+    const seenFindings = new Map();
+    const countedBlockingKeys = new Set();
+    const isBlockingSeverity = (severity) => severity === 'critical' || severity === 'warning';
     localRounds.forEach((roundEntry, roundIndex) => {
       if (!roundEntry || typeof roundEntry !== 'object' || Array.isArray(roundEntry)) return;
       const roundReport = roundEntry.report && typeof roundEntry.report === 'object'
@@ -930,13 +934,15 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}, 
         ? roundEntry.report
         : null;
       if (!roundReport) return;
-      if (typeof roundReport.blockingCount === 'number' && Number.isFinite(roundReport.blockingCount)) {
-        hasRoundBlockingCount = true;
-        blockingSum += roundReport.blockingCount;
-      }
+      const roundBlockingCount = typeof roundReport.blockingCount === 'number' && Number.isFinite(roundReport.blockingCount)
+        ? roundReport.blockingCount
+        : null;
+      if (roundBlockingCount !== null) hasRoundBlockingCount = true;
+      const blockingDuplicateKeys = new Set();
+      const roundBlockingKeys = new Set();
       toArray(roundReport.findings).forEach((finding, findingIndex) => {
         if (!finding || typeof finding !== 'object' || Array.isArray(finding)) return;
-        findings.push({
+        const normalized = {
           id: finding.id ? finding.id : null,
           severity: finding.severity ? finding.severity : null,
           path: finding.path || finding.file || null,
@@ -944,8 +950,34 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}, 
           status: finding.status ? finding.status : null,
           round: roundEntry.round !== undefined ? roundEntry.round : roundIndex + 1,
           ref: `#steps.7.output.codeReview.rounds[${roundIndex}].report.findings[${findingIndex}]`
-        });
+        };
+        // Spec 00512: collapse exact (round, id, file, line) retries; latest wins.
+        const key = JSON.stringify([normalized.round, normalized.id, normalized.path, normalized.line]);
+        if (isBlockingSeverity(normalized.severity)) roundBlockingKeys.add(key);
+        const existingIndex = seenFindings.get(key);
+        if (existingIndex !== undefined) {
+          const previous = findings[existingIndex];
+          findings[existingIndex] = normalized;
+          duplicatesCollapsed += 1;
+          if (countedBlockingKeys.has(key)) {
+            if (isBlockingSeverity(previous.severity) && isBlockingSeverity(normalized.severity)) {
+              blockingDuplicateKeys.add(key);
+            } else if (isBlockingSeverity(previous.severity) && !isBlockingSeverity(normalized.severity)) {
+              blockingSum = Math.max(0, blockingSum - 1);
+              countedBlockingKeys.delete(key);
+            }
+          }
+        } else {
+          seenFindings.set(key, findings.length);
+          findings.push(normalized);
+        }
       });
+      if (roundBlockingCount !== null) {
+        blockingSum += Math.max(0, roundBlockingCount - blockingDuplicateKeys.size);
+        if (roundBlockingCount > 0) {
+          for (const key of roundBlockingKeys) countedBlockingKeys.add(key);
+        }
+      }
     });
     blockingCount = hasRoundBlockingCount
       ? blockingSum
@@ -972,6 +1004,7 @@ function collectSignals(state, inspection, leftoverRuns = [], transcripts = {}, 
     open: findings.filter((finding) => finding.status === 'open').length,
     bySeverity,
     blockingCount,
+    duplicatesCollapsed,
     findings
   };
 
@@ -1155,6 +1188,9 @@ function renderMarkdown(report) {
   lines.push(`- Total: ${signals.reviewFindings.total}`);
   lines.push(`- Open: ${signals.reviewFindings.open}`);
   lines.push(`- Blocking: ${signals.reviewFindings.blockingCount === undefined || signals.reviewFindings.blockingCount === null ? 'not recorded' : signals.reviewFindings.blockingCount}`);
+  if (Number(signals.reviewFindings.duplicatesCollapsed) > 0) {
+    lines.push(`- Duplicates collapsed: ${signals.reviewFindings.duplicatesCollapsed}`);
+  }
   for (const item of signals.reviewFindings.findings) {
     const roundSuffix = item.round === undefined || item.round === null ? '' : `, round ${item.round}`;
     lines.push(`- \`${item.id || 'finding'}\` (${item.severity || 'unknown'}, ${item.status || 'unknown'}) at ${item.path || 'unknown path'}${item.line === null || item.line === undefined ? '' : `:${item.line}`}${roundSuffix} (${item.ref})`);

@@ -11,7 +11,7 @@ runs are byte-identical for the same tree.
 
 | Budget | Value | Applies to |
 |---|---|---|
-| `skillMdMaxLines` | 120 lines | every `SKILL.md` |
+| `skillMdMaxLines` | 150 lines | every `SKILL.md` |
 | `rulesSkillMdMaxLines` | 80 lines | `skills/sdw-rules/SKILL.md` |
 | `skillMdMaxBytes` | 32768 bytes | every `SKILL.md` |
 | `skillMdMaxWords` | 4000 words | every `SKILL.md` (verbosity proxy) |
@@ -77,3 +77,46 @@ changing the policy is a code change reviewed like any other.
    the focused tests for the touched skill, and `node --test
    tests/sdw_skills_audit.test.cjs`. `sdw-verify` fidelity is proven by the
    existing `tests/sdw_verify.test.cjs` suite against implemented code.
+
+## Frontmatter, package metadata, and lockfile contract
+
+One conformance matrix for every shipped skill, both internal skills,
+`package.json`, and `skills-lock.json` (spec `00565`, building on `#546`
+and `#564`). Dispositions are `present`, `fixed`, or
+`intentional-exception`. Enforcement: `scripts/verify_skills.cjs` and
+`skills/sdw-doctor/scripts/sdw_doctor.cjs` fail closed on regressions;
+line budgets from `#566` stay unchanged (150 lines, `sdw-rules` 80,
+32,768 bytes, 4,000 words).
+
+Canonical shipped skills (`skills/*/SKILL.md`, all 20): `sdw-batch`,
+`sdw-changelog`, `sdw-cleanup`, `sdw-code-review`, `sdw-config`,
+`sdw-doctor`, `sdw-fixer`, `sdw-memory`, `sdw-monitor`, `sdw-project`,
+`sdw-retro`, `sdw-router`, `sdw-rules`, `sdw-run`, `sdw-security-checks`,
+`sdw-ship-pr`, `sdw-spec`, `sdw-verify`, `sdw-watch-verify`, `sdw-yolo`.
+
+| Surface | Field | Disposition | Rationale |
+|---|---|---|---|
+| 20 canonical `skills/*/SKILL.md` | `name` | present | Directory-matching on all 20; both verifiers reject a mismatch. |
+| 20 canonical `skills/*/SKILL.md` | `description` | present | Single-line scalar on all 20; folded/literal block scalars (`>`, `>-`, `\|`, `\|-`) are rejected by both verifiers. |
+| 20 canonical `skills/*/SKILL.md` | `invocation_names` | present | Top-level list (1-8 entries) on all 20; documented SDW extension consumed at top level by router, site build, eval validation, and doctor. Empty or missing lists fail closed. |
+| 20 canonical `skills/*/SKILL.md` | `version` | fixed | Absent on all 20; the version directive reads `version` from `package.json`. A hardcoded `version:` fails verification. |
+| 20 canonical `skills/*/SKILL.md` | `metadata` | intentional-exception | No per-skill `metadata` on shipped skills; only internal skills carry `metadata.internal` (below). |
+| 20 canonical `skills/*/SKILL.md` | `license` | intentional-exception | Absent per skill; the root `LICENSE`/`license` (ISC) covers the package, avoiding per-skill duplication. |
+| 20 canonical `skills/*/SKILL.md` | `compatibility` | intentional-exception | Absent per skill; `engines.node` in `package.json` states the runtime floor once. |
+| 20 canonical `skills/*/SKILL.md` | `allowed-tools` | intentional-exception | Absent per skill; tool allowlists are harness-specific and SDW stays harness-agnostic. |
+| `.agents/skills/sdw-release/SKILL.md` | `name`, `description`, `invocation_names`, `metadata` | present | Block YAML `metadata:` / `internal: true`; hidden from default discovery, exposed only with `INSTALL_INTERNAL_SKILLS=1`. |
+| `.agents/skills/ws-memo/SKILL.md` | `name`, `description`, `invocation_names`, `metadata` | intentional-exception | Flow YAML `metadata: { internal: true }`, but `spec-memo`-managed: its `version`, `managedBy`, and folded `description` stay untouched as an external exception. |
+| `package.json` | `name` | present | `spec-driven-workflow`, retained unchanged, with zero runtime dependencies. |
+| `package.json` | `author` | fixed | Populated (`jpolvora`); was empty. |
+| `package.json` | `repository` | fixed | `git+https://github.com/jpolvora/spec-driven-workflow.git`; was absent. |
+| `package.json` | `homepage` | fixed | Project site URL; was absent. |
+| `package.json` | `bugs` | fixed | Issue tracker URL; was absent. |
+| `package.json` | `license` | present | `ISC`, matching root `LICENSE`. |
+| `package.json` | `keywords` | present | Non-empty list retained from `#546`. |
+| `package.json` | `files` | intentional-exception | Omitted by design: SDW is not published to npm; it installs from GitHub via `npx skills add`, so no tarball file list is claimed. |
+| `package.json` | `skills` | intentional-exception | Omitted by design: no `node_modules` `skills sync` distribution is claimed. |
+| `skills-lock.json` | lockfile | intentional-exception | Intentionally absent and never committed; never created via `npx skills init`, and no stray root `SKILL.md` exists. `.agents/skills/` in this repository holds repo-internal skills (`sdw-release`, `ws-memo`) rather than `npx skills add` installs, so `npx skills list` reports them as `untracked` by design. |
+
+The `package.json` identity check in `verify_skills.cjs` applies only
+when `package.json` names `spec-driven-workflow`; `.agents/skills/`
+entries that duplicate a canonical skill keep failing as duplicates.

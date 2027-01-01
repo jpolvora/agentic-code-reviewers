@@ -17,7 +17,7 @@ If a change breaks a guarantee, the change is wrong — or the guarantee must be
 | **File-based contracts** | Specs, state, evidence, reports, and configuration are inspectable and diffable. | Store durable information in files with documented schemas; no opaque databases for product state. |
 | **Portable paths** | Skills work on Windows and POSIX; artifacts never carry machine-specific absolute paths. | Normalize separators to `/` in generated artifacts, use `{projectRoot}`-style tokens, and keep distributed files free of absolute OS paths. |
 | **No in-repo agent memory** | Consumer repositories are not polluted with private agent memory files. | Keep traps/decisions in the external memory vault (`spec-memo`/`ws-memo`), never in `MEMORY.md`, `.agents/plans/`, or similar. |
-| **3-Tier skills** | Context cost stays bounded and behavior stays inspectable. | Keep Tier 1 `SKILL.md` compact (≤ ~120 lines; `sdw-rules` ≤ 80), move detail to `references/`, logic to `scripts/`. |
+| **3-Tier skills** | Context cost stays bounded and behavior stays inspectable. | Keep Tier 1 `SKILL.md` compact (≤ ~150 lines; `sdw-rules` ≤ 80), move detail to `references/`, logic to `scripts/`. |
 | **Breaking changes may occur** | In the current phase, interfaces can change between versions; consumers should pin and read release notes. | Do not keep compatibility shims or dual paths; remove superseded behavior instead of wrapping it. |
 | **Zero unowned work loss** | Working tree changes and concurrent work are never lost or swept into unrelated commits. | Commit only task-owned files; never run destructive git resets or cleans; stash and restore unowned changes when branch operations require a clean tree. |
 

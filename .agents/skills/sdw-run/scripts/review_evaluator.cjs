@@ -430,6 +430,31 @@ function buildReviewerPrompt(options = {}) {
   lines.push(renderTemplate('reviewer-defect-policy'));
   lines.push('');
   lines.push(renderTemplate('reviewer-output-contract'));
+  // Spec 00515 AC11: emit concrete host-native subagent instruction block for reviewer prompts when host-subagent.
+  const revMulti = options.multiAgent && typeof options.multiAgent === 'object' ? options.multiAgent : null;
+  if (revMulti && revMulti.dispatchChannel === 'host-subagent') {
+    let nativeBlock = '';
+    try {
+      const harnessAdapters = require('./harness_adapters.cjs');
+      if (harnessAdapters && typeof harnessAdapters.formatHostNativeDispatch === 'function') {
+        const formatted = harnessAdapters.formatHostNativeDispatch(revMulti.agent, {
+          role: 'reviewer',
+          model: revMulti.model || options.model || 'current',
+          effort: revMulti.effort || options.effort || 'default',
+          promptFile: revMulti.promptFile || ''
+        }, { config: options.config, env: options.env });
+        nativeBlock = (formatted && (formatted.instruction || formatted.block || formatted.text)) || '';
+      }
+    } catch (e) {
+      if (e && /fail-closed/i.test(String(e.message || ''))) throw e;
+    }
+    if (!nativeBlock) {
+      nativeBlock = `Dispatch this task through the native subagent mechanism of host harness "${revMulti.agent}" (model: ${revMulti.model || options.model || 'current'}, effort: ${revMulti.effort || options.effort || 'default'}). No CLI runner command is used for this role.`;
+    }
+    lines.push('');
+    lines.push('## Multi-Agent Dispatch');
+    lines.push(`- ${nativeBlock}`);
+  }
 
   const reviewConfig = (options.reviewConfig && typeof options.reviewConfig === 'object')
     ? options.reviewConfig
@@ -830,6 +855,31 @@ function buildFixerPrompt(options = {}) {
     summary: '<one-sentence remediation summary>'
   };
   lines.push(renderTemplate('fixer-evidence-schema', { EVIDENCE_JSON: JSON.stringify(evidenceExample, null, 2) }));
+  // Spec 00515 AC11: emit concrete host-native subagent instruction block for fixer prompts when host-subagent.
+  const fixMulti = options.multiAgent && typeof options.multiAgent === 'object' ? options.multiAgent : null;
+  if (fixMulti && fixMulti.dispatchChannel === 'host-subagent') {
+    let nativeBlock = '';
+    try {
+      const harnessAdapters = require('./harness_adapters.cjs');
+      if (harnessAdapters && typeof harnessAdapters.formatHostNativeDispatch === 'function') {
+        const formatted = harnessAdapters.formatHostNativeDispatch(fixMulti.agent, {
+          role: 'fixer',
+          model: fixMulti.model || options.model || 'current',
+          effort: fixMulti.effort || options.effort || 'default',
+          promptFile: fixMulti.promptFile || ''
+        }, { config: options.config, env: options.env });
+        nativeBlock = (formatted && (formatted.instruction || formatted.block || formatted.text)) || '';
+      }
+    } catch (e) {
+      if (e && /fail-closed/i.test(String(e.message || ''))) throw e;
+    }
+    if (!nativeBlock) {
+      nativeBlock = `Dispatch this task through the native subagent mechanism of host harness "${fixMulti.agent}" (model: ${fixMulti.model || options.model || 'current'}, effort: ${fixMulti.effort || options.effort || 'default'}). No CLI runner command is used for this role.`;
+    }
+    lines.push('');
+    lines.push('## Multi-Agent Dispatch');
+    lines.push(`- ${nativeBlock}`);
+  }
 
   const identity = resolveDispatchIdentity('review_fixer', {
     config: options.config,

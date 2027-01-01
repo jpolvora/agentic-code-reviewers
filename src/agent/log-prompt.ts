@@ -56,10 +56,13 @@ export function colorizePromptForDisplay(prompt: string, color: boolean): string
     .join('\n');
 }
 
-function formatMeta(prompt: string): string {
+function formatMeta(prompt: string, english = false): string {
   const chars = prompt.length;
   const lines = prompt.split('\n').length;
-  return `${chars.toLocaleString('pt-BR')} caracteres · ${lines.toLocaleString('pt-BR')} linhas`;
+  const locale = english ? 'en-US' : 'pt-BR';
+  return english
+    ? `${chars.toLocaleString(locale)} chars · ${lines.toLocaleString(locale)} lines`
+    : `${chars.toLocaleString(locale)} caracteres · ${lines.toLocaleString(locale)} linhas`;
 }
 
 function formatBanner(label: string, meta: string, color: boolean): string {
@@ -75,14 +78,14 @@ function formatBanner(label: string, meta: string, color: boolean): string {
   );
 }
 
-function formatPromptFooter(color: boolean): string {
+function formatPromptFooter(color: boolean, endMarker: string = PROMPT_END_MARKER): string {
   const line = '─'.repeat(48);
   if (!color) {
-    return `\n${line}\n  ${PROMPT_END_MARKER}\n${line}`;
+    return `\n${line}\n  ${endMarker}\n${line}`;
   }
   return (
     `\n${ANSI.dim}${line}${ANSI.reset}\n` +
-    `${ANSI.bold}${ANSI.green}  ${PROMPT_END_MARKER}${ANSI.reset}\n` +
+    `${ANSI.bold}${ANSI.green}  ${endMarker}${ANSI.reset}\n` +
     `${ANSI.dim}${line}${ANSI.reset}`
   );
 }
@@ -91,6 +94,7 @@ function formatPromptFooter(color: boolean): string {
  * Emite o prompt completo imediatamente antes do envio ao Cursor SDK.
  *
  * - **Azure Pipelines:** seção colapsável `##[group]` / `##[endgroup]` + ANSI opcional.
+ * - **GitHub Actions:** seção colapsável `::group::` / `::endgroup::` com rótulos em inglês.
  * - **Terminal local:** banners coloridos + corpo com destaque de seções markdown.
  */
 export function logAgentPromptBeforeSend(logger: Logger, prompt: string): void {
@@ -104,6 +108,16 @@ export function logAgentPromptBeforeSend(logger: Logger, prompt: string): void {
     console.log(formatPromptFooter(color));
     console.log('##[endgroup]');
     logger.info(`${PROMPT_END_MARKER} (${meta}) — prompt completo no grupo colapsável acima`);
+    return;
+  }
+
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    const englishMeta = formatMeta(prompt, true);
+    console.log(`::group::Prompt start: ${englishMeta}`);
+    console.log(body);
+    console.log(formatPromptFooter(color, 'Prompt end'));
+    console.log('::endgroup::');
+    logger.info(`Prompt end (${englishMeta}) — full prompt in the collapsible group above`);
     return;
   }
 

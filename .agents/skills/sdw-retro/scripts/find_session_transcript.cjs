@@ -15,7 +15,7 @@ const MAX_ROOTS = 6;
 const RECENT_MS = 24 * 60 * 60 * 1000;
 const TRANSCRIPT_EXTENSIONS = new Set(['.jsonl', '.json', '.log', '.txt', '.md', '.zst', '.zstd']);
 const TRANSCRIPT_ONLY_EXTENSIONS = new Set(['.jsonl', '.json', '.log', '.zst', '.zstd']);
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.cache', 'tmp', 'temp']);
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.cache', 'tmp', 'temp', 'scratch']);
 const ROOT_VARIABLE = /(HOME|DIR|ROOT|DATA|CONFIG|PROFILE)/i;
 const PREFERRED_ROOT = /(SESSION|HARNESS|AGENT|DATA|CONFIG|HOME|PROFILE)/i;
 const DATA_LIKE_VARIABLE = /(HOME|DATA|CONFIG|PROFILE)/i;
@@ -94,9 +94,25 @@ function isTextLike(file) {
   }
 }
 
+function pathSegments(filePath) {
+  return filePath.split(/[\\/]+/).filter(Boolean).map((segment) => segment.toLowerCase());
+}
+
+function isScratchPath(filePath) {
+  return pathSegments(filePath).includes('scratch');
+}
+
+function isStructuredTranscript(filePath) {
+  if (!TRANSCRIPT_ONLY_EXTENSIONS.has(path.extname(filePath).toLowerCase())) return false;
+  const segments = pathSegments(filePath);
+  const base = segments[segments.length - 1] || '';
+  return base.startsWith('transcript') || segments.includes('.system_generated');
+}
+
 function scoreCandidate(candidate) {
   let score = 0;
   if (isTranscriptFile(candidate.path)) score += 20;
+  if (isStructuredTranscript(candidate.path)) score += 40;
   if (Date.now() - candidate.mtimeMs <= RECENT_MS) score += 10;
   if (candidate.sessionMatch) score += 60;
   if (candidate.dataLike) score += 10;
@@ -110,6 +126,7 @@ function matchesSession(relative, sessionId) {
 }
 
 function isEligible(candidate, sessionId) {
+  if (isScratchPath(candidate.path)) return false;
   if (sessionId) return candidate.sessionMatch === true;
   return TRANSCRIPT_ONLY_EXTENSIONS.has(path.extname(candidate.path).toLowerCase());
 }

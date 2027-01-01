@@ -27,6 +27,7 @@ Always-autoloaded entrypoint and traffic controller routing agent tasks across a
 |---|---|---|---|
 | Setup & Health | `.sdw/config.json`, `init`, `sync`, `check`, `parse`, `autoload-plan`, `autoload-apply` | [`sdw-config`](../sdw-config/SKILL.md) | Workspace config and autoload placement |
 | Setup & Health | Installation health, missing skill, hybrid/global install check, workspace doctor | [`sdw-doctor`](../sdw-doctor/SKILL.md) | Read-only install and workspace audit |
+| Setup & Health | Working-tree hygiene, clean up my working tree, working tree cleanup, disposable artifacts, cleanup plan | [`sdw-cleanup`](../sdw-cleanup/SKILL.md) | Hygiene scan with confirmed, reversible cleanup |
 | Setup & Health | Explicit `sdw-router` (`scan`, `route`, `doctor`); plain `router` passes through | `sdw-router` *(self)* | Discover skills and route intents |
 | Setup & Health | Behavioral rules, simplicity, YAGNI, `audit-spec`, `log-trap` | [`sdw-rules`](../sdw-rules/SKILL.md) | Shared engineering principles and traps |
 | Setup & Health | Constitution rollup, `update`, `bootstrap`, `check`, `reverse-specs`, new project `init` | [`sdw-project`](../sdw-project/SKILL.md) | Product constitution and guided project init |
@@ -65,7 +66,7 @@ Always-autoloaded entrypoint and traffic controller routing agent tasks across a
 ## Steps
 
 1. **Scan Available Skills**
-   Discover skills installed under `{projectRoot}/skills/` (canonical), `{projectRoot}/.agents/skills/` (consumer), and `$HOME/.agents/skills/` (global/hybrid).
+   Discover skills installed under `{projectRoot}/skills/` (canonical), `{projectRoot}/.agents/skills` (consumer), and `$HOME/.agents/skills` (global/hybrid).
    - Run: `node skills/sdw-router/scripts/sdw_router.cjs scan [--json]`
    - Done when: Discovered skills list is returned with presence and readability status.
 

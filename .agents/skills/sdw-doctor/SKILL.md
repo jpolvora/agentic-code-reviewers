@@ -27,8 +27,8 @@ Checks that the SDW installation is complete and that the consuming workspace is
 | Mode | Detected when | Audit scope |
 |---|---|---|
 | `upstream` | `{projectRoot}/skills/` has at least three SDW skills and an upstream marker (`verify_skills.cjs` in the repository scripts folder, or package name `spec-driven-workflow`) | Canonical `skills/` plus the `.sdw/` template |
-| `consumer-local` | `{projectRoot}/.agents/skills/` contains SDW skills | Project-local install plus `.sdw/` |
-| `consumer-global` | only `$HOME/.agents/skills/` contains SDW skills | Global install plus `.sdw/` |
+| `consumer-local` | `{projectRoot}/.agents/skills` contains SDW skills | Project-local install plus `.sdw/` |
+| `consumer-global` | only `$HOME/.agents/skills` contains SDW skills | Global install plus `.sdw/` |
 | `hybrid` | global skills plus a local `.sdw/config.json` | Global install (quick check) plus `.sdw/` |
 | `missing` | no skills root found | Fails and prints the reinstall command |
 
@@ -39,7 +39,7 @@ Checks that the SDW installation is complete and that the consuming workspace is
    - Done when: mode, `skillsRoot`, and `globalRoot` (when relevant) are known.
 
 2. **Run the Audit**
-   Run every deterministic check: expected skills present, `SKILL.md` frontmatter (`name`, `description`, `invocation_names`; the version is read from `package.json`), load announcement, line budget (`sdw-rules` 80, others 120), `sdw-rules` pointer, resolvable relative links, `node --check` on every script, zero external requires, then workspace config schema, registry rows, and spec validation.
+   Run every deterministic check: expected skills present, `SKILL.md` frontmatter (`name`, `description`, `invocation_names`; the version is read from `package.json`), load announcement, line budget (`sdw-rules` 80, others 150), `sdw-rules` pointer, resolvable relative links, `node --check` on every script, zero external requires, then workspace config schema, registry rows, and spec validation.
    - Run: `node skills/sdw-doctor/scripts/sdw_doctor.cjs check [--json] [--root <path>] [--home <path>]`
    - Done when: every check produced a finding or passed.
 
@@ -57,7 +57,7 @@ Checks that the SDW installation is complete and that the consuming workspace is
 
 ## Sandbox Smoke Test (`test`)
 
-Builds a throwaway project in the OS temp directory, copies the resolved skills into `.agents/skills/`, writes a minimal `.sdw/` workspace and a one-AC specification, commits the baseline, then runs the real orchestrator:
+Builds a throwaway project in the OS temp directory, copies the resolved skills into `.agents/skills`, writes a minimal `.sdw/` workspace and a one-AC specification, commits the baseline, then runs the real orchestrator:
 
 ```bash
 node skills/sdw-doctor/scripts/sdw_doctor.cjs test [--keep] [--timeout <ms>] [--open-issue]

@@ -281,6 +281,11 @@
       "description": "When true, delete the PR head feature branch (remote and local) after the PR is observed MERGED and the post-merge branch sync succeeded. Protected branches are never deleted.",
       "default": false
     },
+    "autoCleanUp": {
+      "type": "boolean",
+      "description": "When true, a finishing sdw-batch run automatically invokes sdw-cleanup on disposable artifacts belonging to specifications and runs that batch touched. Absent or false keeps cleanup manual and adhoc only.",
+      "default": false
+    },
     "changelogEnabled": {
       "type": "boolean",
       "description": "Enable appending delivery records to the project changelog. When false, sdw-changelog exits 0 with 'skipped: disabled' and writes nothing.",
@@ -314,6 +319,11 @@
           "type": "integer",
           "description": "Router line count above which full area content moves to area subfiles and only summaries and links stay in the router.",
           "default": 300
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "When true, the sdw-ship-pr constitution hook runs sdw-project check --strict so missing reconstructive sections and prose-hygiene warnings fail delivery.",
+          "default": false
         }
       },
       "additionalProperties": false

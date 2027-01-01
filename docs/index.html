@@ -33,7 +33,7 @@
   <h1>Agentic <span>Code Reviewers</span></h1>
   <p>A portable, multi-agent code review runner for Pull Requests. The LLM execution layer is pluggable (<strong>Cursor SDK</strong>, <strong>OpenCode</strong>, or <strong>OpenCode v2</strong>); the review-only agent posts surgical thread suggestions directly to your PR on GitHub or Azure DevOps.</p>
   <div class="badges">
-    <span class="badge">20 skills</span>
+    <span class="badge">21 skills</span>
     <span class="badge">Node.js 22.13+</span>
     <span class="badge">GitHub & ADO</span>
     <span class="badge">MIT License</span>
@@ -265,9 +265,17 @@ CURSOR_API_KEY="your_api_key"</code></pre>
   </div>
   <!-- Category: General Utilities -->
   <div class="layer">
-    <h3>General Utilities <span class="count">(4)</span></h3>
+    <h3>General Utilities <span class="count">(5)</span></h3>
     <p class="layer-desc" style="color:var(--text-muted);font-size:0.875rem;margin-bottom:16px;">Additional installed skills not classified above.</p>
     <div class="skill-grid">
+      <div class="skill-card" data-path=".agents/skills/sdw-cleanup/SKILL.md">
+        <div class="name">sdw-cleanup</div>
+        <div class="desc">Working-tree hygiene scan with confirmed, reversible cleanup of disposable artifacts, named stashes, merged branches, and worktree subtrees.</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto;">
+          <a class="view-skill" href="#" data-path=".agents/skills/sdw-cleanup/SKILL.md">View skill</a>
+          <span style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text-muted)">v1.0</span>
+        </div>
+      </div>
       <div class="skill-card" data-path=".agents/skills/sdw-monitor/SKILL.md">
         <div class="name">sdw-monitor</div>
         <div class="desc">Read-only monitor for active sdw-run and sdw-batch sessions, git state, sandboxes, and heuristic host processes.</div>

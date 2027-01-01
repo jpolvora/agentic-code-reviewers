@@ -556,7 +556,7 @@ function cmdDoctor(options) {
   } else {
     const content = fs.readFileSync(skillMd, 'utf8');
     const lineCount = content.split(/\r?\n/).length;
-    if (lineCount > 120) issues.push(`SKILL.md exceeds 120 lines (${lineCount})`);
+    if (lineCount > 150) issues.push(`SKILL.md exceeds 150 lines (${lineCount})`);
     if (!/>\s*When this skill is loaded,\s*output/i.test(content)) issues.push('SKILL.md missing announcement banner');
     if (!/sdw-rules/i.test(content)) issues.push('SKILL.md missing sdw-rules reference');
   }

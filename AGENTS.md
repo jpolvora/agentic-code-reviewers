@@ -120,6 +120,8 @@ The runner tracks iterations via the `<!-- reviewer-round-state -->` marker. Whe
 
 The runner excludes itself from the diff by default (avoids loops). Set `AGENTIC_CODE_REVIEWERS_REVIEW_SELF=true` to review the runner's own codebase — includes the runner folder in the diff and merges `**/*.yml`, `**/*.yaml`, `**/*.sh` into the stack includes (unless `INCLUDE_PATTERNS` is explicitly set).
 
+**Diff packing and prompt log collapsing:** when the diff exceeds `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES` (default `100000`), `buildDiffPromptSection` (`src/git/diff-prompt.ts`) packs files in 3-tier priority order — Tier 1 production code and config files first, Tier 2 test files second, and Tier 3 markdown, docs, and specs last — with alphabetical ordering inside each tier. An oversized file is skipped, listed with its patch size in the English diff header, and packing continues with smaller files; diffs that fit keep the full unified diff unchanged. `logAgentPromptBeforeSend` (`src/agent/log-prompt.ts`) wraps the emitted prompt in collapsible `::group::` / `::endgroup::` markers with English labels on GitHub Actions (`GITHUB_ACTIONS=true`), keeps `##[group]` / `##[endgroup]` on Azure Pipelines, and stays ungrouped on a local terminal.
+
 ### Environment Variables
 
 All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except credentials **`CURSOR_API_KEY`** and **`OPENCODE_API_KEY`** (no prefix; `OPENCODE_API_KEY` is read by `run.sh`/CI, **not** by `env.*`). TypeScript reader: `src/env.ts` (`readEnv`, `ENV`, `env.*`).
@@ -263,14 +265,18 @@ This repository follows the **Spec-Driven Workflow (SDW)** for specifications, g
 | Secrets and credential leak gate | `sdw-security-checks` |
 | Knowledge, traps, and retrospectives | `sdw-memory`, `sdw-retro` |
 | Changelog records | `sdw-changelog` |
+| Working-tree hygiene, cleanup, stashes, merged branches | `sdw-cleanup` |
 | General coding, conversation, non-SDW tasks | pass through cleanly |
 
 `sdw-rules` and `sdw-router` are always applied; every other `sdw-*` skill loads on demand through the router. The SDW workspace is initialized in [`.sdw/`](.sdw/) and driven by [`.sdw/config.json`](.sdw/config.json). `skillsRoot` points at `.agents/skills`, because the repository's own `skills/` folder holds runtime prompts, not SDW skills.
+
+Installed SDW skills are pinned to upstream **0.32.0** (`jpolvora/spec-driven-workflow`, see `skills-lock.json`); `.sdw/config.schema.json` mirrors the installed `sdw-config` reference schema, and `sdw_config.cjs sync` fills absent schema-defaulted keys without overwriting values. `enableMultiAgent` is `true` and `activeProfile` is `opencode-agy`; the explicit builtin `llmConfig` role overrides still win over profile models/efforts, so removing those overrides is what hands full control to the active profile. Consumer profiles `opencode-agy` (verbatim from upstream) and `opencode-claude` (created mirroring `opencode-agy` with Claude models; upstream has no such profile) are available via `activeProfile`.
 
 **SDW commands**
 
 ```bash
 node .agents/skills/sdw-config/scripts/sdw_config.cjs check   # config + workspace health
+node .agents/skills/sdw-config/scripts/sdw_config.cjs sync    # add absent schema-defaulted keys (preserves values)
 node .agents/skills/sdw-doctor/scripts/sdw_doctor.cjs check   # installed skills health
 node .agents/skills/sdw-router/scripts/sdw_router.cjs scan    # discover skills
 node .agents/skills/sdw-spec/scripts/sdw_spec.cjs sync        # reconcile .sdw/specs/index.specs.md
@@ -285,8 +291,11 @@ npx skills list                                                        # install
 git ls-remote https://github.com/jpolvora/spec-driven-workflow HEAD    # upstream HEAD commit
 npx skills update -p -y                                                # update all project skills
 npx skills update sdw-run sdw-spec -p -y                               # update selected skills
+npx skills update --discover -p -y                                     # also install new upstream skills (e.g. sdw-cleanup in 0.32.0)
 npx skills add jpolvora/spec-driven-workflow --all                     # reinstall the full set
 ```
+
+After updating: copy `.agents/skills/sdw-config/references/config.schema.json` over `.sdw/config.schema.json`, run `sdw_config.cjs sync` to fill new defaulted keys, then `sdw_config.cjs check` and `sdw_doctor.cjs check`.
 
 Rules:
 
@@ -352,5 +361,6 @@ Before marking any runner change complete:
 | `sdw-changelog` | Append delivery records to `CHANGELOG.md` |
 | `sdw-monitor` / `sdw-verify` / `sdw-watch-verify` | Read-only run monitoring, adversarial verification, merged-PR watch probes |
 | `sdw-yolo` | Opt-in workflow-skip fast path (explicit confirmation required) |
+| `sdw-cleanup` | Working-tree hygiene scan and confirmed, reversible cleanup (stashes, merged branches, worktrees) |
 
 When changing SDW skills or configuration, update this file, `README.md`, and `docs/index.md`.

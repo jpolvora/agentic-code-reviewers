@@ -56,6 +56,30 @@ function stripMatchingSurroundingQuotes(value) {
   return trimmed;
 }
 
+function stripYamlComment(value) {
+  const text = String(value == null ? '' : value);
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') { i++; continue; }
+      if (ch === quote) {
+        if (quote === "'" && text[i + 1] === "'") { i++; continue; }
+        quote = null;
+      }
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && (i === 0 || /[\s:[,\-]/.test(text[i - 1]))) {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(text[i - 1]))) {
+      return text.slice(0, i);
+    }
+  }
+  return text;
+}
+
 function parseFrontmatter(content) {
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!match) return {};
@@ -70,7 +94,7 @@ function parseFrontmatter(content) {
     const keyMatch = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
     if (keyMatch) {
       currentKey = keyMatch[1];
-      const val = keyMatch[2].trim();
+      const val = stripYamlComment(keyMatch[2]).trim();
       if (val === '') {
         result[currentKey] = [];
         isArray = true;
@@ -81,7 +105,7 @@ function parseFrontmatter(content) {
     } else if (isArray && currentKey && /^\s*-\s*(.+)$/.test(line)) {
       const itemMatch = line.match(/^\s*-\s*(.+)$/);
       if (itemMatch) {
-        result[currentKey].push(stripMatchingSurroundingQuotes(itemMatch[1]));
+        result[currentKey].push(stripMatchingSurroundingQuotes(stripYamlComment(itemMatch[1])));
       }
     }
   }
@@ -254,6 +278,11 @@ const INTENT_RULES = {
     primaryKeywords: ['sdw-changelog', 'changelog', 'delivery history', 'delivery record'],
     secondaryKeywords: ['append changelog', 'changelog entry', 'record delivery', 'changelog.md'],
     recommendedOption: 'Record completed task delivery history in the changelog using sdw-changelog'
+  },
+  'sdw-cleanup': {
+    primaryKeywords: ['sdw-cleanup', 'clean up my working tree', 'clean up the working tree', 'clean up working tree', 'working tree cleanup', 'working-tree cleanup', 'working tree hygiene', 'working-tree hygiene'],
+    secondaryKeywords: ['cleanup my working tree', 'hygiene scan', 'disposable artifacts', 'cleanup plan', 'clean up trash', 'working tree clutter'],
+    recommendedOption: 'Scan and confirm-clean the working tree using sdw-cleanup'
   },
   'sdw-retro': {
     primaryKeywords: ['sdw-retro', 'retrospective', 'retro run'],
