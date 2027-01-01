@@ -691,3 +691,363 @@ describe('runAutoFixFlow', () => {
     assert.equal(remoteHeadBefore, remoteHeadAfter, 'push não deve ocorrer quando resolução falha');
   });
 });
+
+describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
+  const dummyLogger = {
+    info: () => {},
+    error: () => {},
+    warn: () => {},
+    debug: () => {},
+    section: () => {},
+  } as any;
+  const VALID_OUTCOMES = new Set(['fixed', 'reply-only', 'skipped']);
+  const VALID_REASONS = new Set([
+    'design-level',
+    'cause-outside-diff',
+    'pre-existing',
+    'minor',
+    'unsafe-fix',
+    'already-replied',
+  ]);
+  const REPLY_ONLY_MARKER = '<!-- auto-fix-reply-only -->';
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function setup(files: Record<string, string> = { 'file.txt': 'line 1\nline 2\nline 3' }): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autofix-outcomes-'));
+    const remote = fs.mkdtempSync(path.join(os.tmpdir(), 'autofix-outcomes-remote-'));
+    tempDirs.push(dir, remote);
+    fs.mkdirSync(path.join(dir, 'skills'));
+    fs.writeFileSync(path.join(dir, 'skills', 'AUTO_FIX.md'), 'dummy prompt');
+    for (const [name, content] of Object.entries(files)) {
+      fs.writeFileSync(path.join(dir, name), content);
+    }
+    execSync('git init -b master', { cwd: dir, stdio: 'ignore' });
+    execSync('git init --bare', { cwd: remote, stdio: 'ignore' });
+    execSync(`git remote add origin "${remote}"`, { cwd: dir, stdio: 'ignore' });
+    execSync('git config user.name "test"', { cwd: dir, stdio: 'ignore' });
+    execSync('git config user.email "test@example.com"', { cwd: dir, stdio: 'ignore' });
+    execSync('git add . && git commit -m "initial"', { cwd: dir, stdio: 'ignore' });
+    return dir;
+  }
+
+  function configFor(root: string): any {
+    return {
+      repoRoot: root,
+      runnerRoot: root,
+      dryRun: false,
+      autoFix: true,
+      provider: 'github',
+      organization: 'o',
+      repositoryName: 'r',
+      pullRequestId: 1,
+      project: '',
+      botTag: 'Agentic Code Reviewer test',
+      autoFixBuildCommand: null,
+    };
+  }
+
+  /** `diffStats.allChangedFiles` may be passed as the array itself or as the diffStats object. */
+  function changedFiles(files: string[]): any {
+    return Object.assign([...files], { allChangedFiles: files });
+  }
+
+  function providerMock(): any {
+    return {
+      resolvePullRequestReviewThreads: mock.fn(async () => 0),
+      postPrComment: mock.fn(async () => true),
+      replyToThread: mock.fn(async () => true),
+    };
+  }
+
+  function thread(overrides: Record<string, unknown> = {}): any {
+    return {
+      threadId: '1',
+      filePath: '/file.txt',
+      lineNumber: 1,
+      status: 'active',
+      summary: 'Missing null guard',
+      description: 'Missing null guard on line 1.',
+      botCommentId: 100,
+      hasResolutionReply: false,
+      origin: 'introduced',
+      kind: 'important',
+      ...overrides,
+    };
+  }
+
+  function jsonResponse(payload: Record<string, unknown>): string {
+    return `\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
+  }
+
+  /** Per-thread outcomes aggregated by runAutoFixFlow, tolerant of reasonable field names. */
+  function outcomeRecords(result: any): Array<{ threadId: string; outcome: string; reasonCode: string }> {
+    const records: Array<{ threadId: string; outcome: string; reasonCode: string }> = [];
+    for (const value of Object.values(result ?? {})) {
+      if (!Array.isArray(value)) continue;
+      for (const item of value) {
+        if (!item || typeof item !== 'object') continue;
+        const id = item.threadId ?? item.id;
+        if (id == null) continue;
+        const strings = Object.values(item).filter((v): v is string => typeof v === 'string');
+        const outcome = strings.find((v) => VALID_OUTCOMES.has(v));
+        const reasonCode = strings.find((v) => VALID_REASONS.has(v)) ?? '';
+        if (outcome) records.push({ threadId: String(id), outcome, reasonCode });
+      }
+    }
+    return records;
+  }
+
+  function assertOutcome(result: any, threadId: string, outcome: string, reasonCode?: string): void {
+    const records = outcomeRecords(result);
+    const match = records.find((r) => r.threadId === String(threadId));
+    assert.ok(match, `expected recorded outcome for thread ${threadId}; got ${JSON.stringify(records)}`);
+    assert.equal(match.outcome, outcome);
+    if (reasonCode !== undefined) {
+      assert.equal(match.reasonCode, reasonCode);
+    }
+  }
+
+  it('declares the outcome taxonomy and reason vocabulary in both auto-fix contract prompts', () => {
+    for (const name of ['AUTO_FIX.md', 'COOPERATIVE_FIX.md']) {
+      const content = fs.readFileSync(path.join(repoRoot, 'skills', name), 'utf8').toLowerCase();
+      for (const token of [...VALID_OUTCOMES, ...VALID_REASONS, 'reason code']) {
+        assert.ok(content.includes(token), `${name} must declare ${token} in the auto-fix contract`);
+      }
+    }
+  });
+
+  it('records one outcome and reason code for every active thread evaluated', async () => {
+    const root = setup();
+    const config = configFor(root);
+    const provider = providerMock();
+    const actors = [
+      thread({ threadId: '1' }),
+      thread({ threadId: '2', lineNumber: 2, origin: 'pre-existing', kind: 'important' }),
+      thread({ threadId: '3', lineNumber: 3, origin: 'introduced', kind: 'minor' }),
+      thread({ threadId: '4', filePath: '/outside.txt', origin: 'introduced', kind: 'important' }),
+      thread({ threadId: '5', filePath: '/missing.txt', hasAutoFixReplyOnly: true }),
+    ];
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+          resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      config,
+      { fileReviewThreads: actors, allThreads: { value: [] }, pendingThreads: [] } as any,
+      provider,
+      engine,
+      dummyLogger,
+      changedFiles(['file.txt']),
+    );
+
+    const records = outcomeRecords(result);
+    assert.equal(records.length, actors.length, 'every evaluated thread needs a recorded outcome');
+    for (const record of records) {
+      assert.ok(VALID_OUTCOMES.has(record.outcome), `unknown outcome: ${record.outcome}`);
+    }
+    assertOutcome(result, '1', 'fixed');
+    assertOutcome(result, '2', 'skipped', 'pre-existing');
+    assertOutcome(result, '3', 'skipped', 'minor');
+    assertOutcome(result, '4', 'skipped', 'cause-outside-diff');
+    assertOutcome(result, '5', 'skipped', 'already-replied');
+  });
+
+  it('rejects unknown outcome and reason codes from the subagent contract', async () => {
+    const root = setup();
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [],
+          resolvedThreads: [],
+          outcomes: [
+            {
+              threadId: '1',
+              outcome: 'reply-only',
+              reasonCode: 'design-level',
+              replyBody: 'This requires an architectural decision; please confirm the intended API.',
+            },
+            { threadId: '2', outcome: 'force-push', reasonCode: 'mystery' },
+          ],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [thread({ threadId: '1' }), thread({ threadId: '2', lineNumber: 2 })],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      dummyLogger,
+      changedFiles(['file.txt']),
+    );
+
+    const records = outcomeRecords(result);
+    assertOutcome(result, '1', 'reply-only', 'design-level');
+    for (const record of records) {
+      assert.ok(VALID_OUTCOMES.has(record.outcome), `unknown outcome accepted: ${record.outcome}`);
+      assert.ok(VALID_REASONS.has(record.reasonCode), `unknown reason code accepted: ${record.reasonCode}`);
+    }
+    assert.ok(!JSON.stringify(result).includes('force-push'));
+    assert.ok(!JSON.stringify(result).includes('mystery'));
+  });
+
+  for (const [label, overrides] of [
+    ['pre-existing', { origin: 'pre-existing', kind: 'important' }],
+    ['minor', { origin: 'introduced', kind: 'minor' }],
+    ['already-replied', { origin: 'introduced', kind: 'important', hasAutoFixReplyOnly: true }],
+  ] as const) {
+    it(`skips ${label} threads without an engine call and records the exact reason code`, async () => {
+      const root = setup();
+      const file = path.join(root, 'file.txt');
+      const before = fs.readFileSync(file, 'utf8');
+      const provider = providerMock();
+      const engine = { run: mock.fn(async () => { throw new Error('engine must not run'); }) } as any;
+      const botTag = 'Agentic Code Reviewer test';
+      const reviewContext = {
+        fileReviewThreads: [thread(overrides)],
+        allThreads: {
+          value: [
+            {
+              id: 10,
+              status: 'active',
+              threadContext: { filePath: '/file.txt', rightFileStart: { line: 1 } },
+              comments: [
+                { id: 100, parentCommentId: 0, content: 'Missing null guard', commentType: 1 },
+                ...(label === 'already-replied'
+                  ? [
+                      {
+                        id: 101,
+                        parentCommentId: 100,
+                        content: `${botTag}\n\n${REPLY_ONLY_MARKER}\n\nDesign-level request.`,
+                        commentType: 1,
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ],
+        },
+        pendingThreads: [],
+      } as any;
+
+      const result = await runAutoFixFlow(
+        configFor(root),
+        reviewContext,
+        provider,
+        engine,
+        dummyLogger,
+        changedFiles(['file.txt']),
+      );
+
+      assert.equal(engine.run.mock.callCount(), 0, `${label} thread must not trigger an engine call`);
+      assert.equal(fs.readFileSync(file, 'utf8'), before);
+      assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+      assert.equal(provider.replyToThread.mock.callCount(), 0);
+      assert.deepEqual(outcomeRecords(result), [{ threadId: '1', outcome: 'skipped', reasonCode: label }]);
+    });
+  }
+
+  it('re-evaluates an already-replied thread when a newer human comment follows the bot reply', async () => {
+    const root = setup();
+    const file = path.join(root, 'file.txt');
+    const botTag = 'Agentic Code Reviewer test';
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+          resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [thread({ hasAutoFixReplyOnly: false })],
+        allThreads: {
+          value: [
+            {
+              id: 10,
+              status: 'active',
+              threadContext: { filePath: '/file.txt', rightFileStart: { line: 1 } },
+              comments: [
+                { id: 100, parentCommentId: 0, content: 'Missing null guard', commentType: 1 },
+                {
+                  id: 101,
+                  parentCommentId: 100,
+                  content: `${botTag}\n\n${REPLY_ONLY_MARKER}\n\nDesign-level request.`,
+                  commentType: 1,
+                },
+                { id: 102, parentCommentId: 100, content: 'Please apply the guard now.', commentType: 1 },
+              ],
+            },
+          ],
+        },
+        pendingThreads: [],
+      } as any,
+      providerMock(),
+      engine,
+      dummyLogger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 1);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'line 1 fixed\nline 2\nline 3');
+    assertOutcome(result, '1', 'fixed');
+  });
+
+  it('skips out-of-diff threads with cause-outside-diff while fixing introduced threads inside the diff', async () => {
+    const root = setup({ 'file.txt': 'line 1\nline 2\nline 3', 'outside.txt': 'untouched\n' });
+    const inDiff = path.join(root, 'file.txt');
+    const outside = path.join(root, 'outside.txt');
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+          resolvedThreads: [{ threadId: '2', explanation: 'Added the missing null guard.' }],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [
+          thread({ threadId: '1', filePath: '/outside.txt' }),
+          // Legacy thread without origin/kind markers must stay eligible (spec 00006 legacy invariant).
+          thread({ threadId: '2', filePath: '/file.txt', origin: undefined, kind: undefined }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      providerMock(),
+      engine,
+      dummyLogger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 1, 'only in-diff files reach the engine');
+    assert.match(engine.run.mock.calls[0]!.arguments[1].name, /autofix-file\.txt/);
+    assert.equal(fs.readFileSync(outside, 'utf8'), 'untouched\n');
+    assert.equal(fs.readFileSync(inDiff, 'utf8'), 'line 1 fixed\nline 2\nline 3');
+    assertOutcome(result, '1', 'skipped', 'cause-outside-diff');
+    assertOutcome(result, '2', 'fixed');
+  });
+});
