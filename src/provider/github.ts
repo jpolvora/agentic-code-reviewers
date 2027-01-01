@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import type { ReviewerConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { formatCommentForPosting } from '../ado/format-thread.js';
-import { getReviewSummaryFromComment, getThreadDescription, hasAutoFixReplyOnlyComment } from '../ado/review-context.js';
+import { getReviewSummaryFromComment, getThreadDescriptionWithFollowUps, hasAutoFixReplyOnlyComment } from '../ado/review-context.js';
 import {
   filterValidResolvedItems,
   isActiveOrPendingStatus,
@@ -150,7 +150,10 @@ export class GithubProvider implements PlatformProvider {
             lineNumber,
             status,
             summary,
-            description: getThreadDescription(rawContent, botTag),
+            description: getThreadDescriptionWithFollowUps(
+              comments.map((c) => ({ content: c.body })),
+              botTag,
+            ),
             botCommentId: firstComment.databaseId,
             hasResolutionReply,
             hasAutoFixReplyOnly: hasAutoFixReplyOnlyComment(

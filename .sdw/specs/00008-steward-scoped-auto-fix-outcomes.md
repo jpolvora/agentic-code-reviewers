@@ -63,7 +63,8 @@ Exact files and symbols: `src/index.ts` `main`, `src/orchestrator/autofix-runner
 - Consumers: providers receive reply-only comments exclusively through `replyToThread`; thread resolution continues flowing through `resolvePullRequestReviewThreads` (AC4, AC5).
 - Ordering keys: on mixed runs, replies post strictly after commit, build, push, and resolution succeed so failed builds leave zero misleading PR claims (AC6); on reply-only runs, no git mutation occurs (AC7).
 - Legacy data: threads posted before spec 00006 lack origin/kind markers and parse as `introduced`/`important`, keeping existing fix eligibility (AC2).
-- Multi-attempt sequences: a `reply-only` thread stays open and carries `AUTO_FIX_REPLY_ONLY_MARKER`; subsequent runs skip it as `already-replied` with zero engine calls unless a newer non-bot comment appears after the bot reply (AC2, AC4, AC5).
+- Multi-attempt sequences: a `reply-only` thread stays open and carries `AUTO_FIX_REPLY_ONLY_MARKER`; subsequent runs skip it as `already-replied` with zero engine calls unless a newer non-bot comment appears after the bot reply (AC2, AC4, AC5). When re-evaluation is re-enabled, the thread's follow-up comments reach the auto-fix prompt with the root finding. The reply-only root is the first visible text comment, so leading system/deleted comments and trailing non-text comments never flip the already-replied state.
+- Skipped-only runs still post the auto-fix summary (AC8), and summaries for runs that pushed no fix (reply-only, skipped-only) omit the automatic review-round trigger note. A failed local commit records no `fixed` outcome (AC1).
 - Mixed files apply replacements strictly for `fixed` threads, with existing line-modified verification gating thread resolution (AC4, AC5).
 - An unresolved `reply-only` thread in the same run never blocks pushing verified `fixed` threads; the summary makes its open state explicit (AC5, AC8).
 

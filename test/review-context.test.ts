@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { getCodeReviewPostingPlan, getNewReviewsFromPlan, parseCodeReviewResponse, shouldPostReviewSummary } from '../src/ado/post-comments.js';
-import { getPullRequestReviewContext, hasAutoFixReplyOnlyComment } from '../src/ado/review-context.js';
+import { getFollowUpComments, getPullRequestReviewContext, getThreadDescriptionWithFollowUps, hasAutoFixReplyOnlyComment } from '../src/ado/review-context.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
 import { buildBotTag } from '../src/bot-tag.js';
 import { AUTO_FIX_REPLY_ONLY_MARKER, CLEAN_PR_SUMMARY_MESSAGE } from '../src/git/markers.js';
@@ -340,6 +340,97 @@ describe('hasAutoFixReplyOnlyComment', () => {
   it('stays true when the only newer human comment is deleted', () => {
     const comments = [root, botReply, { content: 'Please apply the guard now.', isDeleted: true }];
     assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), true);
+  });
+
+  it('ignores a root that quotes the marker when a leading system comment precedes it (CR-004)', () => {
+    const comments = [
+      { content: '', commentType: 2 },
+      { content: `${BOT}\nfinding mentions ${AUTO_FIX_REPLY_ONLY_MARKER} in prose` },
+    ];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('ignores a root that quotes the marker when a leading deleted comment precedes it (CR-004)', () => {
+    const comments = [
+      { content: 'deleted draft', isDeleted: true },
+      { content: `${BOT}\nfinding mentions ${AUTO_FIX_REPLY_ONLY_MARKER} in prose` },
+    ];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('still detects a genuine bot reply after a leading system comment (CR-004)', () => {
+    const comments = [{ content: '', commentType: 2 }, root, botReply];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), true);
+  });
+
+  it('ignores a marker carried by a non-text comment after the root (CR-004)', () => {
+    const comments = [
+      root,
+      { content: `${BOT}\n\n${AUTO_FIX_REPLY_ONLY_MARKER}`, commentType: 2 },
+    ];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('stays true when only a trailing system or whitespace comment follows the bot reply (CR-004)', () => {
+    assert.equal(
+      hasAutoFixReplyOnlyComment([root, botReply, { content: '', commentType: 2 }], BOT),
+      true,
+    );
+    assert.equal(hasAutoFixReplyOnlyComment([root, botReply, { content: '   ' }], BOT), true);
+  });
+});
+
+describe('thread follow-up comments (spec 00008 CR-001)', () => {
+  const rootWithMarker = { content: `${BOT}\nPlease redesign the public API.`, commentType: 1 };
+  const botReply = {
+    content: `${BOT}\n\n${AUTO_FIX_REPLY_ONLY_MARKER}\n\nDesign-level request.`,
+    commentType: 1,
+  };
+  const humanAnswer = { content: 'HUMAN_ANSWER_TOKEN: use approach A.', commentType: 1 };
+
+  it('collects visible text follow-ups after the root, skipping system/deleted/empty comments', () => {
+    const comments = [
+      { content: '', commentType: 2 },
+      rootWithMarker,
+      botReply,
+      { content: 'deleted note', commentType: 1, isDeleted: true },
+      humanAnswer,
+      { content: '  ', commentType: 1 },
+    ];
+    const followUps = getFollowUpComments(comments);
+    assert.ok(followUps.includes('HUMAN_ANSWER_TOKEN: use approach A.'));
+    assert.ok(!followUps.some((text) => text.includes('deleted note')));
+  });
+
+  it('embeds the human follow-up in the thread description used by the auto-fix prompt', () => {
+    const description = getThreadDescriptionWithFollowUps([rootWithMarker, botReply, humanAnswer], BOT);
+    assert.ok(description.includes('Please redesign the public API.'));
+    assert.ok(description.includes('HUMAN_ANSWER_TOKEN: use approach A.'));
+  });
+
+  it('ADO context carries the human follow-up in description and re-enables evaluation', async () => {
+    const fakeClient = {
+      get: async () => ({
+        value: [
+          {
+            id: 10,
+            status: 'active',
+            threadContext: { filePath: '/src/Foo.cs', rightFileStart: { line: 42 } },
+            comments: [
+              { content: '', commentType: 2 },
+              { id: 1, parentCommentId: 0, content: rootWithMarker.content, commentType: 1 },
+              { id: 2, parentCommentId: 1, content: botReply.content, commentType: 1 },
+              { id: 3, parentCommentId: 1, content: humanAnswer.content, commentType: 1 },
+            ],
+          },
+        ],
+      }),
+    };
+
+    const context = await getPullRequestReviewContext(fakeClient as never, 123, BOT, () => {});
+    assert.equal(context.fileReviewThreads.length, 1);
+    assert.ok(context.fileReviewThreads[0].description.includes('HUMAN_ANSWER_TOKEN: use approach A.'));
+    assert.equal(context.fileReviewThreads[0].hasAutoFixReplyOnly, false);
   });
 });
 

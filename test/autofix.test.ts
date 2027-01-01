@@ -258,6 +258,7 @@ describe('runAutoFixFlow', () => {
     } as any;
     const provider = {
       resolvePullRequestReviewThreads: mock.fn(async () => 0),
+      postPrComment: mock.fn(async () => true),
     } as any;
     const engine = {
       run: async () => ({ fullText: agentJson({ replacements: [], resolvedThreads: [] }) }),
@@ -311,6 +312,7 @@ describe('runAutoFixFlow', () => {
     } as any;
     const provider = {
       resolvePullRequestReviewThreads: mock.fn(async () => 0),
+      postPrComment: mock.fn(async () => true),
     } as any;
     const engine = {
       run: async () => ({
@@ -336,6 +338,7 @@ describe('runAutoFixFlow', () => {
     } as any;
     const provider = {
       resolvePullRequestReviewThreads: mock.fn(async () => 0),
+      postPrComment: mock.fn(async () => true),
     } as any;
     const engine = {
       run: async () => ({ fullText: '```json\n{"explanation":"ok","replacements":[{"startLine":1,"endLine":1,"replacementContent":"linha 1"}]}\n```' }),
@@ -483,6 +486,7 @@ describe('runAutoFixFlow', () => {
     } as any;
     const provider = {
       resolvePullRequestReviewThreads: mock.fn(async () => 0),
+      postPrComment: mock.fn(async () => true),
     } as any;
     const engine = {
       run: async () => ({
@@ -674,6 +678,7 @@ describe('runAutoFixFlow', () => {
     } as any;
     const provider = {
       resolvePullRequestReviewThreads: mock.fn(async () => 0),
+      postPrComment: mock.fn(async () => true),
     } as any;
     const engine = {
       run: async () => ({
@@ -1027,7 +1032,7 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
                   content: `${botTag}\n\n${REPLY_ONLY_MARKER}\n\nDesign-level request.`,
                   commentType: 1,
                 },
-                { id: 102, parentCommentId: 100, content: 'Please apply the guard now.', commentType: 1 },
+                { id: 102, parentCommentId: 100, content: 'HUMAN_ANSWER_TOKEN: use approach A.', commentType: 1 },
               ],
             },
           ],
@@ -1041,6 +1046,10 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
     );
 
     assert.equal(engine.run.mock.callCount(), 1);
+    // CR-001: the human follow-up that re-enabled evaluation must reach the
+    // subagent prompt, not just the stale root description.
+    const prompt = engine.run.mock.calls[0]!.arguments[1].prompt as string;
+    assert.ok(prompt.includes('HUMAN_ANSWER_TOKEN: use approach A.'), `prompt missing human follow-up:\n${prompt}`);
     assert.equal(fs.readFileSync(file, 'utf8'), 'line 1 fixed\nline 2\nline 3');
     assertOutcome(result, '1', 'fixed');
   });
@@ -1436,7 +1445,13 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
     assert.equal(fs.readFileSync(path.join(root, 'file.txt'), 'utf8'), 'line 1\nline 2\nline 3');
     assert.equal(provider.replyToThread.mock.callCount(), 0, 'touched reply-only claim must not be recorded or posted');
     assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
-    assert.equal(provider.postPrComment.mock.callCount(), 0);
+    // CR-002: the discarded change leaves every thread skipped, so a
+    // skipped-only summary (no reply, no resolution) is posted.
+    assert.equal(provider.postPrComment.mock.callCount(), 1);
+    assert.ok(
+      (provider.postPrComment.mock.calls[0].arguments[1] as string).includes('unsafe-fix'),
+      'skipped-only summary must list the unsafe-fix reason code',
+    );
     assert.equal(result.resolvedCount, 0);
     assert.equal(result.outcomes.find((o) => o.threadId === '1')?.outcome, 'skipped');
     assert.equal(result.outcomes.find((o) => o.threadId === '1')?.reasonCode, 'unsafe-fix');
@@ -1955,6 +1970,8 @@ describe('auto-fix summary outcomes and reply-only-without-fixes path (spec 0000
     assert.deepEqual(resolvedItems.map((item) => String(item.threadId)), ['1']);
 
     const summary = summaryBody(provider);
+    // CR-002: a pushed mixed run keeps the automatic review-round note.
+    assert.ok(summary.includes('A new code review round will be triggered automatically'));
     const fixed = section(summary, /^Fixed\b/i);
     const replied = section(summary, /^Replied\b/i);
     const skipped = section(summary, /^Skipped\b/i);
@@ -2012,6 +2029,9 @@ describe('auto-fix summary outcomes and reply-only-without-fixes path (spec 0000
     assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
 
     const summary = summaryBody(provider);
+    // CR-002: reply-only runs push nothing, so they must not claim a new
+    // code review round will be triggered automatically.
+    assert.ok(!summary.includes('A new code review round will be triggered automatically'));
     const fixed = section(summary, /^Fixed\b/i);
     const replied = section(summary, /^Replied\b/i);
     const skipped = section(summary, /^Skipped\b/i);
@@ -2088,5 +2108,108 @@ describe('auto-fix summary outcomes and reply-only-without-fixes path (spec 0000
     assert.ok(section(summary, /^Skipped\b/i).includes('pre-existing'));
     assert.equal(patch.mock.callCount(), 0);
     assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+
+  it('posts a skipped-only summary when every thread is deterministically pre-filtered (CR-002)', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock();
+    const engine = { run: mock.fn(async () => { throw new Error('engine must not run'); }) } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [thread({ origin: 'pre-existing', kind: 'important' })],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 0);
+    assert.equal(provider.replyToThread.mock.callCount(), 0);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.deepEqual(result.outcomes, [{ threadId: '1', outcome: 'skipped', reasonCode: 'pre-existing' }]);
+    const summary = summaryBody(provider);
+    assert.ok(section(summary, /^Skipped\b/i).includes('pre-existing'));
+    assert.ok(!summary.includes('A new code review round will be triggered automatically'));
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+
+  it('posts a skipped-only summary when the subagent skips every eligible thread (CR-002)', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [],
+          resolvedThreads: [],
+          outcomes: [{ threadId: '1', outcome: 'skipped', reasonCode: 'unsafe-fix' }],
+        }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      { fileReviewThreads: [thread()], allThreads: { value: [] }, pendingThreads: [] } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 1);
+    assert.equal(provider.replyToThread.mock.callCount(), 0);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.deepEqual(result.outcomes, [{ threadId: '1', outcome: 'skipped', reasonCode: 'unsafe-fix' }]);
+    const summary = summaryBody(provider);
+    assert.ok(section(summary, /^Skipped\b/i).includes('unsafe-fix'));
+    assert.ok(!summary.includes('A new code review round will be triggered automatically'));
+    assertNoGitMutation(root, remote, headBefore, remoteHeadBefore);
+  });
+
+  it('records no fixed outcome when the local commit fails (CR-003)', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const hookPath = path.join(root, '.git', 'hooks', 'pre-commit');
+    fs.writeFileSync(hookPath, '#!/bin/sh\nexit 1\n', { encoding: 'utf8', mode: 0o755 });
+    fs.chmodSync(hookPath, 0o755);
+    const provider = providerMock();
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+          resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+        }),
+      })),
+    } as any;
+    const headBefore = execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim();
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      { fileReviewThreads: [thread()], allThreads: { value: [] }, pendingThreads: [] } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(result.resolvedCount, 0);
+    assert.ok(
+      !result.outcomes.some((o) => o.outcome === 'fixed'),
+      `commit failure must not record a fixed outcome: ${JSON.stringify(result.outcomes)}`,
+    );
+    assert.deepEqual(result.outcomes, [{ threadId: '1', outcome: 'skipped', reasonCode: 'unsafe-fix' }]);
+    assert.equal(provider.postPrComment.mock.callCount(), 0);
+    assert.equal(provider.replyToThread.mock.callCount(), 0);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.equal(execSync('git rev-parse HEAD', { cwd: root, encoding: 'utf8' }).trim(), headBefore);
+    assert.equal(execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(), remoteHeadBefore);
   });
 });

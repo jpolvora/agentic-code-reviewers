@@ -12,7 +12,7 @@ import { runAutoFixBuild } from '../git/autofix-build.js';
 import { simulateThreadResolution } from '../ado/post-comments.js';
 import { AUTO_FIX_REPLY_ONLY_MARKER, AUTO_FIX_SUMMARY_MARKER } from '../git/markers.js';
 import { isAgenticReviewerComment, stripAgenticBotTags } from '../bot-tag.js';
-import { hasAutoFixReplyOnlyComment } from '../ado/review-context.js';
+import { getFollowUpComments, hasAutoFixReplyOnlyComment } from '../ado/review-context.js';
 
 export interface Replacement {
   startLine: number;
@@ -181,6 +181,19 @@ function normalizeChangedFiles(
  * Providers populate `hasAutoFixReplyOnly` (false when a newer non-bot comment
  * follows the bot reply); when absent, derive it from `allThreads` comments.
  */
+function findThreadCandidates(
+  thread: ActiveThreadInfo,
+  reviewContext: ReviewContextResult,
+): Array<{ comments?: Array<{ content: string; isDeleted?: boolean; commentType?: number }> }> {
+  const threads = reviewContext.allThreads?.value ?? [];
+  const byId = threads.filter((t) => String(t.id) === String(thread.threadId));
+  return byId.length > 0
+    ? byId
+    : threads.filter(
+        (t) => normalizeRepoPath(t.threadContext?.filePath ?? '') === normalizeRepoPath(thread.filePath),
+      );
+}
+
 function threadHasAutoFixReplyOnly(
   thread: ActiveThreadInfo,
   reviewContext: ReviewContextResult,
@@ -189,17 +202,28 @@ function threadHasAutoFixReplyOnly(
   const flagged = (thread as { hasAutoFixReplyOnly?: unknown }).hasAutoFixReplyOnly;
   if (typeof flagged === 'boolean') return flagged;
 
-  const threads = reviewContext.allThreads?.value ?? [];
-  const byId = threads.filter((t) => String(t.id) === String(thread.threadId));
-  const candidates =
-    byId.length > 0
-      ? byId
-      : threads.filter(
-          (t) => normalizeRepoPath(t.threadContext?.filePath ?? '') === normalizeRepoPath(thread.filePath),
-        );
-  return candidates.some((candidate) =>
+  return findThreadCandidates(thread, reviewContext).some((candidate) =>
     hasAutoFixReplyOnlyComment(candidate.comments ?? [], botTag ?? ''),
   );
+}
+
+/**
+ * Follow-up comments (after the root) for `thread` from `allThreads`, for
+ * threads whose `description` does not already carry them (manual/legacy
+ * contexts). Provider-built threads embed them in `description`; callers
+ * dedupe against that text.
+ */
+function getThreadFollowUpTexts(
+  thread: ActiveThreadInfo,
+  reviewContext: ReviewContextResult,
+): string[] {
+  const texts = new Set<string>();
+  for (const candidate of findThreadCandidates(thread, reviewContext)) {
+    for (const text of getFollowUpComments(candidate.comments ?? [])) {
+      texts.add(text);
+    }
+  }
+  return [...texts];
 }
 
 /**
@@ -346,7 +370,7 @@ function getHeadCommitChangedFiles(repoRoot: string): string[] {
   return out.split(/\r?\n/).filter((line) => line.length > 0);
 }
 
-function formatCommonAutoFixSections(modifiedFiles: string[]): string[] {
+function formatCommonAutoFixSections(modifiedFiles: string[], includeReviewRoundNote = true): string[] {
   const lines: string[] = [];
   if (modifiedFiles.length > 0) {
     lines.push('### Files Changed');
@@ -355,7 +379,11 @@ function formatCommonAutoFixSections(modifiedFiles: string[]): string[] {
     }
     lines.push('');
   }
-  lines.push('> A new code review round will be triggered automatically to validate the changes.');
+  // Only a pushed fix can trigger `code-review.yml`; reply-only and
+  // skipped-only summaries perform no push and must not claim otherwise.
+  if (includeReviewRoundNote) {
+    lines.push('> A new code review round will be triggered automatically to validate the changes.');
+  }
   return lines;
 }
 
@@ -436,6 +464,7 @@ function buildAutoFixSummary(
   activeThreads: ActiveThreadInfo[],
   modifiedFiles: string[],
   outcomes: ThreadOutcomeRecord[] = [],
+  pushOccurred?: boolean,
 ): string {
   const resolvedWithThreads = resolvedItems
     .map((item) => {
@@ -505,7 +534,7 @@ function buildAutoFixSummary(
   }
   lines.push('');
 
-  lines.push(...formatCommonAutoFixSections(modifiedFiles));
+  lines.push(...formatCommonAutoFixSections(modifiedFiles, pushOccurred ?? resolvedWithThreads.length > 0));
   return lines.join('\n');
 }
 
@@ -654,7 +683,19 @@ export async function runAutoFixFlow(
 
   if (eligibleThreads.length === 0) {
     logger.info('Nenhuma thread elegível para correção automática após o pré-filtro.');
-    return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
+    const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);
+    // Skipped-only runs still surface their reason codes (spec 00008 AC8);
+    // `postAutoFixSummary` dedupes identical summaries and honors dry-run.
+    if (outcomes.some((o) => o.outcome === 'skipped')) {
+      await postAutoFixSummary(
+        config,
+        reviewContext,
+        provider,
+        buildAutoFixSummary(config, [], activeThreads, [], outcomes, false),
+        logger,
+      );
+    }
+    return { resolvedCount: 0, metrics, outcomes };
   }
 
   // Agrupa as threads elegíveis por arquivo
@@ -699,10 +740,20 @@ export async function runAutoFixFlow(
 
     const fileContent = fs.readFileSync(fullFilePath, 'utf8');
     const threadListText = threads
-      .map(
-        (t) =>
-          `### Thread ${t.threadId} (linha ${t.lineNumber})\n${t.description || t.summary}`,
-      )
+      .map((t) => {
+        const base = t.description || t.summary;
+        // Providers embed follow-ups in `description`; append any still
+        // missing (fallback contexts) so a human answer that re-enabled
+        // evaluation reaches the subagent instead of the stale root alone.
+        const missingFollowUps = getThreadFollowUpTexts(t, reviewContext).filter(
+          (text) => !base.includes(text),
+        );
+        const followUpSection =
+          missingFollowUps.length > 0
+            ? `\n\nFollow-up comments:\n${missingFollowUps.map((text) => `- ${text}`).join('\n')}`
+            : '';
+        return `### Thread ${t.threadId} (linha ${t.lineNumber})\n${base}${followUpSection}`;
+      })
       .join('\n\n');
 
     const prompt = `${autoFixSystemPrompt}
@@ -851,14 +902,26 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
     );
     if (!hasReplyOnly) {
       logger.info('Nenhuma correção foi aplicada com sucesso.');
-      return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
+      const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);
+      // Agent-skipped-only runs surface their reason codes too (AC8); no push
+      // occurred, so the summary omits the review-round trigger note.
+      if (outcomes.some((o) => o.outcome === 'skipped')) {
+        await postAutoFixSummary(
+          config,
+          reviewContext,
+          provider,
+          buildAutoFixSummary(config, [], activeThreads, [], outcomes, false),
+          logger,
+        );
+      }
+      return { resolvedCount: 0, metrics, outcomes };
     }
     // Reply-only run without fixes (spec 00008): no commit, build, resolution,
     // or push — post the drafted replies and the summary directly.
     logger.info('Sem correções aplicadas; publicando respostas reply-only diretamente.');
     await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
     const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);
-    const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles, outcomes);
+    const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles, outcomes, false);
     await postAutoFixSummary(config, reviewContext, provider, summary, logger);
     return { resolvedCount: 0, metrics, outcomes };
   }
@@ -869,6 +932,12 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
   const commitSuccess = await commitAutoFixChanges(config, logger, modifiedFiles, resolvedThreadIds);
   if (!commitSuccess) {
     logger.info('Commit local não realizado; abortando build, resolução e push.');
+    // No commit/push/resolution happened: recorded `fixed` outcomes would
+    // falsely claim the thread was fixed. Drop them so `assembleOutcomes`
+    // falls back to skipped/unsafe-fix for those threads.
+    for (const [id, outcome] of outcomeByThreadId) {
+      if (outcome.outcome === 'fixed') outcomeByThreadId.delete(id);
+    }
     return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
   }
 
@@ -930,7 +999,7 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
   await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
 
   const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);
-  const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles, outcomes);
+  const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles, outcomes, true);
   await postAutoFixSummary(config, reviewContext, provider, summary, logger);
   return { resolvedCount: actualResolvedCount, metrics, outcomes };
 }
