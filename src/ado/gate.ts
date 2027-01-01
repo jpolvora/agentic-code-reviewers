@@ -1,4 +1,4 @@
-import type { CodeReviewItem, GateEvaluation, PendingPrThread, ReviewSeverity } from './types.js';
+import type { CodeReviewItem, GateEvaluation, PendingPrThread, ReviewFunnel, ReviewSeverity } from './types.js';
 import {
   formatTokenCount,
   hasEngineMetrics,
@@ -65,6 +65,28 @@ export interface RunSummaryContext {
   reviewLevel?: string;
   wallTimeMs?: number;
   maxTokensPerRun?: number;
+  funnel?: ReviewFunnel;
+}
+
+/**
+ * Funnel entries rendered identically by the console and provider CI
+ * summaries (AC5): found → publishable → net-new → verified/unverified/
+ * dropped (with per-reason-code totals) → posted.
+ */
+export function formatReviewFunnelEntries(funnel: ReviewFunnel): Array<{ label: string; count: number }> {
+  const entries: Array<{ label: string; count: number }> = [
+    { label: 'Found', count: funnel.found ?? 0 },
+    { label: 'Publishable', count: funnel.publishable ?? 0 },
+    { label: 'Net-new', count: funnel.netNew ?? 0 },
+    { label: 'Verified', count: funnel.verified ?? 0 },
+    { label: 'Unverified', count: funnel.unverified ?? 0 },
+    { label: 'Dropped', count: funnel.dropped ?? 0 },
+    { label: 'Posted', count: funnel.posted ?? 0 },
+  ];
+  for (const [reasonCode, count] of Object.entries(funnel.dropReasons ?? {})) {
+    if (count > 0) entries.push({ label: `Drop reason ${reasonCode}`, count });
+  }
+  return entries;
 }
 
 export function formatWallTimeMs(wallTimeMs: number): string {
@@ -78,6 +100,7 @@ export function formatGateSummary(
   dryRun: boolean,
   metrics?: Record<string, number>,
   context?: RunSummaryContext,
+  funnel?: ReviewFunnel,
 ): string {
   const statusIcon = gate.shouldFail ? '⚠️' : '✅';
   const statusLabel = gate.shouldFail ? 'COM ISSUES PENDENTES' : 'SEM ISSUES';
@@ -128,6 +151,14 @@ export function formatGateSummary(
     }
   } else if (metrics) {
     lines.push('├───────────────────────────────────────────────', '│ Tokens:              (não reportados)');
+  }
+
+  const resolvedFunnel = funnel ?? context?.funnel;
+  if (resolvedFunnel) {
+    lines.push('├───────────────────────────────────────────────');
+    for (const entry of formatReviewFunnelEntries(resolvedFunnel)) {
+      lines.push(`│ ${`${entry.label}:`.padEnd(22)}${entry.count}`);
+    }
   }
 
   lines.push(

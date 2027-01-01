@@ -32,9 +32,31 @@ export interface CodeReviewResponse {
   reviewSummary: string;
 }
 
+/**
+ * Publication funnel (spec 00004): deterministic-gate counts are populated by
+ * `parseCodeReviewResponse`; dedup/escalation/verification/posted counts are
+ * filled in by `src/index.ts` as the run advances. In-memory only — never
+ * persisted, so there is no legacy format to migrate.
+ */
+export interface ReviewFunnel {
+  found: number;
+  policyRejected: number;
+  safeOutputsRejected: number;
+  publishable: number;
+  deduped: number;
+  escalationSuppressed: number;
+  netNew: number;
+  verified: number;
+  unverified: number;
+  dropped: number;
+  dropReasons: Record<string, number>;
+  posted: number;
+}
+
 export interface ParsedCodeReviewResponse extends CodeReviewResponse {
   hasCriticalReviews: boolean;
   reviewsJson: string;
+  funnel: ReviewFunnel;
 }
 
 export interface ActiveThreadInfo {

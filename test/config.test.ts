@@ -2,12 +2,19 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isUnexpandedPipelineMacro, loadConfig } from '../src/config.js';
 import { getDiffBreakdown } from '../src/git/diff.js';
+import {
+  getCodeReviewPostingPlan,
+  getNewReviewsFromPlan,
+  parseCodeReviewResponse,
+} from '../src/ado/post-comments.js';
+import { splitReviewsForEscalation } from '../src/ado/round-state.js';
+import { reviewDedupKey } from '../src/ado/utils.js';
 
 /** Evita poluição quando os testes rodam dentro de GitHub Actions (ex.: GITHUB_REF em PR). */
 const ISOLATED_CI_ENV: Record<string, undefined> = {
@@ -1642,5 +1649,122 @@ describe('base-ref review policy workflows (AC4, AC5)', () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe('verify-findings configuration (AC1, AC2, INV2)', () => {
+  const BASE_ARGS = ['--dry-run', '--source-branch', 'refs/heads/feature'];
+
+  function verifyEnabled(config: unknown): boolean | undefined {
+    const c = config as Record<string, unknown>;
+    return (c.verifyFindings ?? c.verify) as boolean | undefined;
+  }
+
+  it('AC2 + INV2: verification is opt-in with default false and AGENTIC_CODE_REVIEWERS_VERIFY=true enables it', async () => {
+    const { ENV, readEnv } = await import('../src/env.js');
+    assert.equal((ENV as Record<string, unknown>).VERIFY, 'AGENTIC_CODE_REVIEWERS_VERIFY');
+
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: undefined },
+      () => {
+        assert.equal(verifyEnabled(loadConfig(BASE_ARGS)), false);
+      },
+    );
+
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: 'true' },
+      () => {
+        assert.equal(readEnv('VERIFY'), 'true');
+        assert.equal(verifyEnabled(loadConfig(BASE_ARGS)), true);
+      },
+    );
+  });
+
+  it('AC1 + INV2: --verify-findings CLI flag overrides AGENTIC_CODE_REVIEWERS_VERIFY=false', () => {
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: 'false' },
+      () => {
+        assert.equal(verifyEnabled(loadConfig(BASE_ARGS)), false);
+        assert.equal(verifyEnabled(loadConfig([...BASE_ARGS, '--verify-findings'])), true);
+      },
+    );
+  });
+
+  it('INV2: retired meta-reviewer config and env are removed', async () => {
+    const { ENV } = await import('../src/env.js');
+    assert.equal('META_REVIEWER' in ENV, false);
+    assert.equal((ENV as Record<string, unknown>).META_REVIEWER, undefined);
+
+    withEnv(
+      {
+        CURSOR_API_KEY: 'cursor_test',
+        AGENTIC_CODE_REVIEWERS_VERIFY: undefined,
+      },
+      () => {
+        assert.equal('metaReviewer' in loadConfig(BASE_ARGS), false);
+      },
+    );
+  });
+
+  it('AC6 + INV2: verification disabled by default publishes the exact deterministic gate findings with zero verifier calls', () => {
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: undefined },
+      () => {
+        const config = loadConfig(BASE_ARGS);
+        assert.equal(verifyEnabled(config), false, 'verification stays opt-in by default');
+
+        const item = (fileName: string, lineNumber: number, severity: 'critical' | 'warning', score: number) => ({
+          fileName,
+          lineNumber,
+          severity,
+          score,
+          comment: `${fileName}:${lineNumber} ${severity}`,
+          developerAction: 'fix-code' as const,
+          analysis: '1. Evidence: read. 2. Scenario: fails. 3. Protection: none. 4. Discards: none.',
+          impactPaths: [fileName],
+        });
+        const parsed = parseCodeReviewResponse(
+          {
+            reviews: [
+              item('src/a.ts', 1, 'warning', 5), // below scoreMin
+              item('src/b.ts', 2, 'warning', 7), // duplicate of an already posted thread
+              item('src/c.ts', 3, 'critical', 9),
+              item('src/d.ts', 4, 'warning', 7),
+            ],
+            resolvedThreads: [],
+            reviewSummary: '',
+          },
+          6,
+        );
+        assert.deepEqual(
+          parsed.reviews.map((r) => r.comment),
+          ['src/b.ts:2 warning', 'src/c.ts:3 critical', 'src/d.ts:4 warning'],
+        );
+
+        const existingKeys = new Map<string, boolean>([[reviewDedupKey('src/b.ts', 2), true]]);
+        const deterministic = getNewReviewsFromPlan(
+          getCodeReviewPostingPlan(parsed).reviewsJson,
+          existingKeys,
+          config.scoreMin,
+        );
+        assert.deepEqual(deterministic.map((r) => r.comment), ['src/c.ts:3 critical', 'src/d.ts:4 warning']);
+        const escalated = splitReviewsForEscalation(parsed.reviews);
+        const escalatedNew = getNewReviewsFromPlan(
+          JSON.stringify({ reviews: escalated.kept }),
+          existingKeys,
+          config.scoreMin,
+        );
+        assert.deepEqual(escalatedNew.map((r) => r.comment), ['src/c.ts:3 critical']);
+
+        const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+        const indexSource = readFileSync(join(repoRoot, 'src/index.ts'), 'utf8');
+        assert.equal(indexSource.match(/verifyReviews\s*\(/g)?.length, 1, 'single verification call site');
+        assert.match(
+          indexSource,
+          /if\s*\(\s*config\.verifyFindings\s*&&\s*wouldPostReviews\.length\s*>\s*0\s*\)/,
+          'disabled verification must not invoke an engine session',
+        );
+      },
+    );
   });
 });

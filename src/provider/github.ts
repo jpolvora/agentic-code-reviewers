@@ -39,13 +39,14 @@ import type {
   PostedReviewThread,
   ResolvedThreadItem,
   ReviewContextResult,
+  ReviewFunnel,
 } from '../ado/types.js';
 import {
   formatTokenCount,
   hasEngineMetrics,
 } from '../agent/metrics-display.js';
 import { ENGINE_METRIC_KEYS } from '../engine/types.js';
-import { formatWallTimeMs, type RunSummaryContext } from '../ado/gate.js';
+import { formatReviewFunnelEntries, formatWallTimeMs, type RunSummaryContext } from '../ado/gate.js';
 
 export class GithubProvider implements PlatformProvider {
   readonly name = 'github';
@@ -592,6 +593,7 @@ These issues were reported in a previous round and already resolved/closed. Do *
     metrics?: Record<string, number>,
     log: (msg: string) => void = console.log,
     context?: RunSummaryContext,
+    funnel?: ReviewFunnel,
   ): void {
     for (const r of reviews) {
       const severity = r.severity === 'critical' ? 'error' : 'warning';
@@ -604,7 +606,7 @@ These issues were reported in a previous round and already resolved/closed. Do *
     const summaryFile = process.env.GITHUB_STEP_SUMMARY;
     if (summaryFile) {
       try {
-        const markdown = buildGHSummaryMarkdown(gate, reviews, dryRun, metrics, context);
+        const markdown = buildGHSummaryMarkdown(gate, reviews, dryRun, metrics, context, funnel);
         writeFileSync(summaryFile, markdown, { encoding: 'utf8', flag: 'a' });
       } catch (err) {
         log(`Warning: failed to write GITHUB_STEP_SUMMARY: ${String(err)}`);
@@ -619,6 +621,7 @@ function buildGHSummaryMarkdown(
   dryRun: boolean,
   metrics?: Record<string, number>,
   context?: RunSummaryContext,
+  funnel?: ReviewFunnel,
 ): string {
   const lines: string[] = [];
   lines.push(`### ${BOT_TAG_PREFIX} Summary`);
@@ -648,6 +651,13 @@ function buildGHSummaryMarkdown(
     lines.push(
       `- **Tokens total:** ${formatTokenCount(total)} (Input: ${formatTokenCount(input)}, Output: ${formatTokenCount(output)})`,
     );
+  }
+
+  const resolvedFunnel = funnel ?? context?.funnel;
+  if (resolvedFunnel) {
+    for (const entry of formatReviewFunnelEntries(resolvedFunnel)) {
+      lines.push(`- **${entry.label}:** ${entry.count}`);
+    }
   }
   lines.push('');
 

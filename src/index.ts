@@ -13,10 +13,10 @@ import {
   decideRoundEscalation,
   splitReviewsForEscalation,
 } from './ado/round-state.js';
-import type { CodeReviewItem, PendingPrThread, ReviewContextResult } from './ado/types.js';
+import type { CodeReviewItem, PendingPrThread, ReviewContextResult, ReviewFunnel } from './ado/types.js';
 import { runCodeReviewAgent } from './agent/runner.js';
 import { runReviewArtifacts } from './agent/artifact-runner.js';
-import { EMPTY_METRICS } from './engine/types.js';
+import { EMPTY_METRICS, ENGINE_METRIC_KEYS } from './engine/types.js';
 import { getEngine } from './engine/index.js';
 import { loadConfig, ProjectValidationError } from './config.js';
 import { buildDiffPromptSection } from './git/diff-prompt.js';
@@ -45,6 +45,7 @@ import {
   warnIfSingleSessionPromptExceedsTokenBudget,
 } from './orchestrator/parallel-runner.js';
 import { runAutoFixFlow } from './orchestrator/autofix-runner.js';
+import { verifyReviews } from './orchestrator/verification.js';
 
 function logDiffFileSummaries(
   logger: Logger,
@@ -60,6 +61,24 @@ function logDiffFileSummaries(
     const { file, sizeBytes } = summaries[i];
     logger.info(`  ${i + 1}. ${file} (${formatDiffSizeKb(sizeBytes)})`);
   }
+}
+
+/** Sums verifier metrics into run totals per key, recomputing total_tokens. */
+function sumRunMetrics(
+  base: Record<string, number>,
+  extra: Record<string, number>,
+): Record<string, number> {
+  const totalOf = (m: Record<string, number>): number => {
+    const total = m[ENGINE_METRIC_KEYS.totalTokens] ?? 0;
+    if (total > 0) return total;
+    return (m[ENGINE_METRIC_KEYS.inputTokens] ?? 0) + (m[ENGINE_METRIC_KEYS.outputTokens] ?? 0);
+  };
+  const summed: Record<string, number> = { ...base };
+  for (const [key, value] of Object.entries(extra)) {
+    summed[key] = (summed[key] ?? 0) + (value ?? 0);
+  }
+  summed[ENGINE_METRIC_KEYS.totalTokens] = totalOf(base) + totalOf(extra);
+  return summed;
 }
 
 function formatElapsedMs(ms: number): string {
@@ -329,7 +348,6 @@ async function main(): Promise<void> {
       ? config.parallelChunks > 1
         ? await runParallelReview(config, promptContext, engine, logger, {
             parallelChunks: config.parallelChunks,
-            metaReviewer: config.metaReviewer,
             filteredFiles: diffStats.filteredFiles,
             diffRange: gitContext.diffRange,
             diffOptions,
@@ -382,6 +400,11 @@ async function main(): Promise<void> {
     config.scoreMin,
   );
 
+  // Funnel (AC5): clone the deterministic counts from parsing on a copy owned
+  // by this run; dedup/escalation/verification/posted stages fill in below.
+  const funnel: ReviewFunnel = { ...parsed.funnel, dropReasons: { ...parsed.funnel.dropReasons } };
+  funnel.deduped = funnel.publishable - wouldPostReviewsPre.length;
+
   // Frente C — orçamento de rodadas + escalonamento (garantia de convergência).
   const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
   const currentRound = hasContext ? priorRoundState.round + 1 : 0;
@@ -406,13 +429,54 @@ async function main(): Promise<void> {
     );
   }
 
-  const wouldPostReviews = escalate
+  funnel.escalationSuppressed = suppressedCount;
+
+  let wouldPostReviews = escalate
     ? getNewReviewsFromPlan(
         getCodeReviewPostingPlan(effectiveParsed).reviewsJson,
         reviewContext.existingKeys,
         config.scoreMin,
       )
     : wouldPostReviewsPre;
+  funnel.netNew = wouldPostReviews.length;
+
+  // Verification pass (AC1-AC3): opt-in, over net-new findings only, after
+  // dedup/escalation and strictly before any thread posting. Zero candidates
+  // short-circuit inside the verifier with no engine session (INV2).
+  let runMetrics: Record<string, number> = { ...agentResult.metrics };
+  if (config.verifyFindings && wouldPostReviews.length > 0) {
+    const verification = await verifyReviews(config, engine, logger, wouldPostReviews, promptContext);
+    runMetrics = sumRunMetrics(runMetrics, verification.metrics);
+    funnel.verified = verification.confirmed.length;
+    funnel.unverified = verification.unverified.length;
+    funnel.dropped = verification.dropped.length;
+    for (const droppedEntry of verification.dropped) {
+      funnel.dropReasons[droppedEntry.reasonCode] =
+        (funnel.dropReasons[droppedEntry.reasonCode] ?? 0) + 1;
+    }
+    if (verification.dropped.length > 0) {
+      const droppedIndices = new Set(verification.dropped.map((d) => d.index));
+      for (const dropped of verification.dropped) {
+        logger.warn(
+          `Verification dropped ${dropped.review.fileName}:${dropped.review.lineNumber} ` +
+            `[${dropped.review.severity}] reasonCode=${dropped.reasonCode}`,
+        );
+      }
+      const kept = wouldPostReviews.filter((_, index) => !droppedIndices.has(index));
+      wouldPostReviews = kept;
+      effectiveParsed = {
+        ...effectiveParsed,
+        reviews: kept,
+        reviewsJson: JSON.stringify({ reviews: kept }),
+        hasCriticalReviews: kept.some((review) => review.severity === 'critical'),
+      };
+    }
+    if (verification.unverified.length > 0) {
+      logger.warn(
+        `Verification left ${verification.unverified.length} candidate(s) unverified; publishing them unchanged.`,
+      );
+    }
+  }
 
   const isDryRunOrNoContext = config.dryRun || !hasContext;
 
@@ -525,6 +589,7 @@ async function main(): Promise<void> {
     resolvedCount,
     pendingThreads: gatePending,
   });
+  funnel.posted = postedReviews.length;
 
   const totalElapsed = performance.now() - startTime;
   logger.section('Concluído');
@@ -534,13 +599,14 @@ async function main(): Promise<void> {
     reviewLevel: config.reviewLevel ?? 'standard',
     wallTimeMs: totalElapsed,
     maxTokensPerRun: config.maxTokensPerRun,
+    funnel,
   };
   console.log(
-    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, agentResult.metrics, summaryContext),
+    formatGateSummary(gate, agentResult.sessionId, agentResult.runId, isDryRunOrNoContext, runMetrics, summaryContext, funnel),
   );
 
   // Visibilidade na build.
-  provider.emitPipelineReviewOutput(gate, postedReviews, isDryRunOrNoContext, agentResult.metrics, undefined, summaryContext);
+  provider.emitPipelineReviewOutput(gate, postedReviews, isDryRunOrNoContext, runMetrics, undefined, summaryContext);
 }
 
 main()

@@ -20,6 +20,7 @@ import type {
   GateEvaluation,
   PostedReviewThread,
   ReviewContextResult,
+  ReviewFunnel,
 } from '../ado/types.js';
 import type { RoundStateCommentInput, RoundStateLocation } from '../ado/round-state.js';
 
@@ -145,7 +146,8 @@ export class AdoProvider implements PlatformProvider {
     metrics?: Record<string, number>,
     log?: (msg: string) => void,
     context?: RunSummaryContext,
+    funnel?: ReviewFunnel,
   ): void {
-    emitPipelineReviewOutput(gate, reviews, dryRun, metrics, log, context);
+    emitPipelineReviewOutput(gate, reviews, dryRun, metrics, log, context, funnel);
   }
 }

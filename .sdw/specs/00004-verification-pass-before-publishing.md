@@ -6,11 +6,10 @@ source: github
 sourceIssue: 41
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/41
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: high
 ---
-
 # Verification pass before publishing
 
 Goal: drop false-positive findings before a human sees them, via a separate read-only verification agent.

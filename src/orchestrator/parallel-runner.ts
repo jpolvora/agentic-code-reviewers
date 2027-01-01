@@ -7,14 +7,11 @@ import { runCodeReviewAgent } from '../agent/runner.js';
 import type { PromptContext } from '../agent/prompt.js';
 import { parseAgentReviewOutput } from '../parser/review-response.js';
 import { chunkFilesByCount } from './chunk-diff.js';
-import { mergeCodeReviewResponses, mergeReviews } from './merge-reviews.js';
-import { runMetaReviewer } from './meta-reviewer.js';
-import { getDiffPatch } from '../git/diff.js';
+import { mergeCodeReviewResponses } from './merge-reviews.js';
 import { prefetchMcpObservations } from '../mcp/mcp-prompt.js';
 
 export interface ParallelReviewOptions {
   parallelChunks: number;
-  metaReviewer: boolean;
   filteredFiles: string[];
   diffRange: string;
   diffOptions: DiffOptions;
@@ -123,19 +120,7 @@ export async function runParallelReview(
   }
 
   const parsedChunks = chunkResults.map((r) => parseAgentReviewOutput(r.fullText));
-  let merged = mergeCodeReviewResponses(parsedChunks);
-
-  if (options.metaReviewer && merged.reviews.length > 0) {
-    const diffExcerpt = getDiffPatch(config.repoRoot, options.diffRange, {
-      ...options.diffOptions,
-      files: options.filteredFiles,
-    });
-    const filtered = await runMetaReviewer(config, engine, logger, merged.reviews, diffExcerpt);
-    const originalCritical = merged.reviews.filter((r) => r.severity === 'critical');
-    const metaCritical = filtered.filter((r) => r.severity === 'critical');
-    const metaNonCritical = filtered.filter((r) => r.severity !== 'critical');
-    merged = { ...merged, reviews: mergeReviews([originalCritical, metaCritical, metaNonCritical]) };
-  }
+  const merged = mergeCodeReviewResponses(parsedChunks);
 
   const fullText = JSON.stringify({
     reviews: merged.reviews,
