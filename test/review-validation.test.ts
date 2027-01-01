@@ -6,6 +6,7 @@ import {
   MIN_PUBLISHABLE_SCORE,
 } from '../src/ado/review-validation.js';
 import { formatCommentForPosting } from '../src/ado/format-thread.js';
+import { parseAgentReviewOutput } from '../src/parser/review-response.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
 
 function validReview(overrides: Partial<CodeReviewItem> = {}): CodeReviewItem {
@@ -69,6 +70,30 @@ describe('isPublishableReview', () => {
     assert.equal(isPublishableReview(badOrigin), false);
     assert.equal(isPublishableReview(badKind), false);
     assert.deepEqual(filterPublishableReviews([badOrigin, badKind]), []);
+  });
+
+  it('accepts omitted origin/kind and pins derived defaults in the posted marker (AC3)', () => {
+    assert.equal(isPublishableReview(validReview({ origin: undefined, kind: undefined })), true);
+
+    const normalized = parseAgentReviewOutput(
+      '```json\n{"reviews":[' +
+        '{"fileName":"/src/Foo.cs","lineNumber":42,"severity":"warning","comment":"Objective problem","score":7,"developerAction":"fix-code","analysis":"1. Evidence: read Foo.cs. 2. Scenario: x. 3. Protection: none. 4. Discards: n/a","impactPaths":["/src/Foo.cs"]},' +
+        '{"fileName":"/src/Bar.cs","lineNumber":10,"severity":"suggestion","comment":"Objective problem","score":6,"origin":"pre-existing","developerAction":"fix-code","analysis":"1. Evidence: read Bar.cs. 2. Scenario: x. 3. Protection: none. 4. Discards: n/a","impactPaths":["/src/Bar.cs"]}' +
+        '],"resolvedThreads":[],"reviewSummary":""}\n```',
+    );
+
+    assert.equal(filterPublishableReviews(normalized.reviews).length, 2);
+    const botTag = 'agentic-code-reviewers v0.8.1 (cursor-sdk)';
+    assert.ok(
+      formatCommentForPosting(normalized.reviews[0]!, botTag).includes(
+        '<!-- acr-meta: origin=introduced kind=important severity=warning -->',
+      ),
+    );
+    assert.ok(
+      formatCommentForPosting(normalized.reviews[1]!, botTag).includes(
+        '<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->',
+      ),
+    );
   });
 });
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { extractJsonFromAgentOutput, parseAgentReviewOutput } from '../src/parser/review-response.js';
+import { filterPublishableReviews } from '../src/ado/review-validation.js';
 
 describe('parseAgentReviewOutput', () => {
   it('fecha o bloco json no primeiro fence após o conteúdo', () => {
@@ -145,5 +146,25 @@ describe('parseAgentReviewOutput', () => {
 
     assert.equal(parsed.reviews[0]!.origin, 'regression');
     assert.equal(parsed.reviews[0]!.kind, 'nit');
+  });
+
+  it('derives documented defaults when origin or kind is omitted (AC3)', () => {
+    const parsed = parseAgentReviewOutput(
+      '```json\n{"reviews":[' +
+        '{"fileName":"/src/A.cs","lineNumber":10,"severity":"critical","comment":"a","score":9,"developerAction":"fix-code","analysis":"a","impactPaths":["/src/A.cs"]},' +
+        '{"fileName":"/src/B.cs","lineNumber":20,"severity":"warning","comment":"b","score":7,"origin":"  ","developerAction":"fix-code","analysis":"b","impactPaths":["/src/B.cs"]},' +
+        '{"fileName":"/src/C.cs","lineNumber":30,"severity":"suggestion","comment":"c","score":6,"kind":null,"developerAction":"fix-code","analysis":"c","impactPaths":["/src/C.cs"]}' +
+        '],"resolvedThreads":[],"reviewSummary":""}\n```',
+    );
+
+    assert.deepEqual(
+      parsed.reviews.map((r) => [r.origin, r.kind]),
+      [
+        ['introduced', 'important'],
+        ['introduced', 'important'],
+        ['introduced', 'minor'],
+      ],
+    );
+    assert.equal(filterPublishableReviews(parsed.reviews).length, 3);
   });
 });
