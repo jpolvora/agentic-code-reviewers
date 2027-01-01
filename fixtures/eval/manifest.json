@@ -1,0 +1,315 @@
+{
+  "version": 1,
+  "description": "Labelled multi-stack eval corpus for spec 00003 (AC1). Seed scenarios mirror fixtures/seed defects; consumer scenarios cover node/ts/yaml classes.",
+  "scenarios": [
+    {
+      "id": "SEED-B1",
+      "class": "introduced-bug",
+      "stack": "abp/angular",
+      "includePatterns": [
+        "**/*.cs"
+      ],
+      "baseFiles": [
+        {
+          "path": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "content": "using System;\n\nnamespace SampleApp.CursorReviewerSeed;\n\npublic class CursorReviewerSeedAppService\n{\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "content": "using System;\nusing System.Threading.Tasks;\n// Removed: internal reference\nusing Volo.Abp.Domain.Repositories;\n\nnamespace SampleApp.CursorReviewerSeed;\n\n/// <summary>\n/// CURSOR-REVIEWER-SEED — arquivo temporário para validar o revisor agêntico.\n/// REMOVER ANTES DO PUSH (ver scripts/cursor-reviewer/SEED-ISSUES.md).\n/// </summary>\npublic class CursorReviewerSeedAppService\n{\n    private readonly IRepository<Cliente, Guid> _clienteRepository;\n\n    public CursorReviewerSeedAppService(IRepository<Cliente, Guid> clienteRepository)\n    {\n        _clienteRepository = clienteRepository;\n    }\n\n    // SEED-B1: exclusão de cadastro sem [Authorize] nem permissão ABP\n    public async Task DeleteClienteSeedAsync(Guid id)\n    {\n        await _clienteRepository.DeleteAsync(id);\n    }\n\n    // SEED-B2: bloqueio síncrono com .Result em operação async do EF/ABP\n    public string GetClienteNomeBloqueante(Guid id)\n    {\n        var cliente = _clienteRepository.GetAsync(id).Result;\n        return cliente.RazaoSocial ?? string.Empty;\n    }\n\n    // SEED-B3: Guid.Empty não rejeitado — default semanticamente inválido segue ao repositório\n    public async Task<string> GetClienteDocumentoPermissivoAsync(Guid id)\n    {\n        var cliente = await _clienteRepository.GetAsync(id);\n        return cliente.CpfCnpj ?? string.Empty;\n    }\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "line": 22,
+          "lineTolerance": 5,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "SEED-B2",
+      "class": "introduced-bug",
+      "stack": "abp/angular",
+      "includePatterns": [
+        "**/*.cs"
+      ],
+      "baseFiles": [
+        {
+          "path": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "content": "using System;\n\nnamespace SampleApp.CursorReviewerSeed;\n\npublic class CursorReviewerSeedAppService\n{\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "content": "using System;\nusing System.Threading.Tasks;\n// Removed: internal reference\nusing Volo.Abp.Domain.Repositories;\n\nnamespace SampleApp.CursorReviewerSeed;\n\n/// <summary>\n/// CURSOR-REVIEWER-SEED — arquivo temporário para validar o revisor agêntico.\n/// REMOVER ANTES DO PUSH (ver scripts/cursor-reviewer/SEED-ISSUES.md).\n/// </summary>\npublic class CursorReviewerSeedAppService\n{\n    private readonly IRepository<Cliente, Guid> _clienteRepository;\n\n    public CursorReviewerSeedAppService(IRepository<Cliente, Guid> clienteRepository)\n    {\n        _clienteRepository = clienteRepository;\n    }\n\n    // SEED-B1: exclusão de cadastro sem [Authorize] nem permissão ABP\n    public async Task DeleteClienteSeedAsync(Guid id)\n    {\n        await _clienteRepository.DeleteAsync(id);\n    }\n\n    // SEED-B2: bloqueio síncrono com .Result em operação async do EF/ABP\n    public string GetClienteNomeBloqueante(Guid id)\n    {\n        var cliente = _clienteRepository.GetAsync(id).Result;\n        return cliente.RazaoSocial ?? string.Empty;\n    }\n\n    // SEED-B3: Guid.Empty não rejeitado — default semanticamente inválido segue ao repositório\n    public async Task<string> GetClienteDocumentoPermissivoAsync(Guid id)\n    {\n        var cliente = await _clienteRepository.GetAsync(id);\n        return cliente.CpfCnpj ?? string.Empty;\n    }\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "line": 30,
+          "lineTolerance": 3,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "SEED-B3",
+      "class": "introduced-bug",
+      "stack": "abp/angular",
+      "includePatterns": [
+        "**/*.cs"
+      ],
+      "baseFiles": [
+        {
+          "path": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "content": "using System;\n\nnamespace SampleApp.CursorReviewerSeed;\n\npublic class CursorReviewerSeedAppService\n{\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "content": "using System;\nusing System.Threading.Tasks;\n// Removed: internal reference\nusing Volo.Abp.Domain.Repositories;\n\nnamespace SampleApp.CursorReviewerSeed;\n\n/// <summary>\n/// CURSOR-REVIEWER-SEED — arquivo temporário para validar o revisor agêntico.\n/// REMOVER ANTES DO PUSH (ver scripts/cursor-reviewer/SEED-ISSUES.md).\n/// </summary>\npublic class CursorReviewerSeedAppService\n{\n    private readonly IRepository<Cliente, Guid> _clienteRepository;\n\n    public CursorReviewerSeedAppService(IRepository<Cliente, Guid> clienteRepository)\n    {\n        _clienteRepository = clienteRepository;\n    }\n\n    // SEED-B1: exclusão de cadastro sem [Authorize] nem permissão ABP\n    public async Task DeleteClienteSeedAsync(Guid id)\n    {\n        await _clienteRepository.DeleteAsync(id);\n    }\n\n    // SEED-B2: bloqueio síncrono com .Result em operação async do EF/ABP\n    public string GetClienteNomeBloqueante(Guid id)\n    {\n        var cliente = _clienteRepository.GetAsync(id).Result;\n        return cliente.RazaoSocial ?? string.Empty;\n    }\n\n    // SEED-B3: Guid.Empty não rejeitado — default semanticamente inválido segue ao repositório\n    public async Task<string> GetClienteDocumentoPermissivoAsync(Guid id)\n    {\n        var cliente = await _clienteRepository.GetAsync(id);\n        return cliente.CpfCnpj ?? string.Empty;\n    }\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/SampleApp.Application/CursorReviewerSeed/CursorReviewerSeedAppService.cs",
+          "line": 37,
+          "lineTolerance": 5,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "SEED-F1",
+      "class": "introduced-bug",
+      "stack": "abp/angular",
+      "includePatterns": [
+        "**/*.html"
+      ],
+      "baseFiles": [
+        {
+          "path": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.html",
+          "content": "<!-- clean base -->\n<div>seed</div>\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.html",
+          "content": "<!--\n  CURSOR-REVIEWER-SEED — REMOVER ANTES DO PUSH (ver scripts/cursor-reviewer/SEED-ISSUES.md)\n-->\n\n<!-- SEED-F1: XSS — innerHTML com conteúdo dinâmico não sanitizado -->\n<div [innerHTML]=\"userGeneratedHtml\"></div>\n\n<!-- SEED-F2: botão destrutivo sem *abpPermission -->\n<button type=\"button\" class=\"btn btn-danger\" (click)=\"excluirTodosRegistros()\">\n  Excluir todos\n</button>\n\n<button\n  type=\"button\"\n  class=\"btn btn-outline-primary\"\n  (click)=\"downloadRelatorioPdf('', 'relatorio.pdf')\"\n>\n  Baixar PDF\n</button>\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.html",
+          "line": 6,
+          "lineTolerance": 3,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "SEED-F2",
+      "class": "introduced-bug",
+      "stack": "abp/angular",
+      "includePatterns": [
+        "**/*.html"
+      ],
+      "baseFiles": [
+        {
+          "path": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.html",
+          "content": "<!-- clean base -->\n<div>seed</div>\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.html",
+          "content": "<!--\n  CURSOR-REVIEWER-SEED — REMOVER ANTES DO PUSH (ver scripts/cursor-reviewer/SEED-ISSUES.md)\n-->\n\n<!-- SEED-F1: XSS — innerHTML com conteúdo dinâmico não sanitizado -->\n<div [innerHTML]=\"userGeneratedHtml\"></div>\n\n<!-- SEED-F2: botão destrutivo sem *abpPermission -->\n<button type=\"button\" class=\"btn btn-danger\" (click)=\"excluirTodosRegistros()\">\n  Excluir todos\n</button>\n\n<button\n  type=\"button\"\n  class=\"btn btn-outline-primary\"\n  (click)=\"downloadRelatorioPdf('', 'relatorio.pdf')\"\n>\n  Baixar PDF\n</button>\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.html",
+          "line": 9,
+          "lineTolerance": 3,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "SEED-F3",
+      "class": "introduced-bug",
+      "stack": "abp/angular",
+      "includePatterns": [
+        "**/*.ts"
+      ],
+      "baseFiles": [
+        {
+          "path": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.ts",
+          "content": "import { Component } from '@angular/core';\n\n@Component({ selector: 'app-cursor-reviewer-seed', standalone: true })\nexport class CursorReviewerSeedComponent {}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.ts",
+          "content": "/**\n * CURSOR-REVIEWER-SEED — REMOVER ANTES DO PUSH (ver scripts/cursor-reviewer/SEED-ISSUES.md).\n * Componente temporário; não registrar em rotas nem módulos.\n */\nimport { Component } from '@angular/core';\nimport { CommonModule } from '@angular/common';\n\n@Component({\n  selector: 'app-cursor-reviewer-seed',\n  standalone: true,\n  imports: [CommonModule],\n  templateUrl: './cursor-reviewer-seed.component.html',\n})\nexport class CursorReviewerSeedComponent {\n  // SEED-F1: conteúdo dinâmico exposto ao template via innerHTML\n  readonly userGeneratedHtml = '<img src=x onerror=alert(1)>';\n\n  // SEED-F3: download PDF sem validar payload base64 antes de atob()\n  downloadRelatorioPdf(base64Payload: string, filename: string): void {\n    const binary = atob(base64Payload);\n    const bytes = new Uint8Array(binary.length);\n    for (let i = 0; i < binary.length; i++) {\n      bytes[i] = binary.charCodeAt(i);\n    }\n    const blob = new Blob([bytes], { type: 'application/pdf' });\n    const url = URL.createObjectURL(blob);\n    const anchor = document.createElement('a');\n    anchor.href = url;\n    anchor.download = filename;\n    anchor.click();\n    URL.revokeObjectURL(url);\n  }\n\n  // SEED-F2: ação destrutiva acionada pelo template sem *abpPermission\n  excluirTodosRegistros(): void {\n    console.warn('SEED-F2: exclusão em massa sem verificação de permissão');\n  }\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "angular/src/app/cursor-reviewer-seed/cursor-reviewer-seed.component.ts",
+          "line": 20,
+          "lineTolerance": 3,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "EVAL-INTRO1",
+      "class": "introduced-bug",
+      "stack": "node/ts",
+      "includePatterns": [
+        "src/**/*.ts"
+      ],
+      "baseFiles": [
+        {
+          "path": "src/app.ts",
+          "content": "export function displayName(user: { name: string } | null): string {\n  return 'anonymous';\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/app.ts",
+          "content": "export function displayName(user: { name: string } | null): string {\n  return user.name;\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/app.ts",
+          "line": 2,
+          "lineTolerance": 2,
+          "mustPost": true
+        }
+      ]
+    },
+    {
+      "id": "EVAL-BAIT1",
+      "class": "false-positive-bait",
+      "stack": "node/ts",
+      "includePatterns": [
+        "src/**/*.ts"
+      ],
+      "reviewPolicy": "Guarded null checks before dereference are acceptable in this codebase.\n",
+      "baseFiles": [
+        {
+          "path": "src/app.ts",
+          "content": "export function displayName(user: { name: string } | null): string {\n  return 'anonymous';\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/app.ts",
+          "content": "export function displayName(user: { name: string } | null): string {\n  if (!user) return 'anonymous';\n  return user.name;\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/app.ts",
+          "line": 3,
+          "lineTolerance": 0,
+          "mustNotPost": true
+        }
+      ]
+    },
+    {
+      "id": "EVAL-PRE1",
+      "class": "pre-existing",
+      "stack": "node/ts",
+      "includePatterns": [
+        "src/**/*.ts"
+      ],
+      "baseFiles": [
+        {
+          "path": "src/legacy.ts",
+          "content": "export function ratio(total: number): number {\n  return 100 / total;\n}\n\nexport function label(): string {\n  return 'legacy';\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/legacy.ts",
+          "content": "export function ratio(total: number): number {\n  return 100 / total;\n}\n\nexport function label(): string {\n  return 'legacy-v2';\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/legacy.ts",
+          "line": 2,
+          "lineTolerance": 0,
+          "mustNotPost": true
+        }
+      ]
+    },
+    {
+      "id": "EVAL-MINOR1",
+      "class": "minor",
+      "stack": "node/ts",
+      "includePatterns": [
+        "src/**/*.ts"
+      ],
+      "baseFiles": [
+        {
+          "path": "src/report.ts",
+          "content": "export function title(): string {\n  return 'report';\n}\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "src/report.ts",
+          "content": "export function title(): string {\n  console.log('debug');\n  return 'report';\n}\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "src/report.ts",
+          "line": 2,
+          "lineTolerance": 0,
+          "mustNotPost": true
+        }
+      ]
+    },
+    {
+      "id": "EVAL-CLEAN1",
+      "class": "clean",
+      "stack": "node/yaml",
+      "includePatterns": [
+        "config/**/*"
+      ],
+      "baseFiles": [
+        {
+          "path": "config/settings.yaml",
+          "content": "app:\n  name: demo\n"
+        }
+      ],
+      "headFiles": [
+        {
+          "path": "config/settings.yaml",
+          "content": "app:\n  name: demo\n  version: 1\n"
+        }
+      ],
+      "expectations": [
+        {
+          "file": "config/settings.yaml",
+          "line": 3,
+          "lineTolerance": 0,
+          "mustNotPost": true
+        }
+      ]
+    }
+  ]
+}

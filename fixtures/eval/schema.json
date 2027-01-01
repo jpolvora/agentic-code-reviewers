@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["version", "scenarios"],
+  "properties": {
+    "version": { "type": "integer" },
+    "description": { "type": "string" },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "class", "stack", "baseFiles", "headFiles", "expectations"],
+        "properties": {
+          "id": { "type": "string" },
+          "class": {
+            "type": "string",
+            "enum": ["introduced-bug", "false-positive-bait", "pre-existing", "minor", "clean"]
+          },
+          "stack": { "type": "string" },
+          "includePatterns": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "excludePatterns": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reviewPolicy": { "type": "string" },
+          "baseFiles": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["path", "content"],
+              "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+              }
+            }
+          },
+          "headFiles": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["path", "content"],
+              "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+              }
+            }
+          },
+          "expectations": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["file", "lineTolerance"],
+              "properties": {
+                "file": { "type": "string" },
+                "line": { "type": "integer" },
+                "lineNumber": { "type": "integer" },
+                "lineTolerance": { "type": "integer" },
+                "mustPost": { "type": "boolean" },
+                "mustNotPost": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

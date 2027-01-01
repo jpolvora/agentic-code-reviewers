@@ -1,0 +1,204 @@
+import { parseCodeReviewResponse } from '../ado/post-comments.js';
+import {
+  buildDefaultProtectedPatterns,
+  buildSafeOutputOptions,
+  DEFAULT_MAX_COMMENT_CHARS,
+} from '../ado/safe-outputs.js';
+import { normalizeFilePath } from '../ado/utils.js';
+import type { ReviewerConfig } from '../config.js';
+import { parseAgentReviewOutput } from '../parser/review-response.js';
+import type { CodeReviewItem } from '../ado/types.js';
+
+export interface EvalExpectation {
+  file: string;
+  line?: number;
+  lineNumber?: number;
+  lineTolerance?: number;
+  mustPost?: boolean;
+  mustNotPost?: boolean;
+}
+
+export interface EvalScenario {
+  id: string;
+  class: string;
+  stack?: string;
+  baseFiles?: unknown;
+  headFiles?: unknown;
+  expectations: EvalExpectation[];
+  [key: string]: unknown;
+}
+
+export interface EvalManifest {
+  version?: number;
+  scenarios: EvalScenario[];
+  [key: string]: unknown;
+}
+
+export interface ScoreOptions {
+  output?: string;
+  text?: string;
+  content?: string;
+  diffText?: string;
+  diff?: string;
+  scoreMin?: number;
+  safeOutputs?: boolean;
+  requireDiffLine?: boolean;
+  maxCommentChars?: number;
+  protectedPatterns?: string[];
+}
+
+export interface ScenarioScore {
+  scenarioId: string;
+  class: string;
+  posted: number;
+  missed: number;
+  falsePositives: number;
+}
+
+export interface ClassScore {
+  posted: number;
+  missed: number;
+  falsePositives: number;
+}
+
+export interface CorpusScore {
+  byClass: Record<string, ClassScore>;
+  results: ScenarioScore[];
+  totals: ClassScore;
+}
+
+type Capture =
+  | string
+  | {
+      output?: string;
+      text?: string;
+      content?: string;
+      diffText?: string;
+      diff?: string;
+      scoreMin?: number;
+      safeOutputs?: boolean;
+      requireDiffLine?: boolean;
+      maxCommentChars?: number;
+      protectedPatterns?: string[];
+    }
+  | undefined;
+
+function resolveScoreInputs(
+  capture: Capture,
+  options?: ScoreOptions,
+): Required<Pick<ScoreOptions, 'output' | 'scoreMin'>> & ScoreOptions {
+  const fromCapture: ScoreOptions =
+    typeof capture === 'string' ? { output: capture } : { ...(capture ?? {}) };
+  const merged: ScoreOptions = { ...fromCapture, ...(options ?? {}) };
+  return {
+    ...merged,
+    output: merged.output ?? merged.text ?? merged.content ?? '',
+    scoreMin: merged.scoreMin ?? 6,
+  };
+}
+
+function fileMatches(reviewFile: string, expectedFile: string): boolean {
+  const review = normalizeFilePath(reviewFile);
+  const expected = normalizeFilePath(expectedFile);
+  return review === expected || review.endsWith(expected) || expected.endsWith(review);
+}
+
+function expectationMatchesReview(expectation: EvalExpectation, review: CodeReviewItem): boolean {
+  if (!fileMatches(review.fileName, expectation.file)) return false;
+  const expectedLine = expectation.line ?? expectation.lineNumber;
+  if (expectedLine === undefined) return true;
+  const tolerance = expectation.lineTolerance ?? 0;
+  return Math.abs(review.lineNumber - expectedLine) <= tolerance;
+}
+
+function gatedPostedReviews(output: string, options: ScoreOptions & { scoreMin: number }): CodeReviewItem[] {
+  let raw;
+  try {
+    raw = parseAgentReviewOutput(output);
+  } catch {
+    return [];
+  }
+  const diffText = options.diffText ?? options.diff ?? '';
+  const useSafeOutputs = options.safeOutputs === true || (options.safeOutputs !== false && Boolean(diffText));
+  const safeOptions = useSafeOutputs
+    ? buildSafeOutputOptions(
+        {
+          safeOutputs: true,
+          requireDiffLine: options.requireDiffLine ?? true,
+          maxCommentChars: options.maxCommentChars ?? DEFAULT_MAX_COMMENT_CHARS,
+          protectedPatterns: options.protectedPatterns ?? buildDefaultProtectedPatterns(),
+          scoreMin: options.scoreMin,
+        } as ReviewerConfig,
+        diffText,
+      )
+    : undefined;
+  return parseCodeReviewResponse(raw, options.scoreMin, safeOptions).reviews;
+}
+
+export function scoreScenario(
+  scenario: EvalScenario,
+  capture?: Capture,
+  options?: ScoreOptions,
+): ScenarioScore {
+  const resolved = resolveScoreInputs(capture, options);
+  const postedReviews = gatedPostedReviews(resolved.output, resolved);
+  const expectations = Array.isArray(scenario.expectations) ? scenario.expectations : [];
+  const mustPost = expectations.filter((e) => e.mustPost === true);
+  const matchedIndexes = new Set<number>();
+
+  for (const expectation of mustPost) {
+    const index = postedReviews.findIndex(
+      (review, i) => !matchedIndexes.has(i) && expectationMatchesReview(expectation, review),
+    );
+    if (index >= 0) matchedIndexes.add(index);
+  }
+
+  return {
+    scenarioId: String(scenario.id ?? ''),
+    class: String(scenario.class ?? 'unknown'),
+    posted: matchedIndexes.size,
+    missed: mustPost.length - matchedIndexes.size,
+    falsePositives: postedReviews.length - matchedIndexes.size,
+  };
+}
+
+function captureForScenario(
+  captures: Record<string, Capture> | Map<string, Capture> | Array<Record<string, unknown>>,
+  scenarioId: string,
+): Capture {
+  if (captures instanceof Map) return captures.get(scenarioId);
+  if (Array.isArray(captures)) {
+    const entry = captures.find(
+      (item) => String(item.scenarioId ?? item.id ?? '') === scenarioId,
+    ) as Capture | undefined;
+    return entry;
+  }
+  return captures[scenarioId];
+}
+
+export function scoreCorpus(
+  manifest: EvalManifest,
+  captures: Record<string, Capture> | Map<string, Capture> | Array<Record<string, unknown>> = {},
+  options: ScoreOptions = {},
+): CorpusScore {
+  const scenarios = [...(manifest.scenarios ?? [])].sort((a, b) =>
+    String(a.id).localeCompare(String(b.id)),
+  );
+  const byClass: Record<string, ClassScore> = {};
+  const totals: ClassScore = { posted: 0, missed: 0, falsePositives: 0 };
+  const results: ScenarioScore[] = [];
+
+  for (const scenario of scenarios) {
+    const score = scoreScenario(scenario, captureForScenario(captures, String(scenario.id)), options);
+    results.push(score);
+    const bucket = (byClass[score.class] ??= { posted: 0, missed: 0, falsePositives: 0 });
+    bucket.posted += score.posted;
+    bucket.missed += score.missed;
+    bucket.falsePositives += score.falsePositives;
+    totals.posted += score.posted;
+    totals.missed += score.missed;
+    totals.falsePositives += score.falsePositives;
+  }
+
+  return { byClass, results, totals };
+}
