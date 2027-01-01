@@ -61,7 +61,7 @@
                 "file": { "type": "string" },
                 "line": { "type": "integer" },
                 "lineNumber": { "type": "integer" },
-                "lineTolerance": { "type": "integer" },
+                "lineTolerance": { "type": "integer", "minimum": 0 },
                 "mustPost": { "type": "boolean" },
                 "mustNotPost": { "type": "boolean" }
               }

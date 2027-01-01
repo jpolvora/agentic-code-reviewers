@@ -155,6 +155,7 @@ Autoload contract and update commands: [`../AGENTS.md`](../AGENTS.md#sdw-autoloa
 | `npm run review -- --dry-run` | Local dry-run against the current branch |
 | `npm test` | Strict typecheck + Vitest unit tests |
 | `npm run test:seed` | E2E: install defect fixtures, run dry-run, validate against `SEED-ISSUES.md`, uninstall |
+| `npm run test:eval` | Offline eval scorer by default; `-- --live` runs each scenario as an isolated temp-repo dry-run and prints the calibration report (`--output`, `--manifest`, `--report`) |
 | `npm run review:local` | Shortcut for a local `--dry-run` |
 | `bash run.sh --local …` | Run the portable `run.sh` in local mode (no clone of `release`) |
 

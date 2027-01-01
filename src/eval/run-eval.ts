@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { scoreCorpus, type CorpusScore, type EvalManifest, type EvalScenario } from './score.js';
+import { getStackConfig } from '../config.js';
 
 const FORBIDDEN_FILES = new Set(['manifest.json', 'SEED-ISSUES.md', 'expected-scenarios.json']);
 
@@ -82,13 +83,49 @@ export interface EvalReport extends CorpusScore {
   mode: 'offline' | 'live';
 }
 
+const EVAL_CLASSES = new Set(['introduced-bug', 'false-positive-bait', 'pre-existing', 'minor', 'clean']);
+
 export function validateEvalManifest(manifest: EvalManifest, source: string): void {
-  if (!manifest || typeof manifest !== 'object' || !Array.isArray(manifest.scenarios) || manifest.scenarios.length === 0) {
-    throw new Error(`Invalid eval manifest at ${source}: scenarios array is mandatory`);
+  if (
+    !manifest ||
+    typeof manifest !== 'object' ||
+    Array.isArray(manifest) ||
+    !Number.isInteger(manifest.version) ||
+    !Array.isArray(manifest.scenarios) ||
+    manifest.scenarios.length === 0
+  ) {
+    throw new Error(
+      `Invalid eval manifest at ${source}: version and non-empty scenarios array are mandatory`,
+    );
   }
+  const seenScenarioIds = new Set<string>();
   for (const scenario of manifest.scenarios) {
-    if (!scenario.id || !scenario.class || !scenario.stack) {
-      throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id ?? '(missing id)'} must declare id, class and stack`);
+    if (
+      typeof scenario.id !== 'string' ||
+      !scenario.id ||
+      !EVAL_CLASSES.has(scenario.class) ||
+      typeof scenario.stack !== 'string' ||
+      !scenario.stack
+    ) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario ${scenario.id ?? '(missing id)'} must declare id, valid class and stack`,
+      );
+    }
+    if (seenScenarioIds.has(scenario.id)) {
+      throw new Error(`Invalid eval manifest at ${source}: duplicate scenario id ${scenario.id}`);
+    }
+    seenScenarioIds.add(scenario.id);
+    for (const field of ['includePatterns', 'excludePatterns'] as const) {
+      const patterns = scenario[field];
+      if (
+        patterns !== undefined &&
+        (!Array.isArray(patterns) ||
+          patterns.some((pattern) => typeof pattern !== 'string' || !pattern.trim()))
+      ) {
+        throw new Error(
+          `Invalid eval manifest at ${source}: scenario ${scenario.id} ${field} must be an array of non-empty strings`,
+        );
+      }
     }
     if (!Array.isArray(scenario.baseFiles) || scenario.baseFiles.length === 0) {
       throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare baseFiles`);
@@ -101,9 +138,14 @@ export function validateEvalManifest(manifest: EvalManifest, source: string): vo
     }
     for (const expectation of scenario.expectations) {
       const lineTolerance = expectation.lineTolerance ?? scenario.lineTolerance;
-      if (!expectation.file || typeof lineTolerance !== 'number') {
+      if (!expectation.file || typeof lineTolerance !== 'number' || !Number.isInteger(lineTolerance) || lineTolerance < 0) {
         throw new Error(
-          `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare file and lineTolerance`,
+          `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare file and non-negative integer lineTolerance`,
+        );
+      }
+      if (expectation.mustPost === true && expectation.mustNotPost === true) {
+        throw new Error(
+          `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must not declare both mustPost and mustNotPost`,
         );
       }
       if (expectation.mustPost !== true && expectation.mustNotPost !== true) {
@@ -193,6 +235,7 @@ function materializeScenario(tempDir: string, scenario: EvalScenario): void {
   git(tempDir, ['add', '-A']);
   git(tempDir, ['commit', '-q', '--allow-empty', '-m', 'base']);
   clearWorktree(tempDir);
+  git(tempDir, ['checkout', '-q', '-b', 'eval-head']);
   writeScenarioFiles(tempDir, scenario.headFiles, scenario);
   git(tempDir, ['add', '-A']);
   git(tempDir, ['commit', '-q', '--allow-empty', '-m', 'head']);
@@ -251,13 +294,31 @@ function computePromptHash(hostCwd: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function resolveConfigurations(options: RunEvalOptions, hostCwd: string): EvalConfigurationReport[] {
+interface ResolvedEvalConfiguration {
+  engine: string;
+  model: string;
+  variant: string;
+  reviewLevel: string;
+  promptHash: string;
+  policyHash?: string;
+}
+
+/** Flat capture key for one scenario under one measured configuration: `<engine>|<model>|<variant>|<reviewLevel>::<scenarioId>`. */
+export function evalConfigurationCaptureKey(config: EvalConfigurationInput, scenarioId: string): string {
+  const engine = config.engine ?? 'cursor-sdk';
+  const model = config.model ?? '';
+  const variant = config.variant ?? '';
+  const reviewLevel = config.reviewLevel ?? 'standard';
+  return `${engine}|${model}|${variant}|${reviewLevel}::${scenarioId}`;
+}
+
+function resolveConfigurations(options: RunEvalOptions, hostCwd: string): ResolvedEvalConfiguration[] {
   const promptHash = computePromptHash(hostCwd);
   const inputs: EvalConfigurationInput[] =
     options.configurations && options.configurations.length > 0
       ? options.configurations
       : [options];
-  const configurations = inputs.map((input) => ({
+  const configurations: ResolvedEvalConfiguration[] = inputs.map((input) => ({
     engine: input.engine ?? options.engine ?? 'cursor-sdk',
     model: input.model ?? options.model ?? '',
     variant: input.variant ?? options.variant ?? '',
@@ -273,25 +334,64 @@ function resolveConfigurations(options: RunEvalOptions, hostCwd: string): EvalCo
       a.reviewLevel.localeCompare(b.reviewLevel) ||
       a.promptHash.localeCompare(b.promptHash),
   );
-  return configurations.map((config) => config) as EvalConfigurationReport[];
+  return configurations;
+}
+
+function readPerConfigurationCaptures(
+  options: RunEvalOptions,
+  configurations: ResolvedEvalConfiguration[],
+  manifest: EvalManifest,
+): Array<Record<string, string>> {
+  const flat: Record<string, string> | null =
+    options.captures instanceof Map
+      ? Object.fromEntries(options.captures)
+      : options.captures
+        ? { ...(options.captures as Record<string, string>) }
+        : null;
+  if (!flat) {
+    throw new Error(
+      'Invalid eval captures: multiple configurations require per-configuration captures keyed by evalConfigurationCaptureKey',
+    );
+  }
+  return configurations.map((config) => {
+    const perConfiguration: Record<string, string> = {};
+    for (const scenario of manifest.scenarios) {
+      const key = evalConfigurationCaptureKey(config, scenario.id);
+      if (key in flat) perConfiguration[scenario.id] = flat[key]!;
+    }
+    if (Object.keys(perConfiguration).length === 0) {
+      throw new Error(
+        `Invalid eval captures: configuration ${evalConfigurationCaptureKey(config, '').slice(0, -2)} has no per-configuration captures; refusing to reuse another configuration's captures`,
+      );
+    }
+    return perConfiguration;
+  });
+}
+
+function cloneScore(score: CorpusScore): CorpusScore {
+  return JSON.parse(JSON.stringify(score)) as CorpusScore;
 }
 
 function toReport(
-  score: CorpusScore,
+  scores: CorpusScore[],
   mode: 'offline' | 'live',
-  configurations: EvalConfigurationReport[],
+  configurations: ResolvedEvalConfiguration[],
 ): EvalReport {
-  const entries = configurations.map((config) => ({
-    ...config,
-    byClass: score.byClass,
-    classes: score.byClass,
-    perClass: score.byClass,
-    results: score.results,
-    totals: score.totals,
-  }));
+  const entries: EvalConfigurationReport[] = configurations.map((config, index) => {
+    const score = cloneScore(scores[index]!);
+    return {
+      ...config,
+      byClass: score.byClass,
+      classes: score.byClass,
+      perClass: score.byClass,
+      results: score.results,
+      totals: score.totals,
+    };
+  });
   const primary = entries[0]!;
+  const primaryScore = scores[0]!;
   return {
-    ...score,
+    ...primaryScore,
     engine: primary.engine,
     model: primary.model,
     variant: primary.variant,
@@ -299,11 +399,51 @@ function toReport(
     promptHash: primary.promptHash,
     ...(primary.policyHash !== undefined ? { policyHash: primary.policyHash } : {}),
     configurations: entries,
-    byClass: score.byClass,
-    classes: score.byClass,
-    perClass: score.byClass,
+    byClass: primaryScore.byClass,
+    classes: primaryScore.byClass,
+    perClass: primaryScore.byClass,
     mode,
   };
+}
+
+function stringArrayField(scenario: EvalScenario, field: string): string[] {
+  const value = scenario[field];
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
+function resolveScenarioStack(stack: unknown): string | undefined {
+  if (typeof stack !== 'string' || !stack.trim()) return undefined;
+  const normalized = stack.trim().toLowerCase();
+  if (normalized === 'node/ts' || normalized === 'node/typescript') return 'typescript';
+  if (normalized === 'yaml' || normalized === 'yml' || normalized === 'node/yaml' || normalized === 'node/yml') {
+    return 'none';
+  }
+  const stackConfig = getStackConfig(normalized);
+  // Unknown or prompt-less custom stacks fall back to the generic stack so the
+  // CLI keeps the scenario's explicit include patterns instead of resetting
+  // them on ABP/Angular fallback.
+  if (!stackConfig || stackConfig.name === 'Custom') return 'none';
+  return stackConfig.name;
+}
+
+function buildLiveArgv(
+  tempDir: string,
+  scenario: EvalScenario,
+  config: ResolvedEvalConfiguration,
+): string[] {
+  const argv = ['--dry-run', '--repo-root', tempDir, '--target-branch', 'main'];
+  const stack = resolveScenarioStack(scenario.stack);
+  if (stack) argv.push('--stack', stack);
+  const includePatterns = stringArrayField(scenario, 'includePatterns');
+  if (includePatterns.length > 0) argv.push('--include-patterns', includePatterns.join(','));
+  const excludePatterns = stringArrayField(scenario, 'excludePatterns');
+  if (excludePatterns.length > 0) argv.push('--exclude-patterns', excludePatterns.join(','));
+  if (config.engine) argv.push('--engine', config.engine);
+  if (config.model) argv.push('--model', config.model);
+  if (config.variant) argv.push('--variant', config.variant);
+  if (config.reviewLevel) argv.push('--review-level', config.reviewLevel);
+  return argv;
 }
 
 export async function runEval(options: RunEvalOptions = {}): Promise<EvalReport> {
@@ -316,39 +456,51 @@ export async function runEval(options: RunEvalOptions = {}): Promise<EvalReport>
   const configurations = resolveConfigurations(options, hostCwd);
 
   if (!options.live) {
-    const captures = readOfflineCaptures(options, hostCwd, manifest);
-    return toReport(scoreCorpus(manifest, captures, scoreOptions), 'offline', configurations);
-  }
-
-  const captures: Record<string, { output: string; diffText: string }> = {};
-  for (const scenario of manifest.scenarios) {
-    const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-'));
-    try {
-      materializeScenario(tempDir, scenario);
-      const argv = ['--dry-run', '--repo-root', tempDir, '--target-branch', 'main'];
-      const result = options.reviewRunner
-        ? await options.reviewRunner({ cwd: tempDir, argv, scenario })
-        : await defaultReviewRunner({ cwd: tempDir, argv, scenario, hostCwd });
-      const output =
-        typeof result === 'string'
-          ? result
-          : (result as { output?: string }).output ??
-            (result as { text?: string }).text ??
-            (result as { fullText?: string }).fullText ??
-            '';
-      let diffText = '';
-      try {
-        diffText = git(tempDir, ['diff', 'HEAD~1', 'HEAD']);
-      } catch {
-        diffText = '';
-      }
-      captures[scenario.id] = { output, diffText };
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
+    if (configurations.length > 1) {
+      const capturesByConfiguration = readPerConfigurationCaptures(options, configurations, manifest);
+      return toReport(
+        configurations.map((_, index) => scoreCorpus(manifest, capturesByConfiguration[index]!, scoreOptions)),
+        'offline',
+        configurations,
+      );
     }
+    const captures = readOfflineCaptures(options, hostCwd, manifest);
+    return toReport([scoreCorpus(manifest, captures, scoreOptions)], 'offline', configurations);
   }
 
-  return toReport(scoreCorpus(manifest, captures, scoreOptions), 'live', configurations);
+  const scores: CorpusScore[] = [];
+  for (const config of configurations) {
+    const captures: Record<string, { output: string; diffText: string }> = {};
+    for (const scenario of manifest.scenarios) {
+      const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-'));
+      try {
+        materializeScenario(tempDir, scenario);
+        const argv = buildLiveArgv(tempDir, scenario, config);
+        const result = options.reviewRunner
+          ? await options.reviewRunner({ cwd: tempDir, argv, scenario })
+          : await defaultReviewRunner({ cwd: tempDir, argv, scenario, hostCwd });
+        const output =
+          typeof result === 'string'
+            ? result
+            : (result as { output?: string }).output ??
+              (result as { text?: string }).text ??
+              (result as { fullText?: string }).fullText ??
+              '';
+        let diffText = '';
+        try {
+          diffText = git(tempDir, ['diff', 'HEAD~1', 'HEAD']);
+        } catch {
+          diffText = '';
+        }
+        captures[scenario.id] = { output, diffText };
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
+    scores.push(scoreCorpus(manifest, captures, scoreOptions));
+  }
+
+  return toReport(scores, 'live', configurations);
 }
 
 function parseCliArgs(argv: string[]): RunEvalOptions {

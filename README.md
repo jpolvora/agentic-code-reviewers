@@ -750,6 +750,7 @@ npm run review -- --dry-run --engine opencode --model opencode-go/deepseek-v4-fl
 | `npm run review:local` | Roda uma simulação (`--dry-run`) contra o diff da branch local. |
 | `npm test` | Executa validações de tipo (`tsc --noEmit`) e a suite de testes unitários. |
 | `npm run test:seed` | Roda o teste E2E: instala fixtures temporárias de defeito, executa a análise com agente em modo dry-run/seed e valida se todos os cenários de `SEED-ISSUES.md` foram detectados pelo agente. |
+| `npm run test:eval` | Scorer offline por padrão; `-- --live` executa cada cenário como dry-run isolado em repositório temporário e imprime o relatório de calibração (`--output`, `--manifest`, `--report`). |
 | `npm run build` | Compila o projeto TypeScript para JavaScript na pasta `dist/`. |
 | `npm run build:release` | Release manual: incrementa a versão patch, compila e publica os artefatos na branch `release`. O fluxo recomendado continua sendo o PR de bump em `main`. |
 

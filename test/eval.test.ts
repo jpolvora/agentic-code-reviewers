@@ -44,6 +44,18 @@ async function loadRunEval(): Promise<any> {
   return mod.runEval;
 }
 
+async function loadRunEvalModule(): Promise<any> {
+  const mod = (await import('../src/eval/run-eval.js')) as any;
+  assert.equal(typeof mod.runEval, 'function', 'src/eval/run-eval.ts must export runEval');
+  assert.equal(
+    typeof mod.evalConfigurationCaptureKey,
+    'function',
+    'src/eval/run-eval.ts must export evalConfigurationCaptureKey',
+  );
+  assert.equal(typeof mod.validateEvalManifest, 'function', 'src/eval/run-eval.ts must export validateEvalManifest');
+  return mod;
+}
+
 function json(value: unknown): string {
   return `\`\`\`json\n${JSON.stringify(value)}\n\`\`\`\n`;
 }
@@ -375,6 +387,7 @@ describe('AC4: calibration report', () => {
   it('records engine, model, variant, review level, prompt hash and per-class precision/recall', async () => {
     const runEval = await loadRunEval();
     const manifest = {
+      version: 1,
       scenarios: [
         validScenario({ id: 'AC4-BUG-1', expectations: [{ file: 'src/app.ts', line: 10, lineTolerance: 2, mustPost: true }] }),
         validScenario({ id: 'AC4-BUG-2', expectations: [{ file: 'src/app.ts', line: 20, lineTolerance: 2, mustPost: true }] }),
@@ -425,23 +438,26 @@ describe('AC4: calibration report', () => {
   });
 
   it('orders measured configurations and scenarios deterministically with per-config precision/recall', async () => {
-    const runEval = await loadRunEval();
+    const { runEval, evalConfigurationCaptureKey } = await loadRunEvalModule();
+    const cursorConfig = { engine: 'cursor-sdk', model: 'a-model', variant: 'low', reviewLevel: 'quick' };
+    const opencodeConfig = { engine: 'opencode-v2', model: 'z-model', variant: 'high', reviewLevel: 'deep' };
+    const hit = (lineNumber: number) => ({ output: capture([finding({ lineNumber })]), diffText: MULTI_LINE_DIFF });
     const base = {
       cwd: ROOT,
       manifest: {
+        version: 1,
         scenarios: [
           validScenario({ id: 'AC4-Z', expectations: [{ file: 'src/app.ts', line: 3, lineTolerance: 1, mustPost: true }] }),
           validScenario({ id: 'AC4-A', expectations: [{ file: 'src/app.ts', line: 1, lineTolerance: 1, mustPost: true }] }),
         ],
       },
       captures: {
-        'AC4-Z': { output: capture([finding({ lineNumber: 3 })]), diffText: MULTI_LINE_DIFF },
-        'AC4-A': { output: capture([finding({ lineNumber: 1 })]), diffText: MULTI_LINE_DIFF },
+        [evalConfigurationCaptureKey(cursorConfig, 'AC4-A')]: hit(1),
+        [evalConfigurationCaptureKey(cursorConfig, 'AC4-Z')]: hit(3),
+        [evalConfigurationCaptureKey(opencodeConfig, 'AC4-A')]: hit(1),
+        [evalConfigurationCaptureKey(opencodeConfig, 'AC4-Z')]: { output: capture([]), diffText: MULTI_LINE_DIFF },
       },
-      configurations: [
-        { engine: 'opencode-v2', model: 'z-model', variant: 'high', reviewLevel: 'deep' },
-        { engine: 'cursor-sdk', model: 'a-model', variant: 'low', reviewLevel: 'quick' },
-      ],
+      configurations: [opencodeConfig, cursorConfig],
     };
 
     const report = await runEval(base);
@@ -455,14 +471,17 @@ describe('AC4: calibration report', () => {
     assert.equal(report.configurations[1].reviewLevel, 'deep');
     for (const entry of report.configurations) {
       assert.ok(PROMPT_HASHES.has(entry.promptHash), 'each configuration must record the runtime prompt hash');
-      assert.equal(classBuckets(entry)['introduced-bug'].precision, 1);
-      assert.equal(classBuckets(entry)['introduced-bug'].recall, 1);
       assert.deepEqual(
         (entry.results ?? []).map((r: any) => r.scenarioId),
         ['AC4-A', 'AC4-Z'],
         'scenario results must sort by scenario id',
       );
     }
+    assert.equal(classBuckets(report.configurations[0])['introduced-bug'].precision, 1);
+    assert.equal(classBuckets(report.configurations[0])['introduced-bug'].recall, 1);
+    assert.equal(classBuckets(report.configurations[1])['introduced-bug'].precision, 1);
+    assert.equal(classBuckets(report.configurations[1])['introduced-bug'].recall, 0.5, 'opencode config missed AC4-Z in its own captures');
+    assert.notEqual(report.configurations[0].byClass, report.configurations[1].byClass, 'configurations must not share score objects');
     assert.equal(JSON.stringify(report), JSON.stringify(await runEval(base)), 'report ordering must be deterministic');
   });
 });
@@ -479,20 +498,21 @@ describe('AC5: fail-closed manifest validation before live runs', () => {
         { name: 'malformed JSON', options: { manifestPath: badJsonPath } },
         {
           name: 'expectation missing file',
-          options: { manifest: { scenarios: [validScenario({ expectations: [{ lineTolerance: 2, mustPost: true }] })] } },
+          options: { manifest: { version: 1, scenarios: [validScenario({ expectations: [{ lineTolerance: 2, mustPost: true }] })] } },
         },
         {
           name: 'expectation missing lineTolerance',
-          options: { manifest: { scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', mustPost: true }] })] } },
+          options: { manifest: { version: 1, scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', mustPost: true }] })] } },
         },
         {
           name: 'expectation missing mustPost and mustNotPost',
-          options: { manifest: { scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: 2 }] })] } },
+          options: { manifest: { version: 1, scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: 2 }] })] } },
         },
         {
           name: 'introduced-bug missing mandatory mustPost',
           options: {
             manifest: {
+              version: 1,
               scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: 2, mustNotPost: true }] })],
             },
           },
@@ -501,6 +521,7 @@ describe('AC5: fail-closed manifest validation before live runs', () => {
           name: 'invalid later scenario after a valid scenario',
           options: {
             manifest: {
+              version: 1,
               scenarios: [
                 baselineScenario,
                 validScenario({ id: 'eval-invalid', expectations: [{ file: 'src/app.ts', lineTolerance: 2 }] }),
@@ -648,5 +669,237 @@ describe('AC6 + INV1: line tolerance matching', () => {
     });
     assert.equal(beyond.posted, 0, 'drift beyond scenario-level lineTolerance must not match');
     assert.equal(beyond.missed, 1);
+  });
+});
+
+describe('Regression: step-7 review round 1 (CR-001..CR-006)', () => {
+  function flagValue(argv: string[], flag: string): string | undefined {
+    const index = argv.indexOf(flag);
+    return index >= 0 ? argv[index + 1] : undefined;
+  }
+
+  it('CR-001: live head commits land on eval-head so main...HEAD is non-empty', async () => {
+    const runEval = await loadRunEval();
+    let observedBranch = '';
+    let observedDiff = '';
+    await runEval({
+      cwd: ROOT,
+      live: true,
+      manifest: { version: 1, scenarios: [validScenario({ id: 'CR001-1' })] },
+      reviewRunner: async ({ cwd, argv }: { cwd: string; argv: string[] }) => {
+        observedBranch = execFileSync('git', ['branch', '--show-current'], { cwd, encoding: 'utf8' }).trim();
+        observedDiff = execFileSync('git', ['diff', 'main...HEAD', '--stat'], { cwd, encoding: 'utf8' });
+        assert.equal(flagValue(argv, '--target-branch'), 'main');
+        return { output: capture([]) };
+      },
+    });
+    assert.equal(observedBranch, 'eval-head');
+    assert.match(observedDiff, /src\/app\.ts/, 'main...HEAD diff must include the head change');
+  });
+
+  it('CR-002: live argv forwards the mapped stack and scenario include/exclude patterns', async () => {
+    const runEval = await loadRunEval();
+    const argvByScenario = new Map<string, string[]>();
+    await runEval({
+      cwd: ROOT,
+      live: true,
+      manifest: {
+        version: 1,
+        scenarios: [
+          validScenario({
+            id: 'CR002-TS',
+            stack: 'node/ts',
+            includePatterns: ['src/**/*.ts'],
+            excludePatterns: ['src/generated/**'],
+          }),
+          validScenario({
+            id: 'CR002-YAML',
+            class: 'clean',
+            stack: 'node/yaml',
+            includePatterns: ['config/**/*'],
+            baseFiles: [{ path: 'config/settings.yaml', content: 'app:\n  name: demo\n' }],
+            headFiles: [{ path: 'config/settings.yaml', content: 'app:\n  name: demo\n  version: 1\n' }],
+            expectations: [{ file: 'config/settings.yaml', line: 3, lineTolerance: 0, mustNotPost: true }],
+          }),
+          validScenario({ id: 'CR002-ABP', stack: 'abp/angular', includePatterns: ['**/*.cs'] }),
+        ],
+      },
+      reviewRunner: async ({ argv, scenario }: { argv: string[]; scenario: any }) => {
+        argvByScenario.set(String(scenario.id), [...argv]);
+        return { output: capture([]) };
+      },
+    });
+    const tsArgv = argvByScenario.get('CR002-TS')!;
+    assert.equal(flagValue(tsArgv, '--stack'), 'typescript', 'node/ts must map to the supported typescript stack');
+    assert.equal(flagValue(tsArgv, '--include-patterns'), 'src/**/*.ts');
+    assert.equal(flagValue(tsArgv, '--exclude-patterns'), 'src/generated/**');
+    const yamlArgv = argvByScenario.get('CR002-YAML')!;
+    assert.equal(flagValue(yamlArgv, '--stack'), 'none', 'node/yaml must map to the generic stack');
+    assert.equal(flagValue(yamlArgv, '--include-patterns'), 'config/**/*');
+    assert.equal(flagValue(argvByScenario.get('CR002-ABP')!, '--stack'), 'ABP/Angular');
+  });
+
+  it('CR-003: multi-configuration offline scoring rejects shared flat captures', async () => {
+    const runEval = await loadRunEval();
+    await assert.rejects(
+      runEval({
+        cwd: ROOT,
+        manifest: { version: 1, scenarios: [validScenario({ id: 'CR003-1' })] },
+        captures: { 'CR003-1': capture([finding()]) },
+        configurations: [
+          { engine: 'cursor-sdk', model: 'a-model' },
+          { engine: 'opencode-v2', model: 'z-model' },
+        ],
+      }),
+      /per-configuration/,
+      'a score measured under one configuration must not be copied to another',
+    );
+  });
+
+  it('CR-003: live mode runs and scores each configuration against its own captures', async () => {
+    const runEval = await loadRunEval();
+    let runnerCalls = 0;
+    const report = await runEval({
+      cwd: ROOT,
+      live: true,
+      manifest: {
+        version: 1,
+        scenarios: [
+          validScenario({
+            id: 'CR003-LIVE',
+            expectations: [{ file: 'src/app.ts', line: 1, lineTolerance: 2, mustPost: true }],
+          }),
+        ],
+      },
+      configurations: [
+        { engine: 'opencode-v2', model: 'z-model' },
+        { engine: 'cursor-sdk', model: 'a-model' },
+      ],
+      reviewRunner: async ({ argv }: { argv: string[] }) => {
+        runnerCalls++;
+        return { output: flagValue(argv, '--engine') === 'cursor-sdk' ? capture([finding()]) : capture([]) };
+      },
+    });
+    assert.equal(runnerCalls, 2, 'live mode must run once per scenario per configuration');
+    const [cursorEntry, opencodeEntry] = report.configurations;
+    assert.equal(cursorEntry!.engine, 'cursor-sdk');
+    assert.equal(classBuckets(cursorEntry)['introduced-bug'].recall, 1);
+    assert.equal(classBuckets(opencodeEntry)['introduced-bug'].recall, 0);
+    assert.notEqual(cursorEntry!.byClass, opencodeEntry!.byClass);
+    assert.notEqual(cursorEntry!.results, opencodeEntry!.results);
+    assert.notEqual(cursorEntry!.totals, opencodeEntry!.totals);
+  });
+
+  it('CR-004: each seed fixture contains only its own defect and a correct finding scores no false positives', async () => {
+    const { scoreScenario } = await loadScoreModule();
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8'));
+    const byId = new Map<string, any>((manifest.scenarios as any[]).map((s) => [s.id, s]));
+    const content = (id: string): string => byId.get(id).headFiles[0].content as string;
+
+    assert.ok(content('SEED-B1').includes('SEED-B1'));
+    assert.ok(!content('SEED-B1').includes('SEED-B2'));
+    assert.ok(!content('SEED-B1').includes('GetClienteNomeBloqueante'));
+    assert.ok(!content('SEED-B1').includes('SEED-B3'));
+    assert.ok(content('SEED-B2').includes('SEED-B2'));
+    assert.ok(!content('SEED-B2').includes('DeleteClienteSeedAsync'));
+    assert.ok(!content('SEED-B2').includes('SEED-B3'));
+    assert.ok(content('SEED-B3').includes('SEED-B3'));
+    assert.ok(!content('SEED-B3').includes('DeleteClienteSeedAsync'));
+    assert.ok(!content('SEED-B3').includes('.Result'));
+    assert.ok(content('SEED-F1').includes('[innerHTML]'));
+    assert.ok(!content('SEED-F1').includes('excluirTodosRegistros'));
+    assert.ok(content('SEED-F2').includes('excluirTodosRegistros'));
+    assert.ok(!content('SEED-F2').includes('[innerHTML]'));
+    assert.ok(content('SEED-F3').includes('atob('));
+    assert.ok(!content('SEED-F3').includes('userGeneratedHtml'));
+    assert.ok(!content('SEED-F3').includes('excluirTodosRegistros'));
+
+    for (const id of ['SEED-B1', 'SEED-B2', 'SEED-B3', 'SEED-F1', 'SEED-F2', 'SEED-F3']) {
+      const seed = byId.get(id);
+      const expectation = seed.expectations[0];
+      const lines = (seed.headFiles[0].content as string).split('\n');
+      assert.ok(lines[expectation.line - 1]?.trim().length > 0, `${id}: expectation line must point inside the isolated fixture`);
+      const scored = scoreScenario(seed, {
+        output: capture([
+          finding({ fileName: expectation.file, lineNumber: expectation.line, impactPaths: [expectation.file] }),
+        ]),
+        diffText: MULTI_LINE_DIFF.replaceAll('src/app.ts', expectation.file),
+        scoreMin: 6,
+        safeOutputs: true,
+      });
+      assert.equal(scored.posted, 1, `${id}: defect finding must post`);
+      assert.equal(scored.falsePositives, 0, `${id}: defect finding must not count as a false positive`);
+    }
+  });
+
+  it('CR-005: validation enforces version, class enum, non-negative integer tolerance and fails closed before live runs', async () => {
+    const { validateEvalManifest, runEval } = await loadRunEvalModule();
+    assert.throws(
+      () => validateEvalManifest({ scenarios: [validScenario()] } as any, 'test'),
+      /version/,
+      'missing version must be rejected',
+    );
+    assert.throws(
+      () => validateEvalManifest({ version: 1, scenarios: [validScenario({ class: 'not-a-class' })] } as any, 'test'),
+      /valid class/,
+      'class outside the schema enum must be rejected',
+    );
+    assert.throws(
+      () =>
+        validateEvalManifest(
+          {
+            version: 1,
+            scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: -1, mustPost: true }] })],
+          } as any,
+          'test',
+        ),
+      /lineTolerance/,
+      'negative lineTolerance must be rejected',
+    );
+    assert.throws(
+      () =>
+        validateEvalManifest(
+          {
+            version: 1,
+            scenarios: [validScenario({ expectations: [{ file: 'src/app.ts', lineTolerance: 1.5, mustPost: true }] })],
+          } as any,
+          'test',
+        ),
+      /lineTolerance/,
+      'non-integer lineTolerance must be rejected',
+    );
+    assert.throws(
+      () =>
+        validateEvalManifest(
+          { version: 1, scenarios: [validScenario({ id: 'CR005-DUP' }), validScenario({ id: 'CR005-DUP' })] } as any,
+          'test',
+        ),
+      /duplicate/,
+      'duplicate scenario ids must be rejected',
+    );
+
+    let runnerCalls = 0;
+    await assert.rejects(
+      runEval({
+        cwd: ROOT,
+        live: true,
+        manifest: { version: 1, scenarios: [validScenario({ class: 'not-a-class' })] },
+        reviewRunner: async () => {
+          runnerCalls++;
+          return { output: capture([]) };
+        },
+      }),
+      /valid class/,
+    );
+    assert.equal(runnerCalls, 0, 'invalid manifest must fail before any live agent run');
+  });
+
+  it('CR-006: test:eval is documented in README, docs index and AGENTS', () => {
+    for (const relativePath of ['README.md', 'docs/index.md', 'AGENTS.md']) {
+      assert.ok(
+        readFileSync(join(ROOT, relativePath), 'utf8').includes('npm run test:eval'),
+        `${relativePath} must document npm run test:eval`,
+      );
+    }
   });
 });

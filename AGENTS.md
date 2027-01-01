@@ -333,6 +333,7 @@ bash run.sh --local ...   # Tests the CI wrapper script running TypeScript nativ
 npm run build             # Compiles the project (dist/index.js) — validates typing and bundling
 npm test                  # Strict typecheck + unit test suite (Vitest)
 npm run test:seed         # E2E: installs fixtures locally, runs agent dry-run, validates coverage against SEED-ISSUES.md, and deallocates fixtures
+npm run test:eval         # Offline eval scorer by default; -- --live runs each scenario as an isolated temp-repo dry-run and prints the calibration report (--output, --manifest, --report)
 npm run seed:verify-clean # Utility to ensure the E2E suite left no tracked fixture litter in the working tree
 
 # SDW workspace (optional, for spec-driven deliveries)
