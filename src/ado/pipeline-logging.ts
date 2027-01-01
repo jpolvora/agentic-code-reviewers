@@ -1,9 +1,10 @@
 import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { formatEngineMetricsMarkdownLines } from '../agent/metrics-display.js';
+import { formatEngineMetricsMarkdownLines, formatTokenCount } from '../agent/metrics-display.js';
 import { BOT_TAG_PREFIX } from '../bot-tag.js';
 import type { CodeReviewItem, GateEvaluation } from './types.js';
+import { formatWallTimeMs, type RunSummaryContext } from './gate.js';
 
 /**
  * Integração com os Azure Pipelines logging commands. Tornam o resultado do
@@ -59,6 +60,7 @@ export function buildReviewSummaryMarkdown(
   reviews: CodeReviewItem[],
   dryRun: boolean,
   metrics?: Record<string, number>,
+  context?: RunSummaryContext,
 ): string {
   const lines: string[] = [];
   lines.push(`# ${BOT_TAG_PREFIX}`);
@@ -71,6 +73,15 @@ export function buildReviewSummaryMarkdown(
   lines.push(
     `- **Severidades:** 🛑 ${gate.severities.critical} · ⚠️ ${gate.severities.warning} · 💡 ${gate.severities.suggestion}`,
   );
+  if (context?.reviewLevel) {
+    lines.push(`- **Review level:** ${context.reviewLevel}`);
+  }
+  if (context?.wallTimeMs != null) {
+    lines.push(`- **Wall time:** ${formatWallTimeMs(context.wallTimeMs)}`);
+  }
+  if (context?.maxTokensPerRun != null && context.maxTokensPerRun > 0) {
+    lines.push(`- **Token budget:** ${formatTokenCount(context.maxTokensPerRun)} tokens`);
+  }
 
   lines.push(...formatEngineMetricsMarkdownLines(metrics));
   lines.push('');
@@ -104,6 +115,7 @@ export function emitPipelineReviewOutput(
   dryRun: boolean,
   metrics?: Record<string, number>,
   log: (msg: string) => void = console.log,
+  context?: RunSummaryContext,
 ): void {
   if (!isAzurePipeline()) {
     return;
@@ -114,7 +126,7 @@ export function emitPipelineReviewOutput(
   }
 
   try {
-    const markdown = buildReviewSummaryMarkdown(gate, reviews, dryRun, metrics);
+    const markdown = buildReviewSummaryMarkdown(gate, reviews, dryRun, metrics, context);
     const summaryPath = join(tmpdir(), `agentic-code-reviewers-summary-${process.pid}.md`);
     writeFileSync(summaryPath, markdown, 'utf8');
     log(`##vso[task.uploadsummary]${summaryPath}`);

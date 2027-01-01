@@ -60,12 +60,24 @@ export function evaluateGate(params: {
   };
 }
 
+/** Optional per-run cost context reported by the console and provider CI summaries (AC6). */
+export interface RunSummaryContext {
+  reviewLevel?: string;
+  wallTimeMs?: number;
+  maxTokensPerRun?: number;
+}
+
+export function formatWallTimeMs(wallTimeMs: number): string {
+  return `${(wallTimeMs / 1000).toFixed(1)}s`;
+}
+
 export function formatGateSummary(
   gate: GateEvaluation,
   agentId: string,
   runId: string,
   dryRun: boolean,
   metrics?: Record<string, number>,
+  context?: RunSummaryContext,
 ): string {
   const statusIcon = gate.shouldFail ? '⚠️' : '✅';
   const statusLabel = gate.shouldFail ? 'COM ISSUES PENDENTES' : 'SEM ISSUES';
@@ -84,6 +96,16 @@ export function formatGateSummary(
     `│ Threads pendentes:   ${gate.pendingThreadCount}`,
     `│ Severidades:         🛑 ${gate.severities.critical}  ⚠️ ${gate.severities.warning}  💡 ${gate.severities.suggestion}`,
   ];
+
+  if (context?.reviewLevel) {
+    lines.push(`│ Review level:        ${context.reviewLevel}`);
+  }
+  if (context?.wallTimeMs != null) {
+    lines.push(`│ Wall time:           ${formatWallTimeMs(context.wallTimeMs)}`);
+  }
+  if (context?.maxTokensPerRun != null && context.maxTokensPerRun > 0) {
+    lines.push(`│ Token budget:        ${formatTokenCount(context.maxTokensPerRun)} tokens`);
+  }
 
   if (hasEngineMetrics(metrics)) {
     lines.push('├───────────────────────────────────────────────');
