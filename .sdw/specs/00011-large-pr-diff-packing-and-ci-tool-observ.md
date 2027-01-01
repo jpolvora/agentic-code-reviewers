@@ -23,7 +23,7 @@ Tracker: [GitHub issue #48](https://github.com/jpolvora/agentic-code-reviewers/i
 
 ### Design Intent
 
-Inspecting real CI run logs from `jpolvora/spec-driven-workflow` PR #579 (`53072170919`, `53090231086`, `53093948464`, `53098098042`) exposed three root causes in the runner itself:
+Inspecting real CI run logs from `jpolvora/spec-driven-workflow` PR #579 (`53072170919`, `53090231086`, `53093948464`, `53098098042`) exposed three root causes in the runner itself: <!-- pragma: allowlist secret -->
 1. `buildDiffPromptSection` (`src/git/diff-prompt.ts`) iterates eligible files in raw git alphabetical order and executes `break` on the first file whose section exceeds remaining `maxBytes`. On PR #579, `.sdw/specs/*.md` sorted first alphabetically, consumed ~82 KB, hit the next large spec, and broke out of the loop — omitting 43 of 47 files (100% of the `skills/**/*.cjs` production code) from the prompt and forcing 50+ sequential tool reads (18m timeout crash, then 29m + 40m + 14m runs).
 2. `logAgentPromptBeforeSend` (`src/agent/log-prompt.ts`) emits collapsible `##[group]`/`##[endgroup]` markers only for Azure Pipelines (`isAzurePipeline()`), dumping the full ~100 KB prompt raw into GitHub Actions logs instead of using `::group::`/`::endgroup::`.
 3. `mapOpencodeV2Event` (`src/engine/opencode-v2/event-stream.ts`) formats tool events solely as `called — <callID>` without surfacing the tool name or a sanitized path/query summary when present in `event.data`.
@@ -91,7 +91,7 @@ Exact files and symbols: `src/git/diff-prompt.ts` `buildDiffPromptSection`, `src
 
 | Readiness Item | Requirement | Verification Method |
 |----------------|-------------|---------------------|
-| Diff-packing bug verified | Confirmed alphabetical order + `break` in `buildDiffPromptSection` starved 43/47 files on SDW PR #579 | Code inspection of `src/git/diff-prompt.ts` and SDW run `53098098042` |
+| Diff-packing bug verified | Confirmed alphabetical order + `break` in `buildDiffPromptSection` starved 43/47 files on SDW PR #579 | Code inspection of `src/git/diff-prompt.ts` and SDW run `53098098042` | <!-- pragma: allowlist secret -->
 | GitHub group gap verified | Confirmed `logAgentPromptBeforeSend` checks only `isAzurePipeline()` | Code inspection of `src/agent/log-prompt.ts` |
 | Opaque tool log gap verified | Confirmed `mapOpencodeV2Event` logs `data.id` only | Code inspection of `src/engine/opencode-v2/event-stream.ts` |
 
