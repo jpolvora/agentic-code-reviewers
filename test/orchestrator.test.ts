@@ -339,12 +339,11 @@ describe('parallel chunk metrics and token budget guardrail', () => {
       engineName: 'cursor-sdk',
       validateModel: async (model) => model,
       run: async () => {
-        trace.calls++;
+        const index = trace.calls++;
         trace.active++;
         trace.maxActive = Math.max(trace.maxActive, trace.active);
         try {
           await new Promise((resolve) => setTimeout(resolve, 20));
-          const index = trace.calls - 1;
           const file = `/src/Chunk${index + 1}.ts`;
           return {
             sessionId: `ses_${index + 1}`,
