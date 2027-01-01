@@ -385,12 +385,12 @@ export async function runAutoFixFlow(
   provider: PlatformProvider,
   engine: ExecutionEngine,
   logger: Logger,
-): Promise<void> {
+): Promise<number> {
   const activeThreads = getAutoFixThreads(reviewContext);
   if (activeThreads.length === 0) {
     logger.info('Nenhuma thread de review aberta (com arquivo/linha) para correção automática.');
     await tryRecoverPendingPush(config, reviewContext, provider, logger);
-    return;
+    return 0;
   }
 
   logger.info(`Total de threads ativas encontradas: ${activeThreads.length}`);
@@ -550,7 +550,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
 
   if (resolvedItems.length === 0) {
     logger.info('Nenhuma correção foi aplicada com sucesso.');
-    return;
+    return 0;
   }
 
   // commit local → build → fechar threads com explicação detalhada → push
@@ -559,7 +559,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
   const commitSuccess = await commitAutoFixChanges(config, logger, modifiedFiles, resolvedThreadIds);
   if (!commitSuccess) {
     logger.info('Commit local não realizado; abortando build, resolução e push.');
-    return;
+    return 0;
   }
 
   logger.section('Validando build após commit local');
@@ -571,9 +571,16 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
   }
 
   logger.section('Fechando threads corrigidas na PR');
+  let actualResolvedCount = 0;
   if (config.dryRun) {
     logger.info(`[dry-run] Simulando resolução de ${resolvedItems.length} thread(s).`);
-    simulateThreadResolution(activeThreads, reviewContext.pendingThreads ?? [], resolvedItems);
+    const simulated = simulateThreadResolution(
+      activeThreads,
+      reviewContext.pendingThreads ?? [],
+      resolvedItems,
+    );
+    actualResolvedCount = simulated.resolvedCount;
+    reviewContext.pendingThreads = simulated.pendingThreads;
   } else {
     const resolvedCount = await provider.resolvePullRequestReviewThreads(
       config.botTag,
@@ -581,6 +588,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
       resolvedItems,
       (msg) => logger.info(msg),
     );
+    actualResolvedCount = resolvedCount;
     logger.info(`Total de threads resolvidas: ${resolvedCount}/${resolvedItems.length}`);
 
     if (resolvedCount < resolvedItems.length) {
@@ -588,7 +596,13 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
         'Gate cooperativo: resolução incompleta — push abortado. Commit local preservado; ' +
           'corrija token/permissões ou resolva manualmente (skill solve-pr).',
       );
-      return;
+      return resolvedCount;
+    }
+
+    if (Array.isArray(reviewContext.pendingThreads)) {
+      reviewContext.pendingThreads = reviewContext.pendingThreads.filter(
+        (thread) => !resolvedThreadIds.includes(String(thread.threadId)),
+      );
     }
   }
 
@@ -602,6 +616,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
 
   const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles);
   await postAutoFixSummary(config, reviewContext, provider, summary, logger);
+  return actualResolvedCount;
 }
 
 

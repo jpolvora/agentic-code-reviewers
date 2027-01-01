@@ -350,11 +350,22 @@ async function main(): Promise<void> {
 
   if (config.autoFix) {
     logger.section('Iniciando fluxo Auto-Fix');
-    await runAutoFixFlow(config, reviewContext, provider, engine, logger);
+    const autoFixResolvedCount = await runAutoFixFlow(config, reviewContext, provider, engine, logger);
+    if (!config.dryRun && hasContext && autoFixResolvedCount > 0) {
+      reviewContext = await provider.getPullRequestReviewContext(
+        config.botTag,
+        (msg) => logger.debug(msg),
+      );
+    }
     const autoFixPending = filterGatePendingThreads(reviewContext.pendingThreads);
     emitReviewReport({
-      gate: evaluateGate({ newReviews: [], resolvedCount: 0, pendingThreads: autoFixPending }),
+      gate: evaluateGate({
+        newReviews: [],
+        resolvedCount: autoFixResolvedCount,
+        pendingThreads: autoFixPending,
+      }),
       pendingThreads: autoFixPending,
+      resolvedCount: autoFixResolvedCount,
     });
     return;
   }

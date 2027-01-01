@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +16,12 @@ import type {
 import { loadConfig } from '../src/config.js';
 import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
 import { parseAgentReviewOutput } from '../src/parser/review-response.js';
-import { getPullRequestReviewContext as getAdoReviewContext } from '../src/ado/review-context.js';
+import {
+  filterGatePendingThreads,
+  getPullRequestReviewContext as getAdoReviewContext,
+} from '../src/ado/review-context.js';
+import { setPullRequestComments } from '../src/ado/post-comments.js';
+import { runAutoFixFlow } from '../src/orchestrator/autofix-runner.js';
 import { GithubProvider } from '../src/provider/github.js';
 
 // Contract exercised here (spec 00009 Step 1):
@@ -659,6 +664,223 @@ describe('review report — production metadata plumbing (CR-001)', () => {
     const report = await build({ pendingThreads: context.pendingThreads });
     assert.equal(report.openBotThreads[0].origin, 'pre-existing');
     assert.equal(report.counts.openIntroducedImportant, 0);
+  });
+});
+
+describe('review report — ADO marker emission round-trip (CR-001 round 2)', () => {
+  const BOT_TAG = 'agentic-code-reviewers v0.8.1 (opencode-v2)';
+
+  it('ADO posting appends acr-meta and the ADO reader recovers pre-existing/minor into the report', async () => {
+    let capturedBody: { comments: Array<{ content: string }> } | undefined;
+    const client = {
+      getConnectionData: async () => ({ authenticatedUser: { providerDisplayName: 'test' } }),
+      post: async (_url: string, body: { comments: Array<{ content: string }> }) => {
+        capturedBody = body;
+        return { id: 55, comments: [{ id: 1 }] };
+      },
+    } as never;
+    const adoReview = {
+      fileName: '/src/Old.cs',
+      lineNumber: 4,
+      severity: 'suggestion',
+      score: 6,
+      developerAction: 'fix-code',
+      comment: 'Old minor issue',
+      analysis:
+        '1. Evidence: /src/Old.cs line 4. 2. Scenario: pre-existing minor persists. ' +
+        '3. Protection: minor tier does not block. 4. Discards: introduced/important rejected.',
+      impactPaths: ['/src/Old.cs'],
+      origin: 'pre-existing',
+      kind: 'minor',
+    };
+
+    await setPullRequestComments(
+      client,
+      46,
+      BOT_TAG,
+      JSON.stringify({ reviews: [adoReview] }),
+      new Map(),
+      () => {},
+    );
+
+    assert.ok(capturedBody);
+    const postedContent = capturedBody.comments[0].content;
+    assert.match(postedContent, /<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->/);
+
+    const readerClient = {
+      get: async () => ({
+        value: [
+          {
+            id: 55,
+            status: 'active',
+            threadContext: { filePath: '/src/Old.cs', rightFileStart: { line: 4 } },
+            comments: [
+              { id: 1, parentCommentId: 0, commentType: 1, content: postedContent, author: { displayName: 'bot' } },
+            ],
+          },
+        ],
+      }),
+    } as never;
+    const context = await getAdoReviewContext(readerClient, 46, BOT_TAG, () => {});
+
+    assert.equal(context.pendingThreads[0].origin, 'pre-existing');
+    assert.equal(context.pendingThreads[0].kind, 'minor');
+    assert.equal(context.pendingThreads[0].severity, 'suggestion');
+
+    const report = await build({ pendingThreads: context.pendingThreads });
+    assert.equal(report.openBotThreads[0].origin, 'pre-existing');
+    assert.equal(report.openBotThreads[0].kind, 'minor');
+    assert.equal(report.counts.openIntroducedImportant, 0);
+  });
+});
+
+describe('review report — auto-fix stale threads (CR-002 round 2)', () => {
+  const BOT_TAG = 'agentic-code-reviewers v0.8.1 (opencode-v2)';
+  const dummyLogger = {
+    info: () => {},
+    error: () => {},
+    warn: () => {},
+    debug: () => {},
+    section: () => {},
+  } as never;
+
+  function setupAutoFixWorkspace(): string {
+    const tmpDir = makeTempDir();
+    const remoteDir = makeTempDir();
+    fs.mkdirSync(path.join(tmpDir, 'skills'));
+    fs.writeFileSync(path.join(tmpDir, 'skills', 'AUTO_FIX.md'), 'dummy prompt');
+    fs.writeFileSync(path.join(tmpDir, 'file.txt'), 'linha 1\nlinha 2\nlinha 3');
+    execSync('git init -q -b master', { cwd: tmpDir });
+    execSync('git init -q --bare', { cwd: remoteDir });
+    execSync(`git remote add origin "${remoteDir}"`, { cwd: tmpDir });
+    execSync('git config user.name "test"', { cwd: tmpDir });
+    execSync('git config user.email "test@example.com"', { cwd: tmpDir });
+    execSync('git add . && git commit -qm initial', { cwd: tmpDir });
+    return tmpDir;
+  }
+
+  function autoFixContext() {
+    return {
+      existingKeys: new Map(),
+      contextForLlm: '',
+      allThreads: null,
+      fileReviewThreads: [
+        {
+          threadId: '55',
+          filePath: '/file.txt',
+          lineNumber: 1,
+          status: 'active',
+          summary: 'test issue',
+          description: 'test issue',
+          botCommentId: 100,
+          hasResolutionReply: false,
+        },
+      ],
+      pendingThreads: [
+        {
+          threadId: '55',
+          status: 'active',
+          filePath: '/file.txt',
+          lineNumber: 1,
+          author: 'bot',
+          isBot: true,
+          botTag: BOT_TAG,
+          summary: 'test issue',
+          origin: 'introduced',
+          kind: 'important',
+          severity: 'warning',
+        },
+      ],
+    } as never;
+  }
+
+  const engine = {
+    run: async () => ({
+      fullText:
+        '```json\n' +
+        JSON.stringify({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'linha 1 fixed' }],
+          resolvedThreads: [{ threadId: '55', explanation: 'Fixed line 1.' }],
+        }) +
+        '\n```',
+    }),
+  } as never;
+
+  it('real auto-fix returns the resolved count, prunes pending threads, and cleans the report', async () => {
+    const tmpDir = setupAutoFixWorkspace();
+    const config = {
+      repoRoot: tmpDir,
+      runnerRoot: tmpDir,
+      dryRun: false,
+      autoFix: true,
+      provider: 'github',
+      organization: 'o',
+      repositoryName: 'r',
+      pullRequestId: 46,
+      project: '',
+      botTag: BOT_TAG,
+    } as never;
+    const reviewContext = autoFixContext();
+    let resolveCalls = 0;
+    const provider = {
+      resolvePullRequestReviewThreads: async () => {
+        resolveCalls++;
+        return 1;
+      },
+      postPrComment: async () => true,
+    } as never;
+
+    const resolvedCount = await runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger);
+
+    assert.equal(resolvedCount, 1);
+    assert.equal(resolveCalls, 1);
+    const pending = filterGatePendingThreads((reviewContext as { pendingThreads: PendingPrThread[] }).pendingThreads);
+    assert.deepEqual(pending, []);
+
+    const report = await build({ pendingThreads: pending, resolvedCount });
+    assert.equal(report.counts.openBotTotal, 0);
+    assert.equal(report.counts.openIntroducedImportant, 0);
+    assert.equal(report.counts.resolvedCount, 1);
+    assert.equal(report.verdict, 'clean');
+  });
+
+  it('dry-run auto-fix applies the simulated resolution and returns its count', async () => {
+    const tmpDir = setupAutoFixWorkspace();
+    const config = {
+      repoRoot: tmpDir,
+      runnerRoot: tmpDir,
+      dryRun: true,
+      autoFix: true,
+      provider: 'github',
+      organization: 'o',
+      repositoryName: 'r',
+      pullRequestId: 46,
+      project: '',
+      botTag: BOT_TAG,
+    } as never;
+    const reviewContext = autoFixContext();
+    let resolveCalls = 0;
+    const provider = {
+      resolvePullRequestReviewThreads: async () => {
+        resolveCalls++;
+        return 1;
+      },
+      postPrComment: async () => true,
+    } as never;
+
+    const resolvedCount = await runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger);
+
+    assert.equal(resolvedCount, 1);
+    assert.equal(resolveCalls, 0);
+    assert.equal(fs.readFileSync(path.join(tmpDir, 'file.txt'), 'utf8'), 'linha 1\nlinha 2\nlinha 3');
+    const pending = filterGatePendingThreads((reviewContext as { pendingThreads: PendingPrThread[] }).pendingThreads);
+    assert.deepEqual(pending, []);
+
+    const report = await build({ pendingThreads: pending, resolvedCount });
+    assert.equal(report.counts.openBotTotal, 0);
+    assert.equal(report.counts.openIntroducedImportant, 0);
+    assert.equal(report.counts.resolvedCount, 1);
+    assert.equal(report.verdict, 'clean');
   });
 });
 
