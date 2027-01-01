@@ -358,6 +358,48 @@ describe('round counting rules (AC3, AC4)', () => {
     assert.equal(reopened.ado.pendingThreads[1]!.kind, 'important');
     assert.equal(hasIntroducedOpenIssues([], reopened.gh.pendingThreads), true);
   });
+
+  it('excludes the active round-state control thread from pending findings (CR-003)', async () => {
+    const roundStateBody = buildRoundStateComment(BOT, {
+      currentRound: 4,
+      maxRounds: 3,
+      escalate: true,
+      suppressedCount: 0,
+    });
+    const preExistingBody = `${BOT}\n⚠️ **WARNING:** pre-existing important\n\n${formatFindingMetaMarker({ origin: 'pre-existing', kind: 'important', severity: 'warning' })}`;
+    const adoThread = (id: number, content: string, filePath?: string) => ({
+      id,
+      status: 'active',
+      ...(filePath ? { threadContext: { filePath, rightFileStart: { line: 3 } } } : {}),
+      comments: [{ id: id * 100, parentCommentId: 0, content, commentType: 1 }],
+    });
+
+    // Probe shape: active round-state control thread + one pre-existing marked finding.
+    const context = await getPullRequestReviewContext(
+      {
+        get: async () => ({
+          value: [adoThread(10, preExistingBody, '/src/A.cs'), adoThread(11, roundStateBody)],
+        }),
+      } as never,
+      7,
+      BOT,
+      () => {},
+    );
+    assert.equal(context.pendingThreads.length, 1);
+    assert.equal(context.pendingThreads[0].threadId, '10');
+    assert.equal(context.pendingThreads[0].origin, 'pre-existing');
+    assert.equal(hasIntroducedOpenIssues([], context.pendingThreads), false);
+
+    // Round-state thread alone must not keep the round open either.
+    const controlOnly = await getPullRequestReviewContext(
+      { get: async () => ({ value: [adoThread(11, roundStateBody)] }) } as never,
+      7,
+      BOT,
+      () => {},
+    );
+    assert.equal(controlOnly.pendingThreads.length, 0);
+    assert.equal(hasIntroducedOpenIssues([], controlOnly.pendingThreads), false);
+  });
 });
 
 interface MinorCapResult {

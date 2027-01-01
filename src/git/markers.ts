@@ -41,9 +41,9 @@ const META_SEVERITIES: readonly ReviewSeverity[] = ['critical', 'warning', 'sugg
 
 /**
  * Formats the hidden metadata marker appended to posted finding threads so a
- * later round can recover origin/kind/severity instead of defaulting. Wire
- * format mirrors the codec in `src/ado/review-report.ts` (spec 00009), which
- * the GitHub/ADO readers currently use; formats stay byte-identical.
+ * later round can recover origin/kind/severity instead of defaulting. This is
+ * the single shared codec (spec 00006): `formatCommentForPosting` emits it and
+ * both the ADO and GitHub thread readers parse it.
  */
 export function formatFindingMetaMarker(meta: FindingMetaMarker): string {
   const origin = meta.origin && META_ORIGINS.includes(meta.origin) ? meta.origin : 'introduced';

@@ -2,7 +2,6 @@ import { writeFileSync } from 'node:fs';
 import type { ReviewerConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { formatCommentForPosting } from '../ado/format-thread.js';
-import { formatFindingMetaMarker, parseFindingMetaMarker } from '../ado/review-report.js';
 import { getReviewSummaryFromComment, getThreadDescription } from '../ado/review-context.js';
 import {
   filterValidResolvedItems,
@@ -25,6 +24,7 @@ import { BOT_TAG_PREFIX, extractAgenticBotTagLine, isAgenticReviewerComment, str
 import {
   commentBodyHasResolutionReply,
   OUT_OF_DIFF_FALLBACK_MARKER,
+  parseFindingMetaMarker,
   parseOutOfDiffFallbackLocation,
   RESOLUTION_MARKER,
   REVIEW_SUMMARY_MARKER,
@@ -455,9 +455,9 @@ These issues were reported in a previous round and already resolved/closed. Do *
 
     const failures: string[] = [];
     for (const review of newReviews) {
-      // Use true for isGithub to keep ```suggestion fences intact; append the
-      // hidden acr-meta marker so later rounds recover origin/kind/severity.
-      const body = `${formatCommentForPosting(review, botTag, true)}\n\n${formatFindingMetaMarker(review)}`;
+      // Use true for isGithub to keep ```suggestion fences intact; formatCommentForPosting
+      // is the single emitter of the hidden acr-meta marker (also in the fallback body below).
+      const body = formatCommentForPosting(review, botTag, true);
       const filePath = review.fileName.replace(/^\/+/, '');
 
       try {

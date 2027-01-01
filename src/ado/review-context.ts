@@ -2,15 +2,16 @@ import { AdoClient } from './client.js';
 import { canonicalFilePath, normalizeFilePath, stripHtml } from './utils.js';
 import {
   commentBodyHasResolutionReply,
+  parseFindingMetaMarker,
   RESOLUTION_MARKER,
   REVIEW_SUMMARY_MARKER,
 } from '../git/markers.js';
 import {
+  commentHasRoundStateMarker,
   extractAgenticBotTagLine,
   isAgenticReviewerComment,
   stripAgenticBotTags,
 } from '../bot-tag.js';
-import { parseFindingMetaMarker } from './review-report.js';
 
 import type {
   ActiveThreadInfo,
@@ -63,6 +64,11 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
     }
 
     const rawContent = firstComment.content;
+    // The round-state control thread is runner bookkeeping, not a finding:
+    // never count it as a pending (introduced) thread.
+    if (commentHasRoundStateMarker(rawContent)) {
+      continue;
+    }
     const isBot = isAgenticReviewerComment(rawContent);
     const detectedBotTag = isBot ? extractAgenticBotTagLine(rawContent) : null;
     const summary = getReviewSummaryFromComment(rawContent, botTag);

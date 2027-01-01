@@ -113,47 +113,8 @@ function kindOf(meta: { kind?: string }, severity?: ReviewSeverity): ReportFindi
   return severity === 'suggestion' ? 'minor' : 'important';
 }
 
-/** Metadata carried by the shared `<!-- acr-meta: ... -->` thread marker. */
-export interface FindingMetaMarker {
-  origin?: ReportFindingOrigin;
-  kind?: ReportFindingKind;
-  severity?: ReviewSeverity;
-}
-
-const META_ORIGINS: readonly ReportFindingOrigin[] = ['introduced', 'pre-existing'];
-const META_KINDS: readonly ReportFindingKind[] = ['important', 'minor'];
-
-/**
- * Formats the hidden metadata marker appended to posted finding threads so a
- * later round can recover origin/kind/severity instead of defaulting. Placed
- * here (not `src/git/markers.ts`) because this fix's write fence covers the
- * report module; spec 00006 may relocate the codec.
- */
-export function formatFindingMetaMarker(meta: FindingMetaMarker): string {
-  const origin = meta.origin && META_ORIGINS.includes(meta.origin) ? meta.origin : 'introduced';
-  const kind = kindOf(meta, meta.severity);
-  const severity = meta.severity && SEVERITIES.includes(meta.severity) ? meta.severity : 'warning';
-  return `<!-- acr-meta: origin=${origin} kind=${kind} severity=${severity} -->`;
-}
-
-/** Parses the last (appended, authoritative) `acr-meta` marker; unknown/missing values stay undefined (report defaults apply). */
-export function parseFindingMetaMarker(content: string): FindingMetaMarker | undefined {
-  const matches = Array.from(content.matchAll(/<!--\s*acr-meta:\s*([^>]*?)-->/g));
-  const match = matches.at(-1);
-  if (!match) return undefined;
-  const tokens = new Map(match[1]!.split(/\s+/).filter(Boolean).map((pair) => {
-    const eq = pair.indexOf('=');
-    return eq > 0 ? [pair.slice(0, eq), pair.slice(eq + 1)] as const : [pair, ''] as const;
-  }));
-  const origin = tokens.get('origin');
-  const kind = tokens.get('kind');
-  const severity = tokens.get('severity');
-  return {
-    origin: origin && (META_ORIGINS as readonly string[]).includes(origin) ? (origin as ReportFindingOrigin) : undefined,
-    kind: kind && (META_KINDS as readonly string[]).includes(kind) ? (kind as ReportFindingKind) : undefined,
-    severity: severity && (SEVERITIES as readonly string[]).includes(severity) ? (severity as ReviewSeverity) : undefined,
-  };
-}
+/** The single shared `<!-- acr-meta: ... -->` codec lives in `src/git/markers.ts`; re-exported here for existing report-module consumers. */
+export { formatFindingMetaMarker, parseFindingMetaMarker, type FindingMetaMarker } from '../git/markers.js';
 
 function severityOf(value: string | undefined, fallback: ReviewSeverity): ReviewSeverity {
   return value && (SEVERITIES as readonly string[]).includes(value)
