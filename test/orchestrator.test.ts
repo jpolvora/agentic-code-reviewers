@@ -3,6 +3,11 @@ import { describe, it } from 'node:test';
 import { chunkFilesByCount } from '../src/orchestrator/chunk-diff.js';
 import { mergeReviews, mergeCodeReviewResponses } from '../src/orchestrator/merge-reviews.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
+import { runCodeReviewAgent } from '../src/agent/runner.js';
+import type { PromptContext } from '../src/agent/prompt.js';
+import { loadConfig } from '../src/config.js';
+import { Logger } from '../src/logger.js';
+import type { ExecutionEngine, ReviewerEngineName } from '../src/engine/types.js';
 
 describe('chunkFilesByCount', () => {
   it('returns single chunk when count is 1', () => {
@@ -141,5 +146,115 @@ describe('mergeReviews', () => {
     const merged = mergeReviews([originalCritical, metaCritical, metaNonCritical]);
     assert.equal(merged.length, 1);
     assert.equal(merged[0]!.fileName, '/src/B.cs');
+  });
+});
+
+describe('resolved config.timeoutMs reaches every execution engine', () => {
+  const ENGINE_NAMES: ReviewerEngineName[] = ['cursor-sdk', 'opencode', 'opencode-v2'];
+  const BASE_ARGS = ['--dry-run', '--source-branch', 'refs/heads/feature'];
+  const ISOLATED_ENV_KEYS = [
+    'GITHUB_ACTIONS', 'GITHUB_REPOSITORY', 'GITHUB_REF', 'GITHUB_TOKEN', 'GH_TOKEN',
+    'TF_BUILD', 'SYSTEM_COLLECTIONURI', 'SYSTEM_PULLREQUEST_PULLREQUESTID',
+    'SYSTEM_ACCESSTOKEN', 'AZURE_DEVOPS_EXT_PAT',
+    'AGENTIC_CODE_REVIEWERS_STACK', 'AGENTIC_CODE_REVIEWERS_SCORE_MIN',
+    'AGENTIC_CODE_REVIEWERS_MODEL', 'AGENTIC_CODE_REVIEWERS_VARIANT',
+    'AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES', 'AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL',
+    'AGENTIC_CODE_REVIEWERS_TIMEOUT_MS', 'AGENTIC_CODE_REVIEWERS_MAX_ROUNDS',
+    'AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN',
+  ];
+
+  const promptContext: PromptContext = {
+    workItemContext: '',
+    prDescriptionContext: '',
+    existingReviewContext: '',
+    rulesContext: '',
+    diffSection: { mode: 'empty' as const, content: '', totalBytes: 0, includedFiles: 0, omittedFiles: 0 },
+    diffStats: { fileCount: 1, files: ['src/Foo.cs'] },
+    gitContext: {
+      sourceBranch: 'refs/heads/feature',
+      targetBranch: 'refs/heads/master',
+      diffRange: 'origin/master...origin/feature',
+      includeUncommitted: false,
+    },
+  };
+
+  async function withReviewEnvAsync(
+    env: Record<string, string | undefined>,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    const merged: Record<string, string | undefined> = {};
+    for (const key of ISOLATED_ENV_KEYS) merged[key] = undefined;
+    Object.assign(merged, env);
+    const previous = new Map<string, string | undefined>();
+    for (const [key, value] of Object.entries(merged)) {
+      previous.set(key, process.env[key]);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    try {
+      await action();
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  function capturingEngine(
+    engineName: ReviewerEngineName,
+    seen: Array<number | undefined>,
+  ): ExecutionEngine {
+    return {
+      engineName,
+      validateModel: async (model) => model,
+      run: async (config) => {
+        seen.push((config as unknown as { timeoutMs?: number }).timeoutMs);
+        return {
+          sessionId: 'ses_1',
+          runId: 'run_1',
+          status: 'stop',
+          fullText: '{"reviews":[]}',
+          metrics: {},
+        };
+      },
+    };
+  }
+
+  function silentLogger(): Logger {
+    const logger = new Logger(false);
+    logger.info = () => {};
+    return logger;
+  }
+
+  it('passes the preset-resolved timeoutMs to cursor-sdk, opencode and opencode-v2', async () => {
+    await withReviewEnvAsync({ CURSOR_API_KEY: 'cursor_test' }, async () => {
+      for (const [level, expectedTimeoutMs] of [
+        ['quick', 300_000],
+        ['standard', 600_000],
+        ['deep', 1_200_000],
+      ] as const) {
+        const config = loadConfig([...BASE_ARGS, '--review-level', level]);
+        for (const name of ENGINE_NAMES) {
+          const seen: Array<number | undefined> = [];
+          await runCodeReviewAgent(config, promptContext, capturingEngine(name, seen), silentLogger());
+          assert.deepEqual(seen, [expectedTimeoutMs], `${name} with ${level}`);
+        }
+      }
+    });
+  });
+
+  it('passes an explicit timeout override over the preset to all engines', async () => {
+    await withReviewEnvAsync(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_TIMEOUT_MS: '450000' },
+      async () => {
+        const config = loadConfig([...BASE_ARGS, '--review-level', 'quick']);
+        for (const name of ENGINE_NAMES) {
+          const seen: Array<number | undefined> = [];
+          await runCodeReviewAgent(config, promptContext, capturingEngine(name, seen), silentLogger());
+          assert.deepEqual(seen, [450_000], `${name} with explicit timeout`);
+        }
+      },
+    );
   });
 });
