@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { getCodeReviewPostingPlan, getNewReviewsFromPlan, parseCodeReviewResponse, shouldPostReviewSummary } from '../src/ado/post-comments.js';
-import { getPullRequestReviewContext } from '../src/ado/review-context.js';
+import { getPullRequestReviewContext, hasAutoFixReplyOnlyComment } from '../src/ado/review-context.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
 import { buildBotTag } from '../src/bot-tag.js';
-import { CLEAN_PR_SUMMARY_MESSAGE } from '../src/git/markers.js';
+import { AUTO_FIX_REPLY_ONLY_MARKER, CLEAN_PR_SUMMARY_MESSAGE } from '../src/git/markers.js';
 
 const BOT = buildBotTag('cursor-sdk');
 
@@ -304,6 +304,42 @@ describe('getPullRequestReviewContext', () => {
     );
 
     assert.ok(context.contextForLlm.includes('- Erro com abreviação ex.: HTTP/REST e arquivo config.json.'));
+  });
+});
+
+describe('hasAutoFixReplyOnlyComment', () => {
+  const root = { content: `${BOT}\n⚠️ **WARNING:** objective problem.` };
+  const botReply = { content: `${BOT}\n\n${AUTO_FIX_REPLY_ONLY_MARKER}\n\nDesign-level request.` };
+
+  it('is false when only the root comment quotes the reply-only marker', () => {
+    const comments = [
+      { content: `${BOT}\n⚠️ **WARNING:** analysis mentions ${AUTO_FIX_REPLY_ONLY_MARKER} as an example.` },
+    ];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('is true for a genuine bot reply-only reply with no newer human comment', () => {
+    assert.equal(hasAutoFixReplyOnlyComment([root, botReply], BOT), true);
+  });
+
+  it('is false when a newer human comment quotes the bot tag in its text', () => {
+    const comments = [root, botReply, { content: `Regarding ${BOT}, please apply the fix now.` }];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('is false when a newer plain human comment follows the bot reply', () => {
+    const comments = [root, botReply, { content: 'Please apply the guard now.' }];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('ignores a deleted bot reply-only reply', () => {
+    const comments = [root, { ...botReply, isDeleted: true }];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), false);
+  });
+
+  it('stays true when the only newer human comment is deleted', () => {
+    const comments = [root, botReply, { content: 'Please apply the guard now.', isDeleted: true }];
+    assert.equal(hasAutoFixReplyOnlyComment(comments, BOT), true);
   });
 });
 

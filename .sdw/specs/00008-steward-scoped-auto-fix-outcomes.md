@@ -23,7 +23,7 @@ Tracker: [GitHub issue #45](https://github.com/jpolvora/agentic-code-reviewers/i
 
 ### Design Intent
 
-Claude Steward's transferable lesson (issue #35) is scoping discipline rather than its hosted watch loop: act only when the cause sits inside PR-touched files, reply instead of pushing for large/design requests, and make outcomes legible. Check-fixing and base-merging would change this runner's trust profile and stay rejected. Code inspection of `src/orchestrator/autofix-runner.ts` and `src/index.ts` surfaced three required adjustments: (1) `runAutoFixFlow` receives `diffStats.allChangedFiles` from `src/index.ts` to perform deterministic `cause-outside-diff` pre-filtering; (2) when a run has zero `fixed` threads and one or more `reply-only` threads, `autofix-runner.ts` posts replies and the summary directly instead of returning early (while mixed runs still gate replies behind commit, build, resolve, and push); and (3) because `reply-only` threads stay open, replies carry a hidden `<!-- auto-fix-reply-only -->` marker parsed into `ActiveThreadInfo` on both providers so subsequent runs skip already-replied threads (`already-replied`) unless a newer non-bot comment arrived.
+Claude Steward's transferable lesson (issue #35) is scoping discipline rather than its hosted watch loop: act only when the cause sits inside PR-touched files, reply instead of pushing for large/design requests, and make outcomes legible. Check-fixing and base-merging would change this runner's trust profile and stay rejected. Code inspection of `src/orchestrator/autofix-runner.ts` and `src/index.ts` surfaced three required adjustments: (1) `runAutoFixFlow` receives `diffStats.allChangedFiles` from `src/index.ts` to perform deterministic `cause-outside-diff` pre-filtering; (2) when a run has zero `fixed` threads and one or more `reply-only` threads, `autofix-runner.ts` posts replies and the summary directly instead of returning early (while mixed runs still gate replies behind commit, build, push, and resolve); and (3) because `reply-only` threads stay open, replies carry a hidden `<!-- auto-fix-reply-only -->` marker parsed into `ActiveThreadInfo` on both providers so subsequent runs skip already-replied threads (`already-replied`) unless a newer non-bot comment arrived.
 
 ## Implementation Plan
 
@@ -38,7 +38,7 @@ Claude Steward's transferable lesson (issue #35) is scoping discipline rather th
 2. Add a hidden marker `AUTO_FIX_REPLY_ONLY_MARKER` (`<!-- auto-fix-reply-only -->`) in `src/git/markers.ts` and track `hasAutoFixReplyOnly` (false when a newer non-bot comment follows the bot reply) on `ActiveThreadInfo` across `src/ado/review-context.ts` and `src/provider/github.ts`. Pass `diffStats.allChangedFiles` from `src/index.ts` into `runAutoFixFlow` (`src/orchestrator/autofix-runner.ts`) and deterministically pre-filter threads before any engine call: `pre-existing` or `minor` (from spec 00006 markers), files outside `allChangedFiles` (`cause-outside-diff`), and open `hasAutoFixReplyOnly` threads (`already-replied`) become `skipped` outcomes with zero engine invocations.
    Done when: tests prove zero engine calls for pre-filtered threads (including already-replied threads), re-evaluation when a human replies after a bot reply-only comment, and normal fixing for introduced important threads inside the diff.
 3. Add `replyToThread(botTag, thread, replyBody, log)` to `PlatformProvider` (`src/provider/types.ts`) implemented in `src/provider/github.ts` and `src/provider/azuredevops.ts` (embedding `AUTO_FIX_REPLY_ONLY_MARKER` without resolving the thread). In `runAutoFixFlow`:
-   - When ≥1 thread is `fixed`: keep commit → build gate → resolve fixed threads → push, and post `reply-only` replies only after push succeeds (a build or push failure posts zero replies).
+   - When ≥1 thread is `fixed`: keep commit → build gate → push → resolve fixed threads, and post `reply-only` replies only after push succeeds (a build or push failure posts zero replies).
    - When 0 threads are `fixed` and ≥1 thread is `reply-only`: skip git commit, build, resolution, and push; post `reply-only` replies and the auto-fix summary directly.
    Done when: provider and runner tests cover mixed-run ordering (zero replies on build failure), reply-only-without-fixes posting, and reply failure warning without failing a completed push.
 4. Update `buildAutoFixSummary` to render separate **Fixed**, **Replied**, and **Skipped** sections with reason codes, and add an explicit unattended-mode trust warning and blocked-actions list (auto-fix never merges, approves, enables auto-merge, or force-pushes; issue #35 caution) to `docs/auto-fix.md` and `README.md`.
@@ -61,7 +61,7 @@ Exact files and symbols: `src/index.ts` `main`, `src/orchestrator/autofix-runner
 
 - Producers: deterministic pre-filters and per-file subagents both produce typed thread outcomes; `runAutoFixFlow` is the single aggregation point (AC1, AC2, AC3).
 - Consumers: providers receive reply-only comments exclusively through `replyToThread`; thread resolution continues flowing through `resolvePullRequestReviewThreads` (AC4, AC5).
-- Ordering keys: on mixed runs, replies post strictly after commit, build, resolution, and push succeed so failed builds leave zero misleading PR claims (AC6); on reply-only runs, no git mutation occurs (AC7).
+- Ordering keys: on mixed runs, replies post strictly after commit, build, push, and resolution succeed so failed builds leave zero misleading PR claims (AC6); on reply-only runs, no git mutation occurs (AC7).
 - Legacy data: threads posted before spec 00006 lack origin/kind markers and parse as `introduced`/`important`, keeping existing fix eligibility (AC2).
 - Multi-attempt sequences: a `reply-only` thread stays open and carries `AUTO_FIX_REPLY_ONLY_MARKER`; subsequent runs skip it as `already-replied` with zero engine calls unless a newer non-bot comment appears after the bot reply (AC2, AC4, AC5).
 - Mixed files apply replacements strictly for `fixed` threads, with existing line-modified verification gating thread resolution (AC4, AC5).
@@ -90,7 +90,7 @@ Exact files and symbols: `src/index.ts` `main`, `src/orchestrator/autofix-runner
 
 | Readiness Item | Requirement | Verification Method |
 |----------------|-------------|---------------------|
-| Cooperative gate and early-return path verified | Commit, build, resolve, push ordering and `resolvedItems.length === 0` exit inspected | Inspection of `src/orchestrator/autofix-runner.ts` |
+| Cooperative gate and early-return path verified | Commit, build, push, resolve ordering and `resolvedItems.length === 0` exit inspected | Inspection of `src/orchestrator/autofix-runner.ts` |
 | Diff file list availability verified | `diffStats.allChangedFiles` already computed before `config.autoFix` branch | Inspection of `src/index.ts` |
 | Classification dependency clear | Spec 00006 markers supply `origin`/`kind` on `ActiveThreadInfo` across both providers | Spec 00006 acceptance criteria |
 

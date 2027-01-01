@@ -121,7 +121,7 @@ Covered in [`flow-analysis.md`](flow-analysis.md) § Round convergence and [`faq
 
 ## 9. Auto-fix (self-healing loop)
 
-The default review flow is read-only. The opt-in `--auto-fix` mode (or the GitHub [`auto-fix.yml`](../.github/workflows/auto-fix.yml) workflow) reads active bot threads, applies surgical fixes per file via sub-agents, commits locally, runs a build gate, resolves the modified threads, and pushes — re-triggering code review.
+The default review flow is read-only. The opt-in `--auto-fix` mode (or the GitHub [`auto-fix.yml`](../.github/workflows/auto-fix.yml) workflow) reads active bot threads, applies surgical fixes per file via sub-agents, commits locally, runs a build gate, pushes, and resolves the modified threads — re-triggering code review.
 
 Protections: build gate before push, partial thread resolution (only threads whose line changed), per-PR concurrency, `MAX_ROUNDS` escalation, explicit failure if all configured engines fail. Requires PAT (`AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN`) to re-trigger workflows.
 

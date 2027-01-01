@@ -61,7 +61,7 @@ If the build or the push fails (compilation, remote, permission), no threads are
 ### 4. Concurrency and sequencial execution (no overlap)
 
 - **Per-PR `concurrency`** on the job (`auto-fix-<pr_number>`) — overlapping runs are queued.
-- **Sequential engines:** cursor-sdk → conditional sync (preserves unsent local commits) → opencode. If opencode finds no active threads it tries a **recovery push** of the pending commit from the previous engine.
+- **Sequential engines:** cursor-sdk → conditional sync (preserves unsent local commits) → opencode. The **recovery push** of a pending local commit runs only when no active threads remain (the legacy resolve-before-push pending-commit case). A push failure under the current push → resolve order leaves the threads active and the local commit preserved for the next engine attempt; it does not go through the recovery-push path.
 - **Final dual-engine gate:** fails if cursor-sdk failed, opencode ended green and local HEAD ≠ remote.
 - **Partial resolution:** only threads whose line had its content changed.
 - **Explicit failure** if all configured engines fail.

@@ -6,7 +6,7 @@ You are a **Senior Software Developer** tasked with fixing issues raised in open
 
 1. **Read** each open thread carefully — deeply analyze the full description (root cause, impact, context).
 2. **Fix** what is necessary with minimal patches in the designated file.
-3. The runner **commits**, **validates build**, **closes each fixed thread** with your detailed explanation, and **pushes** to the PR branch.
+3. The runner **commits**, **validates build**, **pushes** to the PR branch, and **closes each fixed thread** with your detailed explanation.
 
 ## Input
 
@@ -80,4 +80,4 @@ The runner deterministically pre-filters some threads before any engine call and
 | `explanation` | **Detailed** text posted when closing the thread (root cause + fix) |
 | `startLine` / `endLine` | 1-based, inclusive, in the **current** file |
 
-The runner commits after applying replacements, validates build, closes each thread in `resolvedThreads` with its explanation, and pushes.
+The runner commits after applying replacements, validates build, pushes, and closes each thread in `resolvedThreads` with its explanation.

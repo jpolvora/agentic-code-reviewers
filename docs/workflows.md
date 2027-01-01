@@ -483,7 +483,7 @@ flowchart LR
     AFX --> AF1[--auto-fix cursor-sdk]
     AF1 --> SYNC[git fetch + reset]
     SYNC --> AF2[--auto-fix opencode]
-    AF2 --> PUSH[commit + build + resolve + push]
+    AF2 --> PUSH[commit + build + push + resolve]
     PUSH -->|re-triggers| CR
 ```
 
@@ -492,7 +492,7 @@ flowchart LR
 1. Reviewer posts threads.
 2. `workflow_run` triggers the auto-fix job.
 3. Sub-agents per file apply surgical replacements (`skills/AUTO_FIX.md`).
-4. Local commit (`fix(#N): auto-fix issues from review threads [threadId, ...]`) → build gate (`AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND`; defaults to `npm test` if `scripts.test` exists, else `npm run build`) → resolve modified threads → push → **post detailed summary comment** (changed files, resolved threads with links, `<!-- auto-fix-summary -->` marker).
+4. Local commit (`fix(#N): auto-fix issues from review threads [threadId, ...]`) → build gate (`AGENTIC_CODE_REVIEWERS_AUTO_FIX_BUILD_COMMAND`; defaults to `npm test` if `scripts.test` exists, else `npm run build`) → push → resolve modified threads → **post detailed summary comment** (changed files, resolved threads with links, `<!-- auto-fix-summary -->` marker).
 5. The push re-triggers `code-review.yml` (requires PAT; `github.token` won't re-trigger `pull_request` workflows). If the thread was fixed the reviewer marks it resolved.
 
 **Protections:** build-before-push, partial resolution (only threads whose anchor line content changed), `MAX_ROUNDS` escalation, per-PR concurrency, no-op on clean working tree, explicit failure if all configured engines fail.

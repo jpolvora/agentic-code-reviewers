@@ -825,6 +825,36 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
     }
   });
 
+  it('auto-fix docs and prompts describe the push-before-resolve cooperative gate', () => {
+    const expectations: Array<[string, string[]]> = [
+      ['skills/AUTO_FIX.md', ['pushes** to the PR branch, and **closes each fixed thread**']],
+      ['src/git/autofix-commit.ts', ['push antes da resolução']],
+      ['docs/workflows.md', ['commit + build + push + resolve', 'push → resolve modified threads']],
+      ['docs/index.md', ['pushes, and resolves the modified threads']],
+      ['README.md', ['push na branch da PR, resolução de threads']],
+      ['SPEC.md', ['realizar o push do commit para o repositório remoto e resolver as threads']],
+      ['.sdw/specs/00008-steward-scoped-auto-fix-outcomes.md', ['commit → build gate → push → resolve fixed threads']],
+      ['.github/workflows/auto-fix.yml', ['build, push ou resolução incompleta']],
+      ['docs/auto-fix.md', ['current push → resolve order leaves the threads active']],
+    ];
+    for (const [relativePath, fragments] of expectations) {
+      const content = fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
+      for (const fragment of fragments) {
+        assert.ok(content.includes(fragment), `${relativePath} must describe push-before-resolve: ${fragment}`);
+      }
+    }
+    const stale = [
+      ['skills/AUTO_FIX.md', 'with your detailed explanation, and **pushes**'],
+      ['docs/workflows.md', 'commit + build + resolve + push'],
+      ['docs/workflows.md', 'resolve modified threads → push'],
+      ['.sdw/specs/00008-steward-scoped-auto-fix-outcomes.md', 'resolve fixed threads → push'],
+    ] as const;
+    for (const [relativePath, fragment] of stale) {
+      const content = fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
+      assert.ok(!content.includes(fragment), `${relativePath} must not keep stale order: ${fragment}`);
+    }
+  });
+
   it('records one outcome and reason code for every active thread evaluated', async () => {
     const root = setup();
     const config = configFor(root);
@@ -998,6 +1028,108 @@ describe('auto-fix thread outcomes (spec 00008 AC1-AC3)', () => {
                   commentType: 1,
                 },
                 { id: 102, parentCommentId: 100, content: 'Please apply the guard now.', commentType: 1 },
+              ],
+            },
+          ],
+        },
+        pendingThreads: [],
+      } as any,
+      providerMock(),
+      engine,
+      dummyLogger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 1);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'line 1 fixed\nline 2\nline 3');
+    assertOutcome(result, '1', 'fixed');
+  });
+
+  it('does not skip a thread whose root comment only quotes the reply-only marker (fallback detection)', async () => {
+    const root = setup();
+    const file = path.join(root, 'file.txt');
+    const botTag = 'Agentic Code Reviewer test';
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+          resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        // No hasAutoFixReplyOnly flag: the runner fallback derives it from comments.
+        fileReviewThreads: [thread()],
+        allThreads: {
+          value: [
+            {
+              id: 1,
+              status: 'active',
+              threadContext: { filePath: '/file.txt', rightFileStart: { line: 1 } },
+              comments: [
+                {
+                  id: 100,
+                  parentCommentId: 0,
+                  content: `${botTag}\nMissing null guard — this finding mentions ${REPLY_ONLY_MARKER} as an example.`,
+                  commentType: 1,
+                },
+              ],
+            },
+          ],
+        },
+        pendingThreads: [],
+      } as any,
+      providerMock(),
+      engine,
+      dummyLogger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(engine.run.mock.callCount(), 1);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'line 1 fixed\nline 2\nline 3');
+    assertOutcome(result, '1', 'fixed');
+  });
+
+  it('re-evaluates via fallback when a newer human comment quoting the bot tag follows the bot reply', async () => {
+    const root = setup();
+    const file = path.join(root, 'file.txt');
+    const botTag = 'Agentic Code Reviewer test';
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [{ startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' }],
+          resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [thread()],
+        allThreads: {
+          value: [
+            {
+              id: 1,
+              status: 'active',
+              threadContext: { filePath: '/file.txt', rightFileStart: { line: 1 } },
+              comments: [
+                { id: 100, parentCommentId: 0, content: 'Missing null guard', commentType: 1 },
+                {
+                  id: 101,
+                  parentCommentId: 100,
+                  content: `${botTag}\n\n${REPLY_ONLY_MARKER}\n\nDesign-level request.`,
+                  commentType: 1,
+                },
+                {
+                  id: 102,
+                  parentCommentId: 100,
+                  content: `Regarding ${botTag}, please apply the guard now.`,
+                  commentType: 1,
+                },
               ],
             },
           ],
@@ -1259,6 +1391,97 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
     );
     assert.equal(result.outcomes.find((o) => o.threadId === '1')?.outcome, 'fixed');
     assert.equal(result.outcomes.find((o) => o.threadId === '2')?.outcome, 'reply-only');
+  });
+
+  it('discards a mixed-file change whose replacements touch a reply-only thread line in the same file', async () => {
+    const { root } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock([]);
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [
+            { startLine: 1, endLine: 1, replacementContent: 'line 1 MUTATED' },
+            { startLine: 3, endLine: 3, replacementContent: 'line 3 fixed' },
+          ],
+          resolvedThreads: [{ threadId: '2', explanation: 'Fixed the line 3 issue.' }],
+          outcomes: [
+            { threadId: '1', outcome: 'reply-only', reasonCode: 'design-level', replyBody: draftedReply },
+          ],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [
+          thread({
+            threadId: '1',
+            filePath: '/file.txt',
+            lineNumber: 1,
+            summary: 'Redesign the API',
+            description: 'Redesign the public API before applying a local fix.',
+          }),
+          thread({ threadId: '2', filePath: '/file.txt', lineNumber: 3 }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(fs.readFileSync(path.join(root, 'file.txt'), 'utf8'), 'line 1\nline 2\nline 3');
+    assert.equal(provider.replyToThread.mock.callCount(), 0, 'touched reply-only claim must not be recorded or posted');
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.equal(provider.postPrComment.mock.callCount(), 0);
+    assert.equal(result.resolvedCount, 0);
+    assert.equal(result.outcomes.find((o) => o.threadId === '1')?.outcome, 'skipped');
+    assert.equal(result.outcomes.find((o) => o.threadId === '1')?.reasonCode, 'unsafe-fix');
+    assert.equal(result.outcomes.find((o) => o.threadId === '2')?.outcome, 'skipped');
+    assert.ok(warnings.some((msg) => msg.includes('non-fixed')), 'discard must be logged');
+  });
+
+  it('discards a change touching a pre-filtered thread line in the same file while keeping its pre-filter outcome', async () => {
+    const { root } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const provider = providerMock([]);
+    const engine = {
+      run: mock.fn(async () => ({
+        fullText: jsonResponse({
+          replacements: [
+            { startLine: 1, endLine: 1, replacementContent: 'line 1 fixed' },
+            { startLine: 3, endLine: 3, replacementContent: 'line 3 MUTATED' },
+          ],
+          resolvedThreads: [{ threadId: '1', explanation: 'Added the missing null guard.' }],
+          outcomes: [],
+        }),
+      })),
+    } as any;
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      {
+        fileReviewThreads: [
+          thread({ threadId: '1', filePath: '/file.txt', lineNumber: 1 }),
+          thread({ threadId: '2', filePath: '/file.txt', lineNumber: 3, origin: 'pre-existing', kind: 'important' }),
+        ],
+        allThreads: { value: [] },
+        pendingThreads: [],
+      } as any,
+      provider,
+      engine,
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(fs.readFileSync(path.join(root, 'file.txt'), 'utf8'), 'line 1\nline 2\nline 3');
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.equal(result.outcomes.find((o) => o.threadId === '2')?.outcome, 'skipped');
+    assert.equal(result.outcomes.find((o) => o.threadId === '2')?.reasonCode, 'pre-existing');
+    assert.equal(result.outcomes.find((o) => o.threadId === '1')?.outcome, 'skipped');
+    assert.equal(result.outcomes.find((o) => o.threadId === '1')?.reasonCode, 'unsafe-fix');
   });
 
   it('posts the tagged drafted reply without modifying files or resolving the thread in a reply-only run', async () => {

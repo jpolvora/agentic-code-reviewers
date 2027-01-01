@@ -12,6 +12,7 @@ import { runAutoFixBuild } from '../git/autofix-build.js';
 import { simulateThreadResolution } from '../ado/post-comments.js';
 import { AUTO_FIX_REPLY_ONLY_MARKER, AUTO_FIX_SUMMARY_MARKER } from '../git/markers.js';
 import { isAgenticReviewerComment, stripAgenticBotTags } from '../bot-tag.js';
+import { hasAutoFixReplyOnlyComment } from '../ado/review-context.js';
 
 export interface Replacement {
   startLine: number;
@@ -196,21 +197,9 @@ function threadHasAutoFixReplyOnly(
       : threads.filter(
           (t) => normalizeRepoPath(t.threadContext?.filePath ?? '') === normalizeRepoPath(thread.filePath),
         );
-  const isBotComment = (content: string): boolean =>
-    isAgenticReviewerComment(content) || Boolean(botTag && content.includes(botTag));
-  return candidates.some((candidate) => {
-    const comments = candidate.comments ?? [];
-    let markerIndex = -1;
-    comments.forEach((comment, index) => {
-      if (comment.content?.includes(AUTO_FIX_REPLY_ONLY_MARKER) && isBotComment(comment.content)) {
-        markerIndex = index;
-      }
-    });
-    if (markerIndex < 0) return false;
-    return !comments
-      .slice(markerIndex + 1)
-      .some((comment) => !comment.isDeleted && Boolean(comment.content) && !isBotComment(comment.content));
-  });
+  return candidates.some((candidate) =>
+    hasAutoFixReplyOnlyComment(candidate.comments ?? [], botTag ?? ''),
+  );
 }
 
 /**
@@ -799,6 +788,29 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
         }
         return true;
       });
+
+      // Mixed-file guard (spec 00008 AC4/INV1): replacements may only touch
+      // verified fixed threads. Any other thread anchored in this file —
+      // reply-only, agent-skipped, pre-filtered, or with no outcome — whose
+      // line changed discards the whole file change.
+      const verifiedThreadIds = new Set(verifiedResolvedItems.map((item) => String(item.threadId)));
+      const touchedNonFixed = activeThreads.filter(
+        (t) =>
+          normalizeRepoPath(t.filePath) === normalizeRepoPath(filePath) &&
+          !verifiedThreadIds.has(String(t.threadId)) &&
+          isThreadLineModified(fileContent, updatedContent, t.lineNumber, parsed.replacements),
+      );
+      if (touchedNonFixed.length > 0) {
+        logger.warn(
+          `Replacements touch non-fixed thread(s) ${touchedNonFixed.map((t) => t.threadId).join(', ')} in ${filePath} — change discarded.`,
+        );
+        for (const t of touchedNonFixed) {
+          if (threads.some((eligible) => String(eligible.threadId) === String(t.threadId))) {
+            outcomeByThreadId.delete(String(t.threadId));
+          }
+        }
+        continue;
+      }
 
       if (verifiedResolvedItems.length === 0) {
         logger.warn(

@@ -48,16 +48,15 @@ export function getThreadDescription(content: string, botTag: string): string {
  */
 export function hasAutoFixReplyOnlyComment(
   comments: ReadonlyArray<{ content: string; isDeleted?: boolean }>,
-  botTag: string,
+  _botTag: string,
 ): boolean {
-  const isBotComment = (content: string): boolean =>
-    isAgenticReviewerComment(content) || (Boolean(botTag) && content.includes(botTag));
   let markerIndex = -1;
   comments.forEach((comment, index) => {
     if (
+      index > 0 &&
       !comment.isDeleted &&
       comment.content?.includes(AUTO_FIX_REPLY_ONLY_MARKER) &&
-      isBotComment(comment.content)
+      isAgenticReviewerComment(comment.content)
     ) {
       markerIndex = index;
     }
@@ -65,7 +64,10 @@ export function hasAutoFixReplyOnlyComment(
   if (markerIndex < 0) return false;
   return !comments
     .slice(markerIndex + 1)
-    .some((comment) => !comment.isDeleted && Boolean(comment.content) && !isBotComment(comment.content));
+    .some(
+      (comment) =>
+        !comment.isDeleted && Boolean(comment.content) && !isAgenticReviewerComment(comment.content),
+    );
 }
 
 function getFirstVisibleComment(thread: AdoThread) {

@@ -80,7 +80,7 @@ Este documento descreve a engenharia reversa do produto em alto nível, detalhan
 - Deve validar se as substituições geradas são estruturalmente válidas (intervalos de linha corretos, sem sobreposições).
 - Deve verificar deterministicamente se a correção gerada altera de fato a linha apontada pela thread original.
 - Deve realizar o commit das alterações localmente e executar um passo de validação/build local para garantir que o código compila. Deve abortar a operação se o build falhar.
-- Após sucesso no build, deve resolver as threads correspondentes na plataforma e realizar o push do commit para o repositório remoto.
+- Após sucesso no build, deve realizar o push do commit para o repositório remoto e resolver as threads correspondentes na plataforma.
 
 ## 10. Avaliação do Portão de Qualidade (Pipeline Gate)
 **Especificação:** O sistema deve determinar o estado final de sucesso ou falha da execução para integração com sistemas de Integração Contínua (CI/CD).
