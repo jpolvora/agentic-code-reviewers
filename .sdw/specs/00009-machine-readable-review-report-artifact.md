@@ -6,89 +6,102 @@ source: local
 type: feature
 status: draft
 specDate: 2027-01-01
-priority: low
+priority: high
 ---
 
 # Machine-readable review report artifact
 
-Goal: emit a structured `review-report.json` describing a run so consumers can gate merges on semantics, not thread counts.
-Why: thread counts cannot express policies like "no introduced important findings" or "human approval required for workflow paths" — Claude Approvals' consumer-side value without importing its policy engine.
-User-visible change: an opt-in report file with versioned schema, plus a documented consumer gating example in observe-first style.
-Scope: report construction from existing run state, optional path configuration, deterministic serialisation, and exporters' docs examples.
-Out of scope: approval seats or policy evaluation inside the runner, changing runner exit codes, and embedding finding text in the report.
-Human-owned decisions: whether a default path should exist or stay strictly opt-in.
+Goal: emit a versioned, metadata-only `review-report.json` describing both current-run findings and all still-open bot threads so external CI consumers can gate merges semantically without brittle GraphQL scripts.
+Why: external consumers like `jpolvora/spec-driven-workflow` currently run custom GraphQL queries counting all unresolved threads — which cannot express policies like "block on introduced important findings, allow pre-existing/minor" and would break across multi-round PRs if a report only listed current-run findings.
+User-visible change: opt-in `--report-path` / `AGENTIC_CODE_REVIEWERS_REPORT_PATH` emitting a diff-stable, metadata-only `review-report.json`, plus documented observe-first and `jq`-gate consumer patterns.
+Scope: report builder from post-posting run state (`newFindings` + `openBotThreads` + aggregate `counts`), CLI/env path configuration, atomic write with parent-dir creation, fail-open error handling, and consumer gating docs.
+Out of scope: approval seats or policy evaluation inside the runner, changing runner exit codes, and free-text prose inside the JSON payload.
+Human-owned decisions: whether report output stays strictly opt-in and the exact verdict vocabulary.
 
 ### Design Intent
 
-Claude Approvals lives in the consumer/GitHub layer (issue #35): the reviewer emits structured facts, the consumer decides what blocks. This spec adopts exactly that split for a runner that must stay provider-agnostic and never block builds itself — exit codes remain `0` on completed runs regardless of report content. The report carries metadata only (no comment or analysis text), so it is safe to upload as a CI artefact and safe to gate on with simple tools such as `jq` in a consumer workflow. Consumers adopt observe-first: publish the report and log the would-be decision for a few weeks, then make it a required check.
+Claude Approvals lives in the consumer/GitHub layer (issue #35): the reviewer emits structured facts and the consumer decides what blocks. Elevating this spec to `high` priority directly serves external consumers like `spec-driven-workflow` and pairs with spec 00006 (`origin`/`kind`) and spec 00010 (`review-remote.yml`). Crucially, schema v1 separates `newFindings` (posted in this run) from `openBotThreads` (all bot threads still open on the PR after posting/resolution, carrying `origin`/`kind`/`severity` parsed from thread markers) alongside precomputed `counts` (including `openIntroducedImportant`). Without `openBotThreads`, a Round 2 run with zero new findings and one still-open Round 1 bug would falsely pass a consumer `jq` gate. The report carries metadata only (zero comment, analysis, or suggestedFix prose), keeping CI artifact uploads safe, and runner exit codes remain unchanged (`0` on completed runs).
 
 ## Implementation Plan
 
 ### Steps
 
-1. Add `src/ado/review-report.ts` with `buildReviewReport(...)` producing schema v1 (metadata only, not finding text): `schemaVersion`, engine/provider/bot tag, review level and policy hash when present (specs 00005/00007), funnel counts when present (spec 00004), findings reduced to file/line/severity/score/origin/kind/action, round and escalation state, token/wall-time metrics, and a `clean | issues` verdict.
-   Done when: unit tests assert the exact key set, finding sort order (file, then line), and absence of free-text fields.
-2. Add `AGENTIC_CODE_REVIEWERS_REPORT_PATH` plumbing in `src/env.ts` and `src/config.ts` (empty = disabled, the default) and write the metadata-only report (not finding text) in `src/index.ts` after gate evaluation, including dry-run runs marked accordingly.
-   Done when: tests cover disabled-by-default, explicit-path writing, and unwritable-path warnings that never fail the run.
-3. Document the schema and two consumer patterns (observe-only logging, then `jq`-based gate) in `README.md` and `docs/workflows.md`, calling out that blocking is a consumer workflow decision.
-   Done when: docs examples validate against the emitted schema keys.
+1. Add `src/ado/review-report.ts` with `buildReviewReport(...)` producing schema v1 (`schemaVersion: 1`, metadata only — zero comment/analysis/fix text):
+   - Run identity: `schemaVersion`, `generatedAt`, `dryRun`, `provider`, `engine`, `model`, `variant`, `botTag`, `pullRequestId`, `reviewLevel` (spec 00007), `policyHash` & `policyRef` (spec 00005).
+   - `funnel` (when available, spec 00004).
+   - `newFindings`: array of `{ file, line, severity, score, origin, kind, action }` sorted by `file` ascending then `line` ascending.
+   - `openBotThreads`: array of `{ threadId, file, line, severity, origin, kind, status }` for all still-open runner threads after posting/resolution (sorted by `file`, `line`, `threadId`), populated from `PendingPrThread` markers (defaulting legacy markerless threads to `introduced`/`important`).
+   - `counts`: `{ newTotal, newByOrigin, newByKind, newBySeverity, openBotTotal, openByOrigin, openByKind, openIntroducedImportant, resolvedCount, suppressedMinorCount }`.
+   - `round`: `{ current, max, escalated, suppressedCount }`.
+   - `metrics`: `{ ...normalizedTokens, elapsedMs }`.
+   - `verdict`: `'clean' | 'issues'` (`clean` when `counts.openBotTotal === 0` and `counts.newTotal === 0`, else `issues`).
+   Done when: unit tests in `test/review-report.test.ts` assert exact schema keys, deterministic sorting, multi-round `openBotThreads` accuracy (Round 2 with 0 new findings and 1 open Round 1 thread yields `openIntroducedImportant: 1` and `verdict: 'issues'`), and complete absence of free-text fields.
+2. Add `--report-path <file>` CLI flag and `AGENTIC_CODE_REVIEWERS_REPORT_PATH` env var (CLI > env > default `""` disabled) in `src/env.ts` and `src/config.ts`. In `src/index.ts`, write the report after gate evaluation by creating parent directories (`mkdirSync(..., { recursive: true })`) and writing atomically (temp file + rename), including dry-run runs marked `dryRun: true`. If writing fails, log a warning and leave the run outcome and exit code unchanged.
+   Done when: tests cover disabled-by-default (zero files created), CLI-over-env precedence, nested directory creation, dry-run report writing, and unwritable-path fail-open warning with exit `0`.
+3. Document schema v1 and two consumer CI patterns (observe-first artifact upload, then `jq`-based gate checking `.counts.openIntroducedImportant == 0` instead of raw GraphQL thread queries) in `README.md`, `AGENTS.md`, `.env.example`, and `docs/workflows.md`, reiterating that blocking is a consumer workflow decision.
+   Done when: doc examples match the emitted schema v1 keys verified in `test/review-report.test.ts`.
 
-Exact files and symbols: new `src/ado/review-report.ts` `buildReviewReport`, `src/index.ts` `main` gate section, `src/ado/gate.ts` `GateEvaluation`, `src/ado/round-state.ts` escalation state, `src/config.ts` `ReviewerConfig`, `src/env.ts` `env`.
+Exact files and symbols: new `src/ado/review-report.ts` `buildReviewReport` / `writeReviewReport`, `src/index.ts` `main`, `src/ado/gate.ts` `GateEvaluation`, `src/ado/round-state.ts`, `src/config.ts` `ReviewerConfig` / `loadConfig` / `parseArgs`, `src/env.ts` `ENV` / `env`, new `test/review-report.test.ts`.
 
 ## Acceptance Criteria
 
-- AC1: When a report path is configured, the system shall write a versioned machine-readable report describing the completed run.
-- AC2: The report shall classify findings by severity, origin, and kind without embedding comment or analysis text.
-- AC3: The report shall record escalation state and round counts alongside finding metadata.
-- AC4: If writing the report fails, then the system shall warn and leave the run outcome and exit code unchanged.
-- AC5: When no report path is configured, the system shall emit no report file and change no existing behaviour.
+- AC1: When `--report-path` or `AGENTIC_CODE_REVIEWERS_REPORT_PATH` is configured, the system shall write a schema-versioned (`schemaVersion: 1`) machine-readable JSON report describing the completed run.
+- AC2: The report shall separate current-run `newFindings` from post-run `openBotThreads` and provide aggregate `counts` by origin, kind, and severity without embedding comment, analysis, or suggestedFix text.
+- AC3: The report shall record round state, escalation state, review metadata (engine, model, level, policy hash, funnel when available), token metrics, and wall time.
+- AC4: If writing the report fails, then the system shall log a warning and leave the run outcome and exit code unchanged.
+- AC5: When no report path is configured, the system shall write no report file and preserve existing behaviour.
+- AC6: When `--report-path` is passed on the CLI alongside `AGENTIC_CODE_REVIEWERS_REPORT_PATH`, the CLI flag shall take precedence.
 
 ## Invariants & Edge Cases
 
-- Producers: `buildReviewReport` is the sole producer, fed by gate evaluation and round state after posting decisions are final (AC1).
-- Consumers: consumer CI jobs read the file; the runner itself never reads it back, so schema changes cannot feed back into review behaviour (AC1).
-- Ordering keys: findings sort by file then line and object keys are emitted in declared schema order for diff-stable artefacts (AC2).
-- Legacy data: runs predating origin/kind fields report the parser-derived defaults from spec 00006 (AC2).
-- Multi-attempt sequences: repeated runs overwrite the same path atomically enough for CI artefact upload; partial writes warn per AC4.
-- Reports contain no secrets, comment bodies, or analysis text by construction, keeping artefact retention safe (AC2).
+- Producers: `buildReviewReport` is the sole producer, fed by post-posting gate state, refreshed `openBotThreads`, funnel, and round state (AC1, AC2, AC3).
+- Consumers: external CI workflows (including spec 00010 `review-remote.yml`) read the file; the runner itself never reads it back, so report changes cannot alter review behaviour (AC1).
+- Ordering keys: `newFindings` sort by `(file, line)` and `openBotThreads` sort by `(file, line, threadId)` with stable schema key order for diff-stable artifacts (AC2).
+- Legacy data: threads predating spec 00006 markers report `origin: 'introduced'` and `kind: 'important'` in `openBotThreads`, preventing false-clean gates during rollout (AC2).
+- Multi-attempt sequences: on Round 2 with zero new findings and an open Round 1 thread, `openBotThreads` and `counts.openIntroducedImportant` remain non-zero so consumer gates do not falsely pass; repeated runs to the same path overwrite atomically (AC1, AC2).
+- Secret safety: reports contain metadata only — zero comment text, analysis prose, code snippets, or credentials — keeping CI artifact retention safe (AC2).
+- Fail-open: unwritable paths or disk errors warn and never turn a completed review into a non-zero exit (AC4).
 
 ## Out of Scope
 
 | Feature | Reason |
 |---------|--------|
-| Approval policy engine or required seats | Consumer-layer concern; the runner emits facts only |
-| Runner-side merge blocking from report content | Exit-code contract stays unchanged by design |
-| Default report path | Writing into a consumer checkout uninvited pollutes working trees |
+| Approval policy engine or required approval seats | Consumer-layer concern; runner emits structured facts only |
+| Runner-side merge blocking or non-zero exit codes from report content | Exit-code contract stays unchanged by design |
+| Default report file written without opt-in | Writing uninvited files into consumer checkouts pollutes working trees |
 
 ## Assumptions & Open Questions
 
 | Assumption | Chosen default | Rationale | Confirmed |
-|------------|---------------|----------------|-----------|
-| Default enablement | Opt-in via env path | No surprise files in consumer repos | n |
-| Finding payload | Metadata only, no text | Artefact safety and upload size | y |
-| Verdict vocabulary | `clean` when zero bot threads remain open, else `issues` | Mirrors the existing summary-comment rule | n |
+|------------|----------------|-----------|-----------|
+| Priority elevated to high | High priority alongside specs 00004–00006 and 00010 | Directly eliminates brittle consumer GraphQL gating scripts like `spec-driven-workflow`'s | Yes |
+| Separate `newFindings` and `openBotThreads` | Include both arrays plus precomputed `counts` (`openIntroducedImportant`) | Prevents false-clean consumer gates on Round 2+ PRs with open prior threads | Yes |
+| Finding payload | Metadata only, zero free-text fields | Keeps CI artifact uploads small and secret-safe | Yes |
+| Default enablement | Strictly opt-in via `--report-path` / env | Avoids unexpected files in consumer repositories | Yes |
+| Verdict vocabulary | `'clean'` when zero open bot threads and zero new findings, else `'issues'` | Mirrors the existing clean-PR summary rule | Yes |
 
 ## Definition of Ready (DoR)
 
 | Readiness Item | Requirement | Verification Method |
 |----------------|-------------|---------------------|
-| Run-state surfaces identified | Gate, funnel, round state all available at write point | Inspection of `src/index.ts` |
-| Schema consumers named | Consumer workflow examples are the target artefact readers | Docs inspection in step 3 |
-| No-exit-code-change constraint clear | Existing exit-code contract in `docs/flow-analysis.md` | Document inspection |
+| Post-posting run state verified | `postedReviews`, refreshed `pendingThreads`, `gate`, `round`, and `metrics` all exist at end of `main` | Inspection of `src/index.ts` |
+| Consumer gating needs verified | Real consumer workflow uses GraphQL thread counting to gate merges | Inspection of `jpolvora/spec-driven-workflow/.github/workflows/agentic-code-review.yml` |
+| No-exit-code-change contract verified | Runner always exits `0` on completed review runs | Inspection of `src/ado/gate.ts` and `docs/flow-analysis.md` |
 
 ## Validation & Observation Notes
 
 ### Telemetry & Observable Signals
 
-- Log line naming the written report path and schema version.
-- Warning (only) when the write fails.
-- Summary continues to render identically with the feature on or off.
+- Log line naming the written report path, schema version, and verdict.
+- Warning (only) when report write fails.
+- Console and CI summaries remain unchanged whether report output is enabled or off.
 
 ### Negative & Failing Test Scenarios
 
-- Unwritable configured path warns and the run still exits `0` (AC4).
-- No path configured: no file appears anywhere in the workspace (AC5).
-- Report contains no comment text even when findings carry large analysis bodies (AC2).
+- Unwritable configured path emits warning and exits `0` (AC4).
+- No report path configured: zero files written in workspace (AC5).
+- Round 2 run with `newFindings: []` and 1 open `introduced/important` bot thread reports `counts.openIntroducedImportant: 1` and `verdict: 'issues'` (AC2).
+- Report contains zero comment/analysis/suggestedFix text even when findings carry large analysis bodies (AC2).
 
 ### Validation commands
 
@@ -98,6 +111,6 @@ Exact files and symbols: new `src/ado/review-report.ts` `buildReviewReport`, `sr
 
 ## Memory Reconciliation
 
-- Consulted: `sdw-memory query` for this batch returned no relevant traps (spec-memo 0 hints, file/constitution backends skipped); history hits only cover spec 00001.
+- Consulted: `sdw-memory query` returned no relevant traps (spec-memo 0 hints, memory-traps/files/constitution skipped; history covers spec 00001 only).
 - Fixed by this spec: n/a because no consulted trap matches this area.
 - Not fixed: n/a because no consulted trap matches this area.

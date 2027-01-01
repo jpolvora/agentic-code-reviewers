@@ -11,86 +11,92 @@ priority: high
 
 # Base-ref REVIEW.md review policy
 
-Goal: let a consumer repo calibrate review through a root `REVIEW.md` read from the base branch.
-Why: a pull request must not weaken its own review — instructions taken from the PR head checkout can be edited by the very change under review.
-User-visible change: repos gain `REVIEW.md` calibration (what counts as important, minor caps, allowed silent paths), and run logs name the policy revision used.
-Scope: root-file loading from the target ref, a bounded prompt section with stated precedence, and a warning when policy or harness files change inside the PR.
-Out of scope: per-directory policy files, parsing calibration prose into deterministic rules, and pinning every harness read to the base ref.
-Human-owned decisions: the size cap, and whether a missing base revision blocks or merely warns.
+Goal: let a consumer repository calibrate review through a root `REVIEW.md` (and any repo-local `--custom-prompt`) read from the base branch, never from untrusted PR changes.
+Why: a pull request can currently weaken its own review because both `--custom-prompt <repo-path>` and harness files are read from the PR-head working tree, and consumers like `spec-driven-workflow` are forced into `--stack Custom --custom-prompt` to avoid falling back to `ABP/Angular`.
+User-visible change: repos gain base-ref `REVIEW.md` calibration, repo-local `--custom-prompt` files share the same base-ref trust boundary, `--stack none` (or `Custom` with `REVIEW.md`) avoids unwanted stack fallbacks, and run logs report the policy revision and warn on PR policy edits.
+Scope: base-ref file loading from `gitContext.targetRef` for `REVIEW.md` and repo-local `--custom-prompt`, stack decoupling (`--stack none` / `REVIEW.md`-backed `Custom`), bounded prompt precedence section, pre-filter diff warning for policy/harness edits, and a documented `REVIEW.md` template.
+Out of scope: per-directory policy files, prose-to-AST rule compilers, and base-ref pinning for `AGENTS.md`/`.cursor/rules`.
+Human-owned decisions: the character cap (default 20,000) and whether an unresolvable base ref warns or blocks.
 
 ### Design Intent
 
-Claude Ship reads `REVIEW.md` from the base/default branch rather than from PR changes (issue #35). This runner's equivalent trust boundary today is weaker: `--custom-prompt` paths resolve inside the PR checkout, and `.cursor/rules/` / `AGENTS.md` are read from the working tree the PR controls. The highest-value, smallest step is a dedicated policy file whose provenance is the resolved target ref (`origin/<target>` in CI, the local target branch on disk), loaded via `git show <ref>:REVIEW.md` so the PR diff cannot influence it. Operator-supplied CLI/env configuration remains more trusted than repo content, and the runner's system contract (read-only mode, JSON output, safety gates) stays unoverridable by any repo file.
+Claude Ship reads `REVIEW.md` from the base/default branch rather than from PR head changes (issue #35). Real external consumers such as `jpolvora/spec-driven-workflow` already maintain a repo policy file (`.github/agentic-code-reviewers-prompt.md`) passed via `--stack Custom --custom-prompt`. Securing only `REVIEW.md` while leaving repo-local `--custom-prompt` reading from the working tree (`src/config.ts`) would leave an identical prompt-injection hole for existing consumers. Furthermore, loading must happen **after** `prepareLocalReviewWorkspace` (`src/git/diff.ts`) using `gitContext.targetRef` (which resolves `origin/<target>` in CI detached-HEAD checkouts and the local branch locally), and policy-change detection must inspect `diffStats.allChangedFiles` (pre-filter) because `BASE_EXCLUDE` excludes `*.md` and `.cursor/rules/**` is outside default includes. Finally, allowing `--stack none` (or `Custom` satisfied by base-ref `REVIEW.md`) lets non-ABP/Angular consumers adopt `REVIEW.md` cleanly without falling back to `ABP/Angular` or losing `--include-patterns`.
 
 ## Implementation Plan
 
 ### Steps
 
-1. Add `src/project/review-policy.ts` with `loadReviewPolicy(repoRoot, targetRef)`: reads `REVIEW.md` from the ref via `git show`, returns `{ present, content, sha256, sourceRef }`, caps content at 20,000 characters with a truncation note, and never falls back to the working-tree copy when the ref read fails.
-   Done when: unit tests cover present, absent, oversized, and unresolvable-ref cases against a temp git repo.
-2. Add config plumbing `--review-policy-ref base|head|none` and `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF` (default `base`) in `src/config.ts` and `src/env.ts`; `head` exists for local-only experimentation and logs a warning.
-   Done when: `test/config.test.ts` covers precedence (CLI over env over default) and invalid-value rejection.
-3. Inject the policy as a bounded, labelled section in `buildAgentPrompt` (`src/agent/prompt.ts`, new `PromptContext.reviewPolicyContext`) stating precedence: system contract, then operator CLI/env, then base `REVIEW.md`, then runner stack prompts, then PR-head project harness as advisory.
-   Done when: `test/prompt.test.ts` asserts section placement and that head copies are absent when ref mode is `base`.
-4. Log the policy short hash and source ref at startup, and warn in the run summary when `REVIEW.md`, `AGENTS.md`, or `.cursor/rules/**` appears in the eligible diff — the review ran under the base policy.
-   Done when: a fixture diff touching `REVIEW.md` produces the warning and still flags a finding the edited copy tried to suppress.
+1. Add `src/project/review-policy.ts` with `loadBaseRefFile(repoRoot, targetRef, relativePath, refMode, maxChars)` and `loadReviewPolicy(repoRoot, targetRef, refMode)`: in `base` mode reads `REVIEW.md` via `git show <targetRef>:REVIEW.md` (returning `{ present, content, sha256, sourceRef, truncated }`), caps content at 20,000 characters with a visible truncation note, and never falls back to the working-tree copy when the ref read fails; in `head` mode reads from working tree with a prominent warning; in `none` mode skips loading.
+   Done when: unit tests against a temp git repository cover present, absent, oversized, `head` warning, `none`, and unresolvable-ref no-fallback cases.
+2. Add config plumbing in `src/env.ts` and `src/config.ts`: `--review-policy-ref base|head|none` and `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF` (default `base`); add `--stack none` (generic stack with `['**/*']` default include and no built-in stack prompt); allow `--stack Custom` without `--custom-prompt` when a root `REVIEW.md` is loaded; defer reading repo-local `--custom-prompt` files until `gitContext.targetRef` is resolved so repo-local custom prompts obey `--review-policy-ref` (inline multi-line strings remain operator-supplied, while missing base-ref files fail/warn per ref mode without falling back to PR head).
+   Done when: `test/config.test.ts` covers CLI-over-env precedence, invalid ref-mode rejection, `--stack none`, and base-ref loading of repo-local `--custom-prompt` files.
+3. Inject the loaded policy in `buildAgentPrompt` (`src/agent/prompt.ts`, new `PromptContext.reviewPolicyContext`) as a bounded, labelled section stating the fixed precedence hierarchy: (1) runner system contract (read-only mode, JSON schema, safe-outputs gate), (2) operator CLI/env flags, (3) base-ref `REVIEW.md` (and base-ref `--custom-prompt`), (4) built-in stack prompt, (5) PR-head project harness (`AGENTS.md`, `.cursor/rules/**`) as advisory only.
+   Done when: `test/prompt.test.ts` asserts section placement, precedence statement, and absence of PR-head policy text in `base` mode.
+4. In `src/index.ts`, load `REVIEW.md` (and any repo-local `--custom-prompt`) right after `prepareLocalReviewWorkspace` using `gitContext.targetRef`, log the policy source ref and short SHA-256 hash at startup, and inspect `diffStats.allChangedFiles` (pre-filter!) to warn in logs and summaries whenever `REVIEW.md`, a configured repo-local `--custom-prompt` path, `AGENTS.md`, or `.cursor/rules/**` was modified in the PR. Document the policy model, precedence, boundary vs deterministic `excludePatterns`/`protectedPatterns`, and a ready-to-copy `REVIEW.md` calibration template in `skills/SYSTEM_PROMPT.md`, `README.md`, `AGENTS.md`, and `docs/`.
+   Done when: a temp-repo test where the PR edits `REVIEW.md` (even with default `*.md` excluded from `filteredFiles`) emits the policy-change warning and still injects the base-ref `REVIEW.md` content.
 
-Exact files and symbols: new `src/project/review-policy.ts` `loadReviewPolicy`, `src/git/diff.ts` `runGit`, `src/config.ts` `loadConfig`, `src/env.ts` `env`, `src/agent/prompt.ts` `buildAgentPrompt`, `src/index.ts` `main`, `skills/SYSTEM_PROMPT.md` precedence note.
+Exact files and symbols: new `src/project/review-policy.ts` `loadReviewPolicy` / `loadBaseRefFile`, `src/git/diff.ts` `runGit` / `prepareLocalReviewWorkspace`, `src/config.ts` `loadConfig` / `getStackConfig` / `resolveCustomPromptContent`, `src/env.ts` `ENV` / `env`, `src/agent/prompt.ts` `buildAgentPrompt`, `src/index.ts` `main`, `skills/SYSTEM_PROMPT.md`, `README.md`, `docs/workflows.md`.
 
 ## Acceptance Criteria
 
-- AC1: When policy mode is `base`, the system shall load `REVIEW.md` from the resolved target ref rather than the working tree.
-- AC2: If the PR's diff edits `REVIEW.md`, then the system shall review under the base copy and warn that a policy change was present.
-- AC3: If the base ref cannot be read, then the system shall proceed without a policy section and warn prominently instead of reading the head copy.
-- AC4: The run log shall identify the policy source ref and short content hash whenever a policy is loaded.
-- AC5: The system shall not let repository policy override the contract, read-only mode, or operator configuration.
+- AC1: When policy ref mode is `base`, the system shall load root `REVIEW.md` and any repo-local `--custom-prompt` file from `gitContext.targetRef` rather than the PR-head working tree.
+- AC2: If the PR diff (`diffStats.allChangedFiles`) edits `REVIEW.md`, the configured repo-local `--custom-prompt`, `AGENTS.md`, or `.cursor/rules/**`, then the system shall review under the base policy and emit a prominent warning.
+- AC3: If the base ref cannot be resolved or read in `base` mode, then the system shall proceed without reading the PR-head copy and emit a prominent warning.
+- AC4: The run log shall report the policy source ref and short SHA-256 hash whenever a policy file is loaded.
+- AC5: The system shall support `--stack none` (and `REVIEW.md` without forcing `--custom-prompt`) so external consumers can calibrate reviews via `REVIEW.md` without triggering an `ABP/Angular` stack fallback.
+- AC6: The system shall state fixed precedence in the prompt ensuring repository policy cannot override read-only mode, the JSON contract, safe-outputs gates, or operator CLI/env flags.
 
 ## Invariants & Edge Cases
 
-- Producers: `git show <targetRef>:REVIEW.md` is the sole producer in `base` mode; the working tree is a producer only in explicit `head` mode (AC1).
-- Consumers: `buildAgentPrompt` consumes the loaded text; stack prompts and harness reads remain advisory below it (AC5).
-- Ordering keys: precedence is fixed (contract, operator config, base policy, stack, head harness) and stated verbatim in the prompt section (AC5).
-- Legacy data: repos without `REVIEW.md` behave exactly as today, with a single informational log line (AC3).
-- Multi-attempt sequences: repeated runs against the same base revision reuse the same hash, so summary warnings stay comparable across rounds (AC4).
-- Local runs: when the target branch exists only locally, the same `git show` path applies; unresolvable refs follow AC3, never a silent head fallback.
+- Producers: `git show <targetRef>:<path>` is the sole producer of repo policy content in `base` mode; the working tree is a producer only in explicit `head` mode (AC1, AC3).
+- Consumers: `buildAgentPrompt` consumes the loaded policy text; stack prompts and PR-head harness reads remain advisory below it (AC6).
+- Ordering keys: precedence is fixed (system contract > operator CLI/env > base policy > stack prompt > PR-head harness) and rendered verbatim in the prompt section (AC6).
+- Legacy data: repositories without `REVIEW.md` behave identically to today, logging policy `none`; existing `--stack Custom --custom-prompt <path>` consumers gain base-ref protection automatically (AC1, AC3).
+- Multi-attempt sequences: repeated runs against the same base commit produce the same short SHA-256 hash (also consumable by spec 00003 and spec 00009), keeping summaries comparable across rounds (AC4).
+- Pre-filter diff check: policy-change detection always reads `diffStats.allChangedFiles` rather than `filteredFiles`, so `BASE_EXCLUDE` (`*.md`) never hides a PR's edit to `REVIEW.md` or `AGENTS.md` (AC2).
+- Path traversal guard: repo-local `--custom-prompt` paths continue enforcing repo-root containment before `git show` (AC1).
 
 ## Out of Scope
 
 | Feature | Reason |
 |---------|--------|
-| Per-directory `REVIEW.md` files | Root-only v1; demand must be proven before glob/policy merging |
-| Deterministic parsing of calibration prose | Markdown stays prompt text; only provenance and caps are deterministic |
-| Pinning `AGENTS.md`/`.cursor/rules` reads to base | Needs a context-packer redesign; warning-only mitigation here |
+| Per-directory `REVIEW.md` files | Root-only v1; prove consumer demand before adding hierarchical glob merging |
+| Deterministic parsing of `REVIEW.md` prose into gate rules | Calibration prose stays prompt text; deterministic exclusions stay in `excludePatterns`/`protectedPatterns` |
+| Pinning `AGENTS.md` / `.cursor/rules/**` reads to base ref | Requires rewriting sandbox/rules-map reads; warning-only mitigation in v1 |
 
 ## Assumptions & Open Questions
 
 | Assumption | Chosen default | Rationale | Confirmed |
-|------------|---------------|----------------|-----------|
-| Size cap | 20,000 characters, truncated with a visible note | Policy is calibration prose, not a second codebase | n |
-| Missing base ref posture | Warn and proceed without policy | Local dry-runs against incomplete clones should not hard-fail | n |
-| `head` mode retention | Keep as explicit opt-in with warning | Local experimentation value; never the default | y |
+|------------|----------------|-----------|-----------|
+| Base-ref protection for `--custom-prompt` | Apply `--review-policy-ref` to both `REVIEW.md` and repo-local `--custom-prompt` | Closes the exact PR-head injection hole for consumers like `spec-driven-workflow` | Yes |
+| Stack decoupling (`--stack none` / `REVIEW.md`) | Support `--stack none` and `REVIEW.md` without forcing `--custom-prompt` | Prevents non-ABP consumers from falling back to `ABP/Angular` | Yes |
+| `head` mode retention | Keep as explicit opt-in with prominent warning | Useful for local policy authoring; never the default | Yes |
+| Size cap | 20,000 characters, truncated with a visible note | Policy is calibration prose, not a second codebase | Yes |
+| Missing base ref posture | Warn prominently and proceed without policy | Local dry-runs against incomplete clones should not hard-fail | Yes |
 
 ## Definition of Ready (DoR)
 
 | Readiness Item | Requirement | Verification Method |
 |----------------|-------------|---------------------|
-| Target-ref resolution understood | CI uses `origin/<target>`, local uses the target branch | Inspection of `src/git/diff.ts` ref handling |
-| Prompt precedence writable | Section placement in `buildAgentPrompt` identified | Inspection of `src/agent/prompt.ts` |
-| Fixture diff constructible | A diff editing `REVIEW.md` is producible in tests | Temp-repo test in step 1 |
+| Target-ref resolution verified | `prepareLocalReviewWorkspace` returns `gitContext.targetRef` for both CI and local modes | Inspection of `src/git/diff.ts` |
+| Pre-filter diff list verified | `diffStats.allChangedFiles` captures `*.md` and `.cursor/rules/**` before `BASE_EXCLUDE` | Inspection of `src/git/diff.ts` and `src/config.ts` |
+| Prompt injection site verified | `buildAgentPrompt` section order and custom-prompt loading located | Inspection of `src/agent/prompt.ts` and `src/config.ts` |
 
 ## Validation & Observation Notes
 
 ### Telemetry & Observable Signals
 
-- Startup log line with policy source ref and short hash (or `none`).
-- Summary warning when policy/harness files are part of the diff.
-- Truncation note when the policy exceeds the cap.
+- Startup log line with policy source ref and short SHA-256 hash (or `none`).
+- Prominent warning in logs and CI summary when `REVIEW.md`, repo-local `--custom-prompt`, `AGENTS.md`, or `.cursor/rules/**` changed in `allChangedFiles`.
+- Truncation notice when policy content exceeds the character cap.
 
 ### Negative & Failing Test Scenarios
 
-- PR edits `REVIEW.md` to suppress a class, yet the class is still flagged under the base copy (AC2).
-- Base ref unresolvable: no head content reaches the prompt and the warning fires (AC3).
-- Oversized policy is truncated, never injected unbounded (AC1).
+- PR edits `REVIEW.md` (with default `*.md` excluded from `filteredFiles`): base-ref copy is loaded and policy-change warning fires (AC2).
+- PR edits repo-local `--custom-prompt` file: base-ref copy is loaded instead of working-tree edit (AC1).
+- Base ref unresolvable in `base` mode: zero PR-head content enters the prompt and warning fires (AC3).
+- Oversized `REVIEW.md` is truncated at the cap with a visible notice (AC1).
+- `--stack none` with `REVIEW.md` runs without requiring `--custom-prompt` and without `ABP/Angular` fallback (AC5).
 
 ### Validation commands
 
@@ -100,6 +106,6 @@ Exact files and symbols: new `src/project/review-policy.ts` `loadReviewPolicy`, 
 
 ## Memory Reconciliation
 
-- Consulted: `sdw-memory query` for this batch returned no relevant traps (spec-memo 0 hints, file/constitution backends skipped); history hits only cover spec 00001.
+- Consulted: `sdw-memory query` returned no relevant traps (spec-memo 0 hints, memory-traps/files/constitution skipped; history covers spec 00001 only).
 - Fixed by this spec: n/a because no consulted trap matches this area.
 - Not fixed: n/a because no consulted trap matches this area.
