@@ -191,6 +191,11 @@ export function validateEvalManifest(manifest: EvalManifest, source: string): vo
   }
   const seenScenarioIds = new Set<string>();
   for (const scenario of manifest.scenarios) {
+    if (!scenario || typeof scenario !== 'object' || Array.isArray(scenario)) {
+      throw new Error(
+        `Invalid eval manifest at ${source}: scenario entry must be an object declaring id, class and stack`,
+      );
+    }
     if (
       typeof scenario.id !== 'string' ||
       !scenario.id ||
@@ -311,6 +316,7 @@ function loadManifest(options: RunEvalOptions, hostCwd: string): EvalManifest {
 
 function normalizeManifestFile(entry: unknown): EvalManifestFile {
   if (typeof entry === 'string') return { path: entry, content: '' };
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return { path: '', content: '' };
   const record = entry as { path?: unknown; content?: unknown };
   return { path: String(record.path ?? ''), content: String(record.content ?? '') };
 }
@@ -329,29 +335,19 @@ function assertSafeTargetPath(tempDir: string, relativePath: string): string {
   return destination;
 }
 
+const NO_NEWLINE_MARK = '\u0000';
+
 function splitDiffLines(content: string): string[] {
   if (!content) return [];
   const lines = content.split('\n');
-  if (content.endsWith('\n')) lines.pop();
-  return lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  const hasFinalNewline = content.endsWith('\n');
+  if (hasFinalNewline) lines.pop();
+  const stripped = lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  if (!hasFinalNewline && stripped.length > 0) stripped[stripped.length - 1] += NO_NEWLINE_MARK;
+  return stripped;
 }
 
 type DiffOp = { kind: 'equal' | 'delete' | 'insert'; line: string };
-
-function diffOpsPositional(base: string[], head: string[]): DiffOp[] {
-  const ops: DiffOp[] = [];
-  const shared = Math.min(base.length, head.length);
-  for (let i = 0; i < shared; i++) {
-    if (base[i] === head[i]) ops.push({ kind: 'equal', line: head[i]! });
-    else {
-      ops.push({ kind: 'delete', line: base[i]! });
-      ops.push({ kind: 'insert', line: head[i]! });
-    }
-  }
-  for (let i = shared; i < base.length; i++) ops.push({ kind: 'delete', line: base[i]! });
-  for (let i = shared; i < head.length; i++) ops.push({ kind: 'insert', line: head[i]! });
-  return ops;
-}
 
 function diffOpsDp(base: string[], head: string[]): DiffOp[] {
   const dp: number[][] = Array.from({ length: base.length + 1 }, () => new Array(head.length + 1).fill(0));
@@ -381,7 +377,7 @@ function diffOpsDp(base: string[], head: string[]): DiffOp[] {
   return ops;
 }
 
-/** Myers O(ND) diff for large middles; returns null when the edit distance exceeds the cap (caller falls back). */
+/** Myers O(ND) diff for large middles; no edit-distance cap, so it never silently degrades to a non-minimal diff. */
 function diffOpsMyers(a: string[], b: string[]): DiffOp[] | null {
   const n = a.length;
   const m = b.length;
@@ -406,7 +402,6 @@ function diffOpsMyers(a: string[], b: string[]): DiffOp[] | null {
         break outer;
       }
     }
-    if (d > 2000) return null;
   }
   if (found < 0) return null;
   const ops: DiffOp[] = [];
@@ -457,7 +452,7 @@ function diffOps(base: string[], head: string[]): DiffOp[] {
   const middle =
     midBase.length * midHead.length <= 250_000
       ? diffOpsDp(midBase, midHead)
-      : (diffOpsMyers(midBase, midHead) ?? diffOpsPositional(midBase, midHead));
+      : (diffOpsMyers(midBase, midHead) ?? diffOpsDp(midBase, midHead));
   return [...prefix, ...middle, ...suffix];
 }
 
@@ -490,7 +485,10 @@ export function buildScenarioDiffText(scenario: EvalScenario): string {
       `@@ -${baseLines.length ? 1 : 0},${baseLines.length} +${headLines.length ? 1 : 0},${headLines.length} @@`,
     );
     for (const op of ops) {
-      chunks.push(op.kind === 'equal' ? ` ${op.line}` : op.kind === 'delete' ? `-${op.line}` : `+${op.line}`);
+      const noNewline = op.line.endsWith(NO_NEWLINE_MARK);
+      const text = noNewline ? op.line.slice(0, -NO_NEWLINE_MARK.length) : op.line;
+      chunks.push(op.kind === 'equal' ? ` ${text}` : op.kind === 'delete' ? `-${text}` : `+${text}`);
+      if (noNewline) chunks.push('\\ No newline at end of file');
     }
   }
   return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
@@ -574,15 +572,30 @@ function materializeScenario(tempDir: string, scenario: EvalScenario): void {
  * Host env knobs that would alter the live review without appearing in the
  * recorded configuration are stripped by prefix, not by a partial denylist:
  * every `AGENTIC_CODE_REVIEWERS_*` behavior knob (and every `GIT_*` scoping
- * variable) is removed, so future knobs cannot leak either. Credentials pass
- * through: the prefixed PAT/GitHub tokens below plus the unprefixed
+ * variable) is removed, so future knobs cannot leak either. The non-prefixed
+ * CI variables `loadConfig` reads for provider/PR context — the `SYSTEM_*`
+ * family (SYSTEM_PULLREQUEST_*, SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECT,
+ * SYSTEM_ACCESSTOKEN, …), every `GITHUB_*` variable except the `GITHUB_TOKEN`
+ * credential (GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_REF, …), plus
+ * `BUILD_REPOSITORY_NAME` and `TF_BUILD` — are removed too, so a PR pipeline
+ * cannot redirect the temp-repo review or inject host PR context. Credentials
+ * pass through: the prefixed PAT/GitHub tokens below plus the unprefixed
  * `CURSOR_API_KEY` / `OPENCODE_API_KEY` / `GITHUB_TOKEN` / `GH_TOKEN`.
  */
 const LIVE_ENV_CREDENTIAL_SUFFIXES = new Set(['AZURE_DEVOPS_PAT', 'GITHUB_TOKEN']);
+const LIVE_ENV_CI_VARIABLES = new Set(['BUILD_REPOSITORY_NAME', 'TF_BUILD']);
 
 export function sanitizedLiveEnv(): NodeJS.ProcessEnv {
   const env = envWithoutGit();
   for (const key of Object.keys(env)) {
+    if (LIVE_ENV_CI_VARIABLES.has(key) || key.startsWith('SYSTEM_')) {
+      delete env[key];
+      continue;
+    }
+    if (key.startsWith('GITHUB_') && key !== 'GITHUB_TOKEN') {
+      delete env[key];
+      continue;
+    }
     if (!key.startsWith('AGENTIC_CODE_REVIEWERS_')) continue;
     const suffix = key.slice('AGENTIC_CODE_REVIEWERS_'.length);
     if (!LIVE_ENV_CREDENTIAL_SUFFIXES.has(suffix)) delete env[key];

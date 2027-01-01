@@ -1485,3 +1485,214 @@ describe('Regression: step-7 review round 3 (CR-012..CR-017)', () => {
     assert.ok(workflows.includes('--score-min'), 'workflows.md must document --score-min validation');
   });
 });
+
+describe('Regression: step-7 review round 4 (CR-018..CR-020)', () => {
+  function withEnv(vars: Record<string, string>, fn: () => void | Promise<void>): Promise<void> {
+    const saved = Object.entries(vars).map(([k]) => [k, process.env[k]] as const);
+    for (const [k, v] of Object.entries(vars)) process.env[k] = v;
+    const restore = () => {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    };
+    try {
+      const result = fn();
+      if (result instanceof Promise) return result.finally(restore);
+      restore();
+      return Promise.resolve();
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  }
+
+  function changedHeadLines(diff: string): number[] {
+    const changed: number[] = [];
+    let headLine = 0;
+    for (const line of diff.split('\n')) {
+      if (line.startsWith('@@')) {
+        const match = /\+(\d+)/.exec(line);
+        headLine = match ? Number(match[1]) - 1 : 0;
+        continue;
+      }
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')) continue;
+      if (line.startsWith('+')) changed.push(++headLine);
+      else if (line.startsWith(' ')) headLine++;
+    }
+    return changed;
+  }
+
+  function gitChangedLines(base: string | null, head: string | null, filePath = 'f.ts'): number[] {
+    const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-diff-'));
+    try {
+      const env = { ...process.env };
+      for (const k of Object.keys(env)) if (k.startsWith('GIT_')) delete env[k];
+      const g = (...args: string[]) => execFileSync('git', args, { cwd: tempDir, encoding: 'utf8', env });
+      g('init', '-q', '-b', 'main');
+      g('config', 'user.email', 'eval@example.invalid');
+      g('config', 'user.name', 'Eval Runner');
+      if (base !== null) writeFileSync(join(tempDir, filePath), base);
+      g('add', '-A');
+      g('commit', '-q', '--allow-empty', '-m', 'base');
+      if (head === null) rmSync(join(tempDir, filePath), { force: true });
+      else writeFileSync(join(tempDir, filePath), head);
+      g('add', '-A');
+      g('commit', '-q', '--allow-empty', '-m', 'head');
+      return changedHeadLines(g('diff', 'HEAD~1', 'HEAD'));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  function diffScenario(base: string | null, head: string | null): any {
+    return {
+      id: 'CR019-1',
+      class: 'introduced-bug',
+      stack: 'typescript',
+      expectations: [],
+      baseFiles: base === null ? [] : [{ path: 'f.ts', content: base }],
+      headFiles: head === null ? [] : [{ path: 'f.ts', content: head }],
+    };
+  }
+
+  it('CR-018: ADO/GitHub CI variables never reach the live child env', async () => {
+    const mod = await loadRunEvalModule();
+    const ciVars: Record<string, string> = {
+      SYSTEM_PULLREQUEST_SOURCEBRANCH: 'refs/heads/other-branch',
+      SYSTEM_PULLREQUEST_TARGETBRANCH: 'refs/heads/develop',
+      SYSTEM_PULLREQUEST_PULLREQUESTID: '123',
+      SYSTEM_PULLREQUEST_FUTURE_X: 'x',
+      SYSTEM_COLLECTIONURI: 'https://example.visualstudio.com/',
+      SYSTEM_TEAMPROJECT: 'Proj',
+      SYSTEM_ACCESSTOKEN: 'ado-token',
+      BUILD_REPOSITORY_NAME: 'repo',
+      TF_BUILD: 'true',
+      GITHUB_ACTIONS: 'true',
+      GITHUB_REPOSITORY: 'owner/repo',
+      GITHUB_REPOSITORY_OWNER: 'owner',
+      GITHUB_REF: 'refs/pull/123/merge',
+      GITHUB_SHA: 'abc123',
+      GITHUB_HEAD_REF: 'other-branch',
+      GITHUB_BASE_REF: 'develop',
+      GITHUB_EVENT_PATH: '/tmp/event.json',
+      GITHUB_STEP_SUMMARY: '/tmp/summary.md',
+      GITHUB_FUTURE_X: 'x',
+      GITHUB_TOKEN: 'gh-value',
+      GH_TOKEN: 'gh-cli-value',
+      CURSOR_API_KEY: 'cursor-value',
+      OPENCODE_API_KEY: 'opencode-value',
+      AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT: 'pat-value',
+      AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: 'prefixed-gh-value',
+    };
+    await withEnv(ciVars, async () => {
+      const env = mod.sanitizedLiveEnv();
+      for (const key of Object.keys(ciVars)) {
+        if (['GITHUB_TOKEN', 'GH_TOKEN', 'CURSOR_API_KEY', 'OPENCODE_API_KEY'].includes(key)) continue;
+        if (key.startsWith('AGENTIC_CODE_REVIEWERS_')) continue;
+        assert.equal(env[key], undefined, `${key} must be stripped from the child env`);
+      }
+      assert.equal(env.GITHUB_TOKEN, 'gh-value', 'GITHUB_TOKEN credential must pass through');
+      assert.equal(env.GH_TOKEN, 'gh-cli-value', 'GH_TOKEN credential must pass through');
+      assert.equal(env.CURSOR_API_KEY, 'cursor-value');
+      assert.equal(env.OPENCODE_API_KEY, 'opencode-value');
+      assert.equal(env.AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT, 'pat-value');
+      assert.equal(env.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN, 'prefixed-gh-value');
+      assert.ok(env.PATH, 'PATH must pass through');
+    });
+
+    const runEval = await loadRunEval();
+    await withEnv(ciVars, async () => {
+      let seenBranch = '';
+      let seenArgv: string[] = [];
+      await runEval({
+        cwd: ROOT,
+        live: true,
+        manifest: { version: 1, scenarios: [validScenario({ id: 'CR018-1' })] },
+        reviewRunner: async (context: any) => {
+          seenArgv = context.argv;
+          const env = { ...process.env };
+          for (const k of Object.keys(env)) if (k.startsWith('GIT_')) delete env[k];
+          seenBranch = execFileSync('git', ['branch', '--show-current'], { cwd: context.cwd, encoding: 'utf8', env }).trim();
+          return { output: capture([]) };
+        },
+      });
+      assert.equal(seenBranch, 'eval-head', 'live eval must materialize the eval-head branch despite host CI vars');
+      assert.equal(seenArgv[seenArgv.indexOf('--target-branch') + 1], 'main', 'live argv must target main');
+    });
+  });
+
+  it('CR-019: offline diff matches git beyond 2000 edits', async () => {
+    const mod = await loadRunEvalModule();
+    const bLines = Array.from({ length: 1200 }, (_, i) => `B${i}`);
+    const cLines = Array.from({ length: 1200 }, (_, i) => `C${i}`);
+    const base = `${[...bLines, ...cLines].join('\n')}\n`;
+    const head = `${[...cLines, ...bLines].join('\n')}\n`;
+    const offline = changedHeadLines(mod.buildScenarioDiffText(diffScenario(base, head)));
+    assert.equal(offline.length, 1200, 'block swap must keep one half as context, not mark every line');
+    assert.deepEqual(offline, gitChangedLines(base, head), 'offline changed lines must equal git diff changed lines');
+  });
+
+  it('CR-019: trailing-newline-only changes match git diff', async () => {
+    const mod = await loadRunEvalModule();
+    const cases: Array<{ name: string; base: string | null; head: string | null }> = [
+      { name: 'newline added at EOF', base: 'a\nb', head: 'a\nb\n' },
+      { name: 'newline removed at EOF', base: 'a\nb\n', head: 'a\nb' },
+      { name: 'newline added to single line', base: 'x', head: 'x\n' },
+      { name: 'both sides lack trailing newline, first line changes', base: 'a\nb', head: 'x\nb' },
+      { name: 'trailing newline gained while appending', base: 'a\nb', head: 'a\nb\nc' },
+      { name: 'added file without trailing newline', base: null, head: 'a\nb' },
+      { name: 'deleted file without trailing newline', base: 'a\nb', head: null },
+    ];
+    for (const testCase of cases) {
+      const offlineDiff = mod.buildScenarioDiffText(diffScenario(testCase.base, testCase.head));
+      assert.deepEqual(
+        changedHeadLines(offlineDiff),
+        gitChangedLines(testCase.base, testCase.head),
+        `${testCase.name}: offline changed lines must equal git diff changed lines`,
+      );
+    }
+    const trailing = mod.buildScenarioDiffText(diffScenario('a\nb', 'a\nb\n'));
+    assert.ok(trailing.includes('\\ No newline at end of file'), 'offline diff must mark the no-newline side like git');
+  });
+
+  it('CR-020: null/malformed scenario entries fail with Invalid eval manifest, not TypeError', async () => {
+    const { validateEvalManifest, runEval, buildScenarioDiffText } = await loadRunEvalModule();
+    for (const bad of [null, 42, 'scenario', []] as any[]) {
+      assert.throws(
+        () => validateEvalManifest({ version: 1, scenarios: [bad] } as any, 'probe'),
+        /Invalid eval manifest at probe: scenario entry must be an object declaring id, class and stack/,
+        `scenario entry ${JSON.stringify(bad)} must be rejected with an Invalid eval manifest error`,
+      );
+    }
+    let runnerCalls = 0;
+    await assert.rejects(
+      runEval({
+        cwd: ROOT,
+        live: true,
+        manifest: { version: 1, scenarios: [null] } as any,
+        reviewRunner: async () => {
+          runnerCalls++;
+          return { output: capture([]) };
+        },
+      }),
+      /Invalid eval manifest/,
+    );
+    assert.equal(runnerCalls, 0, 'a malformed scenario entry must fail before any live agent run');
+
+    // Same-class sweep: file entries are normalized without dereferencing null.
+    const diff = buildScenarioDiffText({
+      ...diffScenario('', 'x\n'),
+      baseFiles: [null],
+      headFiles: [{ path: 'f.ts', content: 'x\n' }],
+    } as any);
+    assert.ok(diff.includes('+x'), 'null file entry must normalize to an empty path instead of throwing');
+  });
+
+  it('CR-018..CR-020: docs/workflows.md documents CI env stripping and diff parity details', () => {
+    const workflows = readFileSync(join(ROOT, 'docs/workflows.md'), 'utf8');
+    assert.ok(workflows.includes('SYSTEM_*'), 'workflows.md must document SYSTEM_* stripping');
+    assert.ok(workflows.includes('GITHUB_*'), 'workflows.md must document GITHUB_* stripping');
+    assert.ok(workflows.includes('No newline at end of file'), 'workflows.md must document trailing-newline parity');
+  });
+});
