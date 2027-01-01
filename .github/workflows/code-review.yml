@@ -57,8 +57,8 @@ jobs:
       max-parallel: ${{ (github.event.inputs.execution_mode || vars.AGENTIC_CODE_REVIEWERS_EXECUTION_MODE || 'parallel') == 'sequential' && 1 || 10 }}
       matrix:
         include:
-          - engine: opencode-v2
-            model: opencode-go/deepseek-v4-flash
+          - engine: ${{ vars.AGENTIC_CODE_REVIEWERS_ENGINE || 'opencode-v2' }}
+            model: ${{ vars.AGENTIC_CODE_REVIEWERS_MODEL || 'opencode-go/subq-savant-1.5' }}
 
     concurrency:
       group: review-${{ matrix.engine }}-${{ github.event.pull_request.number || github.run_id }}
@@ -96,6 +96,9 @@ jobs:
           AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
           AGENTIC_CODE_REVIEWERS_ENGINE: ${{ matrix.engine }}
           AGENTIC_CODE_REVIEWERS_MODEL: ${{ matrix.model }}
+          AGENTIC_CODE_REVIEWERS_VARIANT: ${{ vars.AGENTIC_CODE_REVIEWERS_VARIANT || 'default' }}
+          AGENTIC_CODE_REVIEWERS_TIMEOUT_MS: ${{ vars.AGENTIC_CODE_REVIEWERS_TIMEOUT_MS || '2400000' }}
+          AGENTIC_CODE_REVIEWERS_VERBOSE: ${{ vars.AGENTIC_CODE_REVIEWERS_VERBOSE || 'true' }}
           AGENTIC_CODE_REVIEWERS_REVIEW_SELF: 'true'
           AGENTIC_CODE_REVIEWERS_SCORE_MIN: '1'
           AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: ${{ env.DIFF_MAX_BYTES }}
