@@ -57,7 +57,12 @@ type OpencodeRuntime = {
   close: () => void;
 };
 
-function resolveTimeoutMs(): number {
+function resolveTimeoutMs(config?: ReviewerConfig): number {
+  // `loadConfig` owns the resolved timeout (preset or explicit override);
+  // env/default remain the fallback for configs built outside `loadConfig`.
+  if (config?.timeoutMs != null && Number.isFinite(config.timeoutMs) && config.timeoutMs > 0) {
+    return config.timeoutMs;
+  }
   const envValue = env.timeoutMs()?.trim();
   if (!envValue) return DEFAULT_TIMEOUT_MS;
   const parsed = Number(envValue);
@@ -273,7 +278,7 @@ export async function runOpencodeStream(
   logger.section(`Agente (OpenCode): ${options.name}`);
 
   const modelSelection = resolveOpencodeModelSelection(config.model);
-  const timeoutMs = resolveTimeoutMs();
+  const timeoutMs = resolveTimeoutMs(config);
   const agentName = resolveAgentName();
   const directory = config.repoRoot;
 

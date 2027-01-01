@@ -72,6 +72,8 @@ export const ENV = {
   AUTO_FIX: primaryKey('AUTO_FIX'),
   AUTO_FIX_BUILD_COMMAND: primaryKey('AUTO_FIX_BUILD_COMMAND'),
   DIFF_MAX_BYTES: primaryKey('DIFF_MAX_BYTES'),
+  REVIEW_LEVEL: primaryKey('REVIEW_LEVEL'),
+  MAX_TOKENS_PER_RUN: primaryKey('MAX_TOKENS_PER_RUN'),
 } as const;
 
 /** Leitores tipados — preferir estes em vez de `process.env` direto. */
@@ -131,4 +133,6 @@ export const env = {
   autoFix: () => readEnv('AUTO_FIX'),
   autoFixBuildCommand: () => readEnv('AUTO_FIX_BUILD_COMMAND'),
   diffMaxBytes: () => readEnv('DIFF_MAX_BYTES') ?? readEnv('MAX_DIFF_BYTES'),
+  reviewLevel: () => readEnv('REVIEW_LEVEL'),
+  maxTokensPerRun: () => readEnv('MAX_TOKENS_PER_RUN'),
 } as const;
