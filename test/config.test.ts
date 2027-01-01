@@ -978,6 +978,42 @@ describe('review level presets', () => {
     }
   });
 
+  it('rejects an unknown review level fail-fast naming quick, standard, deep', () => {
+    const cases: Array<{ label: string; argv: string[]; env: Record<string, string> }> = [
+      {
+        label: 'CLI --review-level turbo',
+        argv: ['--review-level', 'turbo', '--repo-root', 'test-temp-missing-review-level'],
+        env: {},
+      },
+      {
+        label: 'CLI --review-level=turbo',
+        argv: [...BASE_ARGS, '--review-level=turbo'],
+        env: {},
+      },
+      {
+        label: 'AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL=turbo',
+        argv: BASE_ARGS,
+        env: { AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'turbo' },
+      },
+    ];
+
+    for (const { label, argv, env } of cases) {
+      withReviewEnv({ CURSOR_API_KEY: 'cursor_test', ...env }, () => {
+        assert.throws(
+          () => loadConfig(argv),
+          (error: unknown) => {
+            assert.ok(error instanceof Error, label);
+            assert.match(error.message, /Invalid review level "turbo"/, label);
+            for (const level of ['quick', 'standard', 'deep']) {
+              assert.ok(error.message.includes(level), `${label}: missing valid level ${level}`);
+            }
+            return true;
+          },
+        );
+      });
+    }
+  });
+
   it('prefers CLI --review-level over AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL', () => {
     withReviewEnv(
       { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'deep' },

@@ -570,6 +570,66 @@ describe('opencode-v2 session contract', () => {
     });
   });
 
+  it('sums token metrics across all assistant messages in a multi-turn tool session', () => {
+    const turn = resolveOpencodeV2AssistantTurn([
+      { type: 'user', id: 'user-1', content: [{ type: 'text', text: 'Review this PR' }] },
+      {
+        type: 'assistant',
+        id: 'assistant-1',
+        finish: 'tool-calls',
+        content: [{ type: 'tool', text: '' }],
+        tokens: { input: 1200, output: 300, cache: { read: 100, write: 40 } },
+      },
+      { type: 'tool', id: 'tool-1', content: [{ type: 'text', text: 'tool output' }] },
+      {
+        type: 'assistant',
+        id: 'assistant-2',
+        finish: 'tool-calls',
+        content: [{ type: 'tool', text: '' }],
+        tokens: { input: 800, output: 150, cache: { read: 50, write: 10 } },
+      },
+      { type: 'tool', id: 'tool-2', content: [{ type: 'text', text: 'more output' }] },
+      {
+        type: 'assistant',
+        id: 'assistant-3',
+        finish: 'stop',
+        content: [
+          { type: 'reasoning', text: 'final reasoning' },
+          { type: 'text', text: '{"reviews":[]}' },
+        ],
+        tokens: { input: 500, output: 80, cache: { read: 20, write: 5 } },
+      },
+    ]);
+
+    assert.equal(turn.runId, 'assistant-3');
+    assert.equal(turn.status, 'stop');
+    assert.equal(turn.fullText, '{"reviews":[]}');
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.inputTokens], 2500);
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.outputTokens], 530);
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.totalTokens], 3030);
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.cacheReadTokens], 170);
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.cacheWriteTokens], 55);
+  });
+
+  it('ignores assistant turns without token metadata when summing multi-turn metrics', () => {
+    const turn = resolveOpencodeV2AssistantTurn([
+      { type: 'assistant', id: 'assistant-1', content: [{ type: 'text', text: 'first' }] },
+      {
+        type: 'assistant',
+        id: 'assistant-2',
+        finish: 'stop',
+        content: [{ type: 'text', text: '{"reviews":[]}' }],
+        tokens: { input: 40, output: 10 },
+      },
+    ]);
+
+    assert.equal(turn.runId, 'assistant-2');
+    assert.equal(turn.fullText, '{"reviews":[]}');
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.inputTokens], 40);
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.outputTokens], 10);
+    assert.equal(turn.metrics[ENGINE_METRIC_KEYS.totalTokens], 50);
+  });
+
   it('uses the last assistant message in the context', () => {
     const turn = resolveOpencodeV2AssistantTurn([
       { type: 'assistant', id: 'assistant-1', content: [{ type: 'text', text: 'first' }] },
