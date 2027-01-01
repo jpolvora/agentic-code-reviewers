@@ -6,11 +6,10 @@ source: github
 sourceIssue: 43
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/43
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: mid
 ---
-
 # Finding origin and kind counting rules
 
 Goal: tag every finding with where it came from (`origin`) and how much it matters (`kind`), then count only what should drive review rounds and auto-fix.
