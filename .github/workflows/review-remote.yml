@@ -28,6 +28,7 @@
 # OpenCode v2 (aliases: opencode2, opencode-2; engine matching is case-insensitive):
 #       with:
 #         engine: opencode-v2
+#         model: ''                      # empty = engine default
 #         report_path: review-report.json   # optional; resolved against the consumer workspace
 #         upload_report_artifact: true      # optional; requires report_path
 #       secrets:
@@ -49,7 +50,7 @@ on:
       model:
         description: LLM model (empty = engine default)
         type: string
-        default: composer-2.5
+        default: ''
       runner_repository:
         description: Runner repository (owner/repo)
         type: string
@@ -87,7 +88,7 @@ on:
         type: string
         default: ''
       custom_prompt:
-        description: Custom prompt file or inline string (stack Custom)
+        description: Custom prompt file or inline string (requires stack Custom)
         type: string
         default: ''
       include_patterns:

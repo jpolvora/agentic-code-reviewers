@@ -21,6 +21,11 @@
 #   pull_request:
 #     types: [opened, synchronize, reopened]
 #   workflow_dispatch:
+#     inputs:
+#       pr_number:
+#         description: PR number
+#         required: true
+#         type: string
 # permissions:
 #   pull-requests: write
 #   contents: read
@@ -28,9 +33,14 @@
 #   review:
 #     uses: jpolvora/agentic-code-reviewers/.github/workflows/review-remote.yml@release
 #     with:
-#       engine: opencode-v2              # cursor-sdk | opencode | opencode-v2 (+ aliases)
+#       pr_number: ${{ github.event.inputs.pr_number || '' }}  # workflow_dispatch only; empty on pull_request events
+#       engine: opencode-v2              # cursor-sdk | opencode | opencode-v2 (aliases: cursor=cursor-sdk, opencode2/opencode-2=opencode-v2; opencode=v1)
+#       model: ''                        # empty = engine default
 #       variant: high                    # optional reasoning effort
-#       custom_prompt: REVIEW.md         # optional repo policy file (base ref)
+#       # Root REVIEW.md is loaded from the base ref automatically; omit custom_prompt for it.
+#       # To use a custom prompt instead, uncomment both lines together:
+#       # stack: Custom                  # required together with custom_prompt
+#       # custom_prompt: REVIEW.md       # requires stack: Custom (base ref)
 #       extra_exclude_patterns: '**/generated/**'  # optional
 #       report_path: review-report.json  # optional; workspace-relative or absolute
 #       upload_report_artifact: true     # optional; requires report_path

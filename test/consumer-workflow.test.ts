@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
+import { loadConfig } from '../src/config.js';
+import { parseEngineName } from '../src/engine/index.js';
 
 const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REMOTE_WORKFLOW = readWorkflow('.github/workflows/review-remote.yml');
@@ -27,6 +29,36 @@ function readWorkflow(relativePath: string): string {
 
 function lines(text: string): string[] {
   return text.split(/\r?\n/);
+}
+
+function consumerExampleOptionA(): { raw: string; uncommented: string } {
+  const example = readWorkflow('examples/consumer-github-workflow.yml');
+  const end = example.indexOf('# File 1:');
+  assert.ok(end > 0, 'example must keep the Option A block before File 1');
+  const raw = example.slice(example.indexOf('# name: Agentic Code Review'), end);
+  // Simulate the documented copy: strip exactly one leading "# " from each line.
+  const uncommented = lines(raw).map((line) => line.replace(/^# ?/, '')).join('\n');
+  return { raw, uncommented };
+}
+
+function withIsolatedEngineEnv(action: () => void): void {
+  const keys = [
+    'AGENTIC_CODE_REVIEWERS_MODEL', 'AGENTIC_CODE_REVIEWERS_ENGINE', 'AGENTIC_CODE_REVIEWERS_STACK',
+    'AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT', 'CURSOR_API_KEY', 'OPENCODE_API_KEY',
+    'GITHUB_ACTIONS', 'GITHUB_REF', 'GITHUB_REPOSITORY', 'GITHUB_TOKEN', 'GH_TOKEN',
+  ];
+  const previous = new Map(keys.map((key) => [key, process.env[key]]));
+  for (const key of keys) delete process.env[key];
+  process.env.OPENCODE_API_KEY = 'test-opencode-key';
+  process.env.CURSOR_API_KEY = 'test-cursor-key';
+  try {
+    action();
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 }
 
 function stepBounds(workflow: string, stepName: RegExp): { start: number; end: number } | undefined {
@@ -661,5 +693,200 @@ describe('consumer reusable workflow contract', () => {
         `release.yml must not contain Portuguese text: "${portuguese}"`,
       );
     }
+  });
+
+  it('R2-CR-001 regression: empty workflow model default resolves a valid model per engine via loadConfig', () => {
+    const declaration = REMOTE_WORKFLOW.match(/^      model:\s*\n(?:^        .*\n)*/m);
+    assert.ok(declaration, 'expected the model input declaration');
+    assert.match(
+      declaration[0],
+      /^\s+default:\s*''\s*$/m,
+      'model input must default to empty so the runner omits --model and each engine resolves its own default',
+    );
+
+    const header = REMOTE_WORKFLOW.slice(0, REMOTE_WORKFLOW.indexOf('\nname: Review'));
+    assert.ok(header.includes("model: ''"), 'review-remote.yml OpenCode v2 header example must pass an empty model');
+    const { uncommented } = consumerExampleOptionA();
+    assert.match(uncommented, /^\s+model:\s*''\s+# empty = engine default/m, 'example Option A must pass an empty model for opencode-v2');
+    assert.match(uncommented, /^\s+engine:\s*opencode-v2(?:\s+#.*)?$/m, 'example Option A must select opencode-v2');
+
+    withIsolatedEngineEnv(() => {
+      // The documented opencode-v2 caller config (no --model, as the workflow forwards an empty default).
+      const v2 = loadConfig(['--dry-run', '--source-branch', 'refs/heads/feature', '--engine', 'opencode-v2']);
+      assert.equal(v2.engine, 'opencode-v2');
+      assert.match(v2.model, /^\S+\/\S+$/, 'opencode-v2 must resolve its provider/model default, not the Cursor model');
+      assert.notEqual(v2.model, 'composer-2.5');
+
+      const v1 = loadConfig(['--dry-run', '--source-branch', 'refs/heads/feature', '--engine', 'opencode']);
+      assert.match(v1.model, /^\S+\/\S+$/, 'opencode v1 must resolve its provider/model default');
+
+      // Cursor parity: the empty workflow default still resolves the Cursor default in the runner.
+      const cursor = loadConfig(['--dry-run', '--source-branch', 'refs/heads/feature', '--engine', 'cursor-sdk']);
+      assert.equal(cursor.model, 'composer-2.5');
+
+      // The guard that made the old default fatal stays intact for an explicit invalid value.
+      assert.throws(
+        () => loadConfig(['--dry-run', '--source-branch', 'refs/heads/feature', '--engine', 'opencode-v2', '--model', 'composer-2.5']),
+        /inválido/i,
+      );
+    });
+  });
+
+  it('R2-CR-002 regression: Option A dispatch example supplies pr_number and docs say to copy only that block', () => {
+    const { uncommented } = consumerExampleOptionA();
+    assert.match(
+      uncommented,
+      /workflow_dispatch:\s*\n\s+inputs:\s*\n\s+pr_number:/,
+      'Option A workflow_dispatch must declare a pr_number input',
+    );
+    assert.match(uncommented, /pr_number:\s*\n\s+description:\s*PR number/);
+    assert.match(uncommented, /pr_number:\s*\n(?:\s+[^\n]*\n)*?\s+required:\s*true/);
+    assert.match(
+      uncommented,
+      /^\s+pr_number:\s*\$\{\{\s*github\.event\.inputs\.pr_number\s*\|\|\s*''\s*\}\}/m,
+      'Option A must forward the dispatch pr_number to the reusable workflow (empty on pull_request events)',
+    );
+
+    const workflowsDoc = readWorkflow('docs/workflows.md');
+    assert.ok(
+      workflowsDoc.includes('Copy only the Option A block'),
+      'docs/workflows.md must tell consumers to copy only the Option A block, not the whole example file',
+    );
+    const readme = readWorkflow('README.md');
+    assert.ok(
+      readme.includes('Copie apenas o bloco Option A'),
+      'README must tell consumers to copy only the Option A block, not the whole example file',
+    );
+  });
+
+  it('R2-CR-002 regression: runner script resolves a dispatch-supplied pr_number via gh and omits an empty model', () => {
+    const runner = stepBlocks(REMOTE_WORKFLOW).find((block) => /name:\s*.*Run code reviewer/i.test(block.header));
+    assert.ok(runner, 'expected a "Run code reviewer" step');
+
+    const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-stubs-'));
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-cwd-'));
+    try {
+      fs.writeFileSync(
+        path.join(stubDir, 'gh'),
+        "#!/bin/sh\nprintf '%s\\n' '{\"headRefName\":\"feat/x\",\"baseRefName\":\"main\"}'\n",
+        { mode: 0o755 },
+      );
+      fs.writeFileSync(
+        path.join(stubDir, 'curl'),
+        [
+          '#!/bin/sh',
+          'out=""',
+          'prev=""',
+          'for a in "$@"; do',
+          '  if [ "$prev" = "-o" ]; then out="$a"; fi',
+          '  prev="$a"',
+          'done',
+          "printf '%s\\n' '#!/bin/sh' 'echo \"RUNNER:$@\"' > \"$out\"",
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const run = runBashScript(runner.script, {
+        PATH: `${stubDir}:${process.env.PATH ?? ''}`,
+        REPOSITORY: 'owner/repo',
+        AGENTIC_CODE_REVIEWERS_ENGINE: 'opencode-v2',
+        RUNNER_MODEL: '',
+        PR_NUMBER: '42',
+        INPUT_PR_NUMBER: '42',
+        SOURCE_BRANCH: '',
+        INPUT_SOURCE_BRANCH: '',
+        TARGET_BRANCH: '',
+        INPUT_TARGET_BRANCH: '',
+        RUNNER_SCRIPT_URL: 'https://example.invalid/run.sh',
+        VARIANT: '',
+        STACK: '',
+        CUSTOM_PROMPT: '',
+        INCLUDE_PATTERNS: '',
+        EXTRA_EXCLUDE_PATTERNS: '',
+        MAX_ROUNDS: '',
+        TIMEOUT_MS: '',
+        PARALLEL_CHUNKS: '',
+        VERBOSE: '',
+        RUNNER_SHA256: '',
+        VERIFY_FINDINGS: '',
+        REVIEW_POLICY_REF: '',
+        REVIEW_LEVEL: '',
+        MAX_MINOR: '',
+        MAX_TOKENS_PER_RUN: '',
+        REPORT_PATH: '',
+      }, workspace);
+
+      assert.equal(run.status, 0, `runner script must succeed for a dispatch pr_number: ${run.stdout}`);
+      assert.match(run.stdout, /--pr-id 42\b/, 'runner must receive the dispatch pr_number');
+      assert.match(run.stdout, /--source-branch feat\/x\b/, 'source branch must resolve via gh pr view');
+      assert.match(run.stdout, /--target-branch main\b/, 'target branch must resolve via gh pr view');
+      assert.doesNotMatch(run.stdout, /--model\b/, 'an empty model input must not forward --model to the runner');
+    } finally {
+      fs.rmSync(stubDir, { recursive: true, force: true });
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it('R2-CR-003 regression: Option A custom_prompt example is paired with stack Custom or stays commented for auto-loaded REVIEW.md', () => {
+    const { raw, uncommented } = consumerExampleOptionA();
+    const activeLines = lines(uncommented).filter((line) => line.trim() !== '' && !/^\s*#/.test(line));
+    const customIndex = activeLines.findIndex((line) => /^\s*custom_prompt:/.test(line));
+    if (customIndex >= 0) {
+      assert.ok(
+        activeLines.slice(0, customIndex).some((line) => /^\s*stack:\s*Custom\s*$/.test(line)),
+        'an active custom_prompt line must be preceded by an active stack: Custom line',
+      );
+    }
+    assert.match(
+      raw,
+      /Root REVIEW\.md is loaded from the base ref automatically; omit custom_prompt for it\./,
+      'example must explain that root REVIEW.md needs no custom_prompt',
+    );
+    assert.match(raw, /#\s*stack:\s*Custom/, 'example must show the paired stack: Custom line');
+    assert.match(raw, /#\s*custom_prompt:\s*REVIEW\.md/, 'example must show the paired custom_prompt line');
+
+    assert.ok(
+      REMOTE_WORKFLOW.includes('Custom prompt file or inline string (requires stack Custom)'),
+      'review-remote.yml must state that custom_prompt requires stack: Custom',
+    );
+    assert.ok(
+      readWorkflow('docs/workflows.md').includes('`custom_prompt` requires `stack: Custom`'),
+      'docs/workflows.md must state that custom_prompt requires stack: Custom',
+    );
+    assert.ok(
+      readWorkflow('README.md').includes('`custom_prompt` exige `stack: Custom`'),
+      'README must state that custom_prompt requires stack: Custom',
+    );
+  });
+
+  it('R2-CR-004 regression: README alias list matches the engine registry (opencode selects v1, not v2)', () => {
+    assert.equal(parseEngineName('opencode'), 'opencode');
+    assert.equal(parseEngineName('opencode2'), 'opencode-v2');
+    assert.equal(parseEngineName('opencode-2'), 'opencode-v2');
+
+    const readme = readWorkflow('README.md');
+    const readmeStart = readme.indexOf('examples/consumer-github-workflow.yml');
+    const readmeEnd = readme.indexOf('Opção B', readmeStart);
+    assert.ok(readmeStart >= 0 && readmeEnd > readmeStart, 'README Option A section must exist');
+    const readmeOptionA = readme.slice(readmeStart, readmeEnd);
+    assert.doesNotMatch(readmeOptionA, /aliases aceitos:\s*`opencode`,/, 'README must not list opencode as an opencode-v2 alias');
+    assert.match(readmeOptionA, /aliases de `opencode-v2`: `opencode2`, `opencode-2`/, 'README must list only the v2 aliases for opencode-v2');
+    assert.match(
+      readmeOptionA,
+      /`engine: opencode` seleciona o adaptador OpenCode v1/,
+      'README must state that engine: opencode selects the v1 adapter',
+    );
+
+    // Sibling surfaces reviewed for the same mislabel shape.
+    assert.match(
+      readWorkflow('docs/workflows.md'),
+      /opencode2\/opencode-2=opencode-v2; opencode=v1/,
+      'docs/workflows.md must keep opencode on the v1 side of the alias list',
+    );
+    const { uncommented } = consumerExampleOptionA();
+    assert.match(uncommented, /opencode2\/opencode-2=opencode-v2; opencode=v1/, 'example must keep opencode on the v1 side');
+    const header = REMOTE_WORKFLOW.slice(0, REMOTE_WORKFLOW.indexOf('\nname: Review'));
+    assert.ok(header.includes('(aliases: opencode2, opencode-2;'), 'workflow header must list only the v2 aliases');
   });
 });
