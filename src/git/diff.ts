@@ -100,7 +100,7 @@ export function tryResolveTargetRef(cwd: string, targetBranch: string): string |
   const short = toShortRef(trimmed);
   const candidates = [
     ...new Set(
-      [trimmed, short, `refs/heads/${short}`, `origin/${short}`, remoteTrackingRef(short)].filter(Boolean),
+      [remoteTrackingRef(short), `origin/${short}`, trimmed, short, `refs/heads/${short}`].filter(Boolean),
     ),
   ];
   for (const candidate of candidates) {
@@ -326,11 +326,11 @@ export function getAllChangedPathsIncludingDeletions(
   };
 
   collectNameStatus(
-    runGitOptional(cwd, ['diff', '--name-status', '-z', '--diff-filter=AMRD', diffRange]),
+    runGitOptional(cwd, ['diff', '--name-status', '-z', '--diff-filter=AMRDTC', diffRange]),
   );
   if (options.includeUncommitted) {
     collectNameStatus(
-      runGitOptional(cwd, ['diff', '--name-status', '-z', '--diff-filter=AMRD', 'HEAD']),
+      runGitOptional(cwd, ['diff', '--name-status', '-z', '--diff-filter=AMRDTC', 'HEAD']),
     );
     collected.push(...getUntrackedFileNames(cwd));
   }

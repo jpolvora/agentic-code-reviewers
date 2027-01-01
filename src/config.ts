@@ -1312,7 +1312,7 @@ function looksLikeCustomPromptFilePath(customPromptVal: string, repoRoot: string
     trimmed.startsWith('/') ||
     trimmed.startsWith('\\') ||
     ((trimmed.endsWith('.md') || trimmed.endsWith('.txt')) &&
-      (trimmed.includes('/') || trimmed.includes('\\')))
+      !/\s/.test(trimmed))
   );
 }
 
