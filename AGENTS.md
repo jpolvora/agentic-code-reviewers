@@ -120,6 +120,8 @@ The runner tracks iterations via the `<!-- reviewer-round-state -->` marker. Whe
 
 The runner excludes itself from the diff by default (avoids loops). Set `AGENTIC_CODE_REVIEWERS_REVIEW_SELF=true` to review the runner's own codebase — includes the runner folder in the diff and merges `**/*.yml`, `**/*.yaml`, `**/*.sh` into the stack includes (unless `INCLUDE_PATTERNS` is explicitly set).
 
+**Base-ref review policy (`REVIEW.md`):** root `REVIEW.md` and any repo-local `--custom-prompt` load from `gitContext.targetRef` via `git show` (`src/project/review-policy.ts`, cap 20,000 chars) in default `base` mode — never from the PR-head working tree; `head` opts into the working tree with a warning, `none` skips loading, and an unresolvable base ref proceeds without policy plus a prominent warning. The run log reports the policy source ref and short SHA-256 hash whenever a policy file is loaded, and PR edits to `REVIEW.md`/`AGENTS.md`/`.cursor/rules/**`/the configured custom-prompt path are detected on the pre-filter `allChangedFiles` and warned. The prompt states fixed precedence (runner system contract > operator CLI/env > base-ref policy > built-in stack prompt > PR-head harness as advisory only); repository policy cannot override read-only mode, the JSON contract, safe-outputs gates, or operator flags. `--stack none` is a generic stack (`**/*`, no built-in prompt) and `--stack Custom` without `--custom-prompt` is satisfied by a base-ref `REVIEW.md`.
+
 **Diff packing and prompt log collapsing:** when the diff exceeds `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES` (default `100000`), `buildDiffPromptSection` (`src/git/diff-prompt.ts`) packs files in 3-tier priority order — Tier 1 production code and config files first, Tier 2 test files second, and Tier 3 markdown, docs, and specs last — with alphabetical ordering inside each tier. An oversized file is skipped, listed with its patch size in the English diff header, and packing continues with smaller files; diffs that fit keep the full unified diff unchanged. `logAgentPromptBeforeSend` (`src/agent/log-prompt.ts`) wraps the emitted prompt in collapsible `::group::` / `::endgroup::` markers with English labels on GitHub Actions (`GITHUB_ACTIONS=true`), keeps `##[group]` / `##[endgroup]` on Azure Pipelines, and stays ungrouped on a local terminal.
 
 ### Environment Variables
@@ -144,6 +146,7 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 | `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` | — | Review-level preset `quick` \| `standard` \| `deep` (CLI `--review-level` wins); unknown values fail fast naming the valid levels before workspace preparation |
 | `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` | `0` | Optional token budget per run (`0` = disabled). Parallel chunks run sequentially and stop launching further chunks once cumulative tokens exceed the budget (marking the run `partial`); single-session runs cannot abort mid-engine and rely on a preflight warning plus post-run reporting |
 | `AGENTIC_CODE_REVIEWERS_REVIEW_SELF` | `false` | Include runner in diff (CI of this repo) |
+| `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF` | `base` | Ref mode for root `REVIEW.md` / repo-local `--custom-prompt` (`base` \| `head` \| `none`; CLI `--review-policy-ref` wins) |
 
 **Advanced** (defaults OK — see README § Advanced Configuration): OpenCode hostname/port/agent/bin (v2 omits `OPENCODE_AGENT` when unset; log level defaults to `info` on v2 and `DEBUG` on v1), v1/v2 CLI pins (`AGENTIC_CODE_REVIEWERS_OPENCODE_BIN`, `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_INACTIVITY_MS` (default `600000`), `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_PROBE_MS` (default `300000`), log/stream-reasoning, `VARIANT`, `VERBOSE`, `TIMEOUT_MS`, `SCORE_MIN`, `DIFF_MAX_BYTES`, `SAFE_OUTPUTS`, `PARALLEL_CHUNKS`, `MCP_ENABLED`, `MAX_ROUNDS`, `STACK`, `INCLUDE_PATTERNS`, `SANDBOX`, etc.
 
@@ -198,6 +201,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `src/ado/` | Gate (`gate.ts`), validation (`review-validation.ts`), safe outputs (`safe-outputs.ts`), formatting (`format-thread.ts`), rounds (`round-state.ts`), comment posting (`post-comments.ts`). |
 | `src/orchestrator/` | In-process parallelism (`parallel-runner.ts`), merge (`merge-reviews.ts`), optional meta-reviewer. |
 | `src/mcp/` | Read-only context tools (`review-tools.ts`) and prompt injection. |
+| `src/project/review-policy.ts` | Base-ref `REVIEW.md`/repo-local `--custom-prompt` loading (`git show` from `targetRef`, 20k cap, SHA-256) and pre-filter policy-change detection. |
 | `skills/stacks/` | Per-stack Markdown recommendations (loaded by the runner). |
 | `skills/SYSTEM_PROMPT.md` | JSON contract, score, severity, publishing policy. |
 | `skills/CODE_REVIEW.md` | Generic code review harness (injected into the prompt). |

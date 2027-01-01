@@ -73,6 +73,7 @@ export const ENV = {
   AUTO_FIX_BUILD_COMMAND: primaryKey('AUTO_FIX_BUILD_COMMAND'),
   DIFF_MAX_BYTES: primaryKey('DIFF_MAX_BYTES'),
   REVIEW_LEVEL: primaryKey('REVIEW_LEVEL'),
+  REVIEW_POLICY_REF: primaryKey('REVIEW_POLICY_REF'),
   MAX_TOKENS_PER_RUN: primaryKey('MAX_TOKENS_PER_RUN'),
 } as const;
 
@@ -134,5 +135,6 @@ export const env = {
   autoFixBuildCommand: () => readEnv('AUTO_FIX_BUILD_COMMAND'),
   diffMaxBytes: () => readEnv('DIFF_MAX_BYTES') ?? readEnv('MAX_DIFF_BYTES'),
   reviewLevel: () => readEnv('REVIEW_LEVEL'),
+  reviewPolicyRef: () => readEnv('REVIEW_POLICY_REF'),
   maxTokensPerRun: () => readEnv('MAX_TOKENS_PER_RUN'),
 } as const;

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { describe, it } from 'node:test';
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isUnexpandedPipelineMacro, loadConfig } from '../src/config.js';
+import { getDiffBreakdown } from '../src/git/diff.js';
 
 /** Evita poluição quando os testes rodam dentro de GitHub Actions (ex.: GITHUB_REF em PR). */
 const ISOLATED_CI_ENV: Record<string, undefined> = {
@@ -1209,5 +1215,432 @@ describe('review level presets', () => {
         'default scoreMin must not leak into a quick preset prompt',
       );
     });
+  });
+});
+
+describe('base-ref review policy (AC1, AC2, AC3, INV1, INV2)', () => {
+  const RUNNER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const BASE_REVIEW_SENTINEL = 'BASE_REVIEW_POLICY_TRUSTED';
+  const HEAD_REVIEW_SENTINEL = 'PR_HEAD_UNTRUSTED_REVIEW_POLICY';
+  const BASE_CUSTOM_SENTINEL = 'BASE_CUSTOM_PROMPT_TRUSTED';
+  const HEAD_CUSTOM_SENTINEL = 'PR_HEAD_UNTRUSTED_CUSTOM_PROMPT';
+  const POLICY_FILES: Record<string, string> = {
+    'REVIEW.md': BASE_REVIEW_SENTINEL,
+    'AGENTS.md': 'BASE_AGENTS_POLICY_TRUSTED',
+    '.github/agentic-code-reviewers-prompt.md': BASE_CUSTOM_SENTINEL,
+    '.cursor/rules/custom.mdc': 'BASE_CURSOR_RULE_TRUSTED',
+  };
+
+  function gitIn(cwd: string, args: string[]): void {
+    const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+    if (result.status !== 0) {
+      throw new Error(`git ${args.join(' ')} failed: ${result.stderr ?? ''}`);
+    }
+  }
+
+  function createPolicyRepo(editedPath: string): {
+    repoRoot: string;
+    cleanup: () => void;
+    git: (args: string[]) => void;
+  } {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'acr-base-policy-'));
+    const git = (args: string[]) => gitIn(repoRoot, args);
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    for (const [relativePath, content] of Object.entries(POLICY_FILES)) {
+      const full = join(repoRoot, relativePath);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, `${content}\n`, 'utf8');
+    }
+    git(['add', '.']);
+    git(['commit', '-m', 'base policy']);
+
+    git(['checkout', '-b', 'feature']);
+    const headSentinel =
+      editedPath === 'REVIEW.md'
+        ? HEAD_REVIEW_SENTINEL
+        : editedPath === '.github/agentic-code-reviewers-prompt.md'
+          ? HEAD_CUSTOM_SENTINEL
+          : `PR_HEAD_UNTRUSTED_${editedPath.replace(/[^A-Za-z0-9]/g, '_')}`;
+    const headFull = join(repoRoot, editedPath);
+    mkdirSync(dirname(headFull), { recursive: true });
+    writeFileSync(headFull, `${headSentinel}\n`, 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'pr edits policy']);
+
+    return { repoRoot, cleanup: () => rmSync(repoRoot, { recursive: true, force: true }), git };
+  }
+
+  function runReviewerCli(repoRoot: string, extraArgs: string[] = []): string {
+    const isolated: Record<string, string | undefined> = {
+      ...process.env,
+      ...ISOLATED_CI_ENV,
+      NODE_TEST_CONTEXT: undefined,
+      CURSOR_API_KEY: undefined,
+      AGENTIC_CODE_REVIEWERS_ENGINE: 'opencode',
+      AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF: 'base',
+      AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT: undefined,
+      SYSTEM_PULLREQUEST_SOURCEBRANCH: undefined,
+      SYSTEM_PULLREQUEST_TARGETBRANCH: undefined,
+    };
+    const env = Object.fromEntries(
+      Object.entries(isolated).filter(([, value]) => value !== undefined),
+    ) as NodeJS.ProcessEnv;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        join(RUNNER_ROOT, 'src/index.ts'),
+        '--dry-run',
+        '--repo-root',
+        repoRoot,
+        '--source-branch',
+        'refs/heads/feature',
+        '--target-branch',
+        'refs/heads/main',
+        ...extraArgs,
+      ],
+      { cwd: RUNNER_ROOT, env, encoding: 'utf8', timeout: 60_000 },
+    );
+    return `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  }
+
+  it('AC1: --review-policy-ref defaults to base, CLI wins over env, and invalid modes fail fast', () => {
+    const BASE_ARGS = ['--dry-run', '--source-branch', 'refs/heads/feature'];
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF: undefined },
+      () => {
+        assert.equal((loadConfig(BASE_ARGS) as any).reviewPolicyRef, 'base');
+      },
+    );
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF: 'head' },
+      () => {
+        assert.equal((loadConfig(BASE_ARGS) as any).reviewPolicyRef, 'head');
+        assert.equal(
+          (loadConfig([...BASE_ARGS, '--review-policy-ref', 'none']) as any).reviewPolicyRef,
+          'none',
+        );
+        assert.equal(
+          (loadConfig([...BASE_ARGS, '--review-policy-ref=base']) as any).reviewPolicyRef,
+          'base',
+        );
+        assert.throws(
+          () => loadConfig([...BASE_ARGS, '--review-policy-ref=turbo']),
+          (error: unknown) => {
+            assert.ok(error instanceof Error);
+            for (const mode of ['base', 'head', 'none']) {
+              assert.ok(error.message.includes(mode), `missing valid mode ${mode}`);
+            }
+            return true;
+          },
+        );
+      },
+    );
+  });
+
+  it('AC1 + INV2: base mode loads REVIEW.md and repo-local --custom-prompt from targetRef with repo-root containment', async () => {
+    const { repoRoot, cleanup } = createPolicyRepo('REVIEW.md');
+    const outsidePath = join(tmpdir(), `acr-outside-policy-${Date.now()}.md`);
+    writeFileSync(outsidePath, 'OUTSIDE_SECRET_MUST_NOT_BE_READ', 'utf8');
+    try {
+      const { loadReviewPolicy, loadBaseRefFile } = (await import(
+        '../src/project/review-policy.js'
+      )) as any;
+
+      const policy = await loadReviewPolicy(repoRoot, 'refs/heads/main', 'base');
+      assert.equal(policy.present, true);
+      assert.ok(policy.content.includes(BASE_REVIEW_SENTINEL));
+      assert.ok(!policy.content.includes(HEAD_REVIEW_SENTINEL), 'PR-head REVIEW.md must not be read');
+      assert.ok(String(policy.sourceRef).includes('main'));
+      assert.equal(policy.truncated, false);
+      assert.match(policy.sha256, /^[a-f0-9]{8,64}$/);
+
+      // External consumer path: jpolvora/spec-driven-workflow .github/agentic-code-reviewers-prompt.md
+      const custom = await loadBaseRefFile(
+        repoRoot,
+        'refs/heads/main',
+        '.github/agentic-code-reviewers-prompt.md',
+        'base',
+        20_000,
+      );
+      assert.equal(custom.present, true);
+      assert.ok(custom.content.includes(BASE_CUSTOM_SENTINEL));
+      assert.ok(!custom.content.includes(HEAD_CUSTOM_SENTINEL));
+
+      await assert.rejects(
+        () => loadBaseRefFile(repoRoot, 'refs/heads/main', '../outside-policy.md', 'base', 20_000),
+        'path traversal must be blocked before git show',
+      );
+    } finally {
+      rmSync(outsidePath, { force: true });
+      cleanup();
+    }
+  });
+
+  it('AC1: oversized base REVIEW.md is capped at 20000 characters with a visible truncation note', async () => {
+    const { repoRoot, cleanup, git } = createPolicyRepo('REVIEW.md');
+    try {
+      git(['checkout', 'main']);
+      writeFileSync(
+        join(repoRoot, 'REVIEW.md'),
+        `${BASE_REVIEW_SENTINEL}\n${'x'.repeat(25_000)}\nOVERFLOW_SENTINEL_TRUNCATED`,
+        'utf8',
+      );
+      git(['add', 'REVIEW.md']);
+      git(['commit', '-m', 'oversized base policy']);
+      git(['checkout', 'feature']);
+
+      const { loadReviewPolicy } = (await import('../src/project/review-policy.js')) as any;
+      const policy = await loadReviewPolicy(repoRoot, 'refs/heads/main', 'base');
+      assert.equal(policy.present, true);
+      assert.equal(policy.truncated, true);
+      assert.ok(policy.content.includes(BASE_REVIEW_SENTINEL));
+      assert.match(policy.content, /truncat/i);
+      assert.ok(policy.content.length <= 20_200, `policy content not capped: ${policy.content.length}`);
+      assert.ok(!policy.content.includes('OVERFLOW_SENTINEL_TRUNCATED'));
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('AC3: unresolvable base ref in base mode yields exact empty fallback, warns, and never reads PR-head copy', async () => {
+    const { repoRoot, cleanup } = createPolicyRepo('REVIEW.md');
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    const originalError = console.error;
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '));
+    console.error = (...args: unknown[]) => warnings.push(args.join(' '));
+    try {
+      const { loadReviewPolicy } = (await import('../src/project/review-policy.js')) as any;
+      const policy = await loadReviewPolicy(repoRoot, 'refs/heads/nonexistent-base-ref', 'base');
+      assert.equal(policy.present, false);
+      assert.equal(policy.content, '');
+      assert.ok(!JSON.stringify(policy).includes(HEAD_REVIEW_SENTINEL));
+      const warningText = `${warnings.join('\n')}\n${String(policy.warning ?? '')}`;
+      assert.match(warningText, /warn|⚠|cannot|could not|failed|unresolvable/i);
+      assert.ok(warningText.includes('nonexistent-base-ref'));
+    } finally {
+      console.warn = originalWarn;
+      console.error = originalError;
+      cleanup();
+    }
+  });
+
+  it('AC2 + INV1: pre-filter diffStats.allChangedFiles detects policy/harness edits hidden by BASE_EXCLUDE and warns', () => {
+    const cases = [
+      { path: 'REVIEW.md', cliArgs: [] as string[] },
+      {
+        path: '.github/agentic-code-reviewers-prompt.md',
+        cliArgs: ['--stack', 'custom', '--custom-prompt', '.github/agentic-code-reviewers-prompt.md'],
+      },
+      { path: 'AGENTS.md', cliArgs: [] as string[] },
+      { path: '.cursor/rules/custom.mdc', cliArgs: [] as string[] },
+    ];
+
+    for (const { path, cliArgs } of cases) {
+      const { repoRoot, cleanup } = createPolicyRepo(path);
+      try {
+        const breakdown = getDiffBreakdown(
+          repoRoot,
+          'refs/heads/main...refs/heads/feature',
+          ['**/*.cs', '**/*.ts'],
+          ['*.md'],
+        );
+        assert.ok(breakdown.allChangedFiles.includes(path), `${path} missing from allChangedFiles`);
+        assert.ok(!breakdown.filteredFiles.includes(path), `${path} must be excluded from filteredFiles`);
+
+        const output = runReviewerCli(repoRoot, cliArgs);
+        const warnLines = output
+          .split('\n')
+          .filter((line) => /\[WARN\]|⚠|WARNING/i.test(line));
+        assert.ok(warnLines.length > 0, `expected a prominent warning for ${path}`);
+        assert.ok(
+          warnLines.some(
+            (line) =>
+              /policy|review|agents|rules|prompt|harness/i.test(line) &&
+              (line.includes(path) || (path === '.cursor/rules/custom.mdc' && line.includes('.cursor/rules/'))),
+          ),
+          `policy-change warning must identify ${path}: ${warnLines.join(' | ')}`,
+        );
+        assert.ok(!output.includes(HEAD_REVIEW_SENTINEL), 'PR-head policy must never enter the run');
+      } finally {
+        cleanup();
+      }
+    }
+  });
+});
+
+describe('base-ref review policy workflows (AC4, AC5)', () => {
+  const RUNNER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const BASE_REVIEW = 'BASE_REVIEW_POLICY_TRUSTED\n';
+  const HEAD_REVIEW = 'PR_HEAD_UNTRUSTED_REVIEW_POLICY\n';
+  const CUSTOM_PROMPT_PATH = '.github/agentic-code-reviewers-prompt.md';
+  const BASE_CUSTOM = 'BASE_CUSTOM_PROMPT_TRUSTED\n';
+
+  function createPolicyRepo(withRootReview: boolean, withCustomPrompt: boolean): {
+    repoRoot: string;
+    cleanup: () => void;
+  } {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'acr-policy-workflow-'));
+    const git = (args: string[]) => {
+      const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+      if (result.status !== 0) {
+        throw new Error(`git ${args.join(' ')} failed: ${result.stderr ?? ''}`);
+      }
+    };
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    if (withRootReview) writeFileSync(join(repoRoot, 'REVIEW.md'), BASE_REVIEW, 'utf8');
+    if (withCustomPrompt) {
+      const full = join(repoRoot, CUSTOM_PROMPT_PATH);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, BASE_CUSTOM, 'utf8');
+    }
+    git(['add', '.']);
+    git(['commit', '-m', 'base policy']);
+    git(['checkout', '-b', 'feature']);
+    if (withRootReview) writeFileSync(join(repoRoot, 'REVIEW.md'), HEAD_REVIEW, 'utf8');
+    if (withCustomPrompt) writeFileSync(join(repoRoot, CUSTOM_PROMPT_PATH), 'PR_HEAD_UNTRUSTED_CUSTOM\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'pr edits policy']);
+    return { repoRoot, cleanup: () => rmSync(repoRoot, { recursive: true, force: true }) };
+  }
+
+  function runReviewerCli(repoRoot: string, extraArgs: string[] = []): string {
+    const isolated: Record<string, string | undefined> = {
+      ...process.env,
+      ...ISOLATED_CI_ENV,
+      NODE_TEST_CONTEXT: undefined,
+      CURSOR_API_KEY: undefined,
+      AGENTIC_CODE_REVIEWERS_ENGINE: 'opencode',
+      AGENTIC_CODE_REVIEWERS_STACK: undefined,
+      AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT: undefined,
+      AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF: undefined,
+      SYSTEM_PULLREQUEST_SOURCEBRANCH: undefined,
+      SYSTEM_PULLREQUEST_TARGETBRANCH: undefined,
+    };
+    const env = Object.fromEntries(
+      Object.entries(isolated).filter(([, value]) => value !== undefined),
+    ) as NodeJS.ProcessEnv;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        join(RUNNER_ROOT, 'src/index.ts'),
+        '--dry-run',
+        '--repo-root',
+        repoRoot,
+        '--source-branch',
+        'refs/heads/feature',
+        '--target-branch',
+        'refs/heads/main',
+        ...extraArgs,
+      ],
+      { cwd: RUNNER_ROOT, env, encoding: 'utf8', timeout: 60_000 },
+    );
+    return `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+  }
+
+  function assertPolicyLogLine(output: string, expectedContent: string, label: string): void {
+    const expectedHashes = [expectedContent, expectedContent.trimEnd()].map((content) =>
+      createHash('sha256').update(content, 'utf8').digest('hex'),
+    );
+    const line = output
+      .split('\n')
+      .find((l) => /sha256:[a-f0-9]{8,12}\b/i.test(l) && new RegExp(label, 'i').test(l));
+    assert.ok(line, `expected source ref and short SHA-256 log for ${label}:\n${output}`);
+    assert.match(line, /main/, `policy log must report the source ref: ${line}`);
+    const hash = line.match(/sha256:([a-f0-9]{8,12})\b/i)![1];
+    assert.ok(
+      expectedHashes.some((expected) => expected.startsWith(hash)),
+      `policy log hash mismatch: ${hash} vs ${expectedHashes.join(', ')}`,
+    );
+  }
+
+  it('AC4: run log reports policy source ref and short SHA-256 hash consistently across repeated runs', () => {
+    const { repoRoot, cleanup } = createPolicyRepo(true, false);
+    try {
+      const first = runReviewerCli(repoRoot);
+      assertPolicyLogLine(first, BASE_REVIEW, 'REVIEW\\.md');
+      const second = runReviewerCli(repoRoot);
+      assertPolicyLogLine(second, BASE_REVIEW, 'REVIEW\\.md');
+      assert.equal(
+        first.match(/sha256:([a-f0-9]{8,12})\b/i)![1],
+        second.match(/sha256:([a-f0-9]{8,12})\b/i)![1],
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('AC4: run log reports source ref and short SHA-256 hash for a loaded repo-local --custom-prompt policy', () => {
+    const { repoRoot, cleanup } = createPolicyRepo(false, true);
+    try {
+      const output = runReviewerCli(repoRoot, [
+        '--stack',
+        'custom',
+        '--custom-prompt',
+        CUSTOM_PROMPT_PATH,
+      ]);
+      assertPolicyLogLine(output, BASE_CUSTOM, 'agentic-code-reviewers-prompt\\.md|custom');
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('AC5: --stack none selects a generic stack with **/* include and no built-in stack prompt', () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'acr-stack-none-'));
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.join(' '));
+    try {
+      withEnv(
+        { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_STACK: undefined },
+        () => {
+          const config = loadConfig([
+            '--dry-run',
+            '--repo-root',
+            repoRoot,
+            '--source-branch',
+            'refs/heads/feature',
+            '--stack',
+            'none',
+          ]);
+          assert.equal(config.stackSource, 'cli');
+          assert.ok(!/ABP\/Angular/i.test(config.stack), `unexpected stack fallback: ${config.stack}`);
+          assert.equal(config.stackPromptPath, null);
+          assert.ok(config.includePatterns.includes('**/*'), `expected generic include, got ${config.includePatterns}`);
+          assert.ok(!warnings.join('\n').includes('Fallback ativado'), 'none stack must not trigger fallback');
+        },
+      );
+    } finally {
+      console.warn = originalWarn;
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('AC5: --stack none and Custom with base REVIEW.md avoid ABP/Angular fallback without --custom-prompt', () => {
+    const { repoRoot, cleanup } = createPolicyRepo(true, false);
+    try {
+      for (const stack of ['none', 'custom']) {
+        const output = runReviewerCli(repoRoot, ['--stack', stack]);
+        assert.ok(
+          !/Fallback ativado|AVISO DE CONFIGURAÇÃO DE STACK/i.test(output),
+          `--stack ${stack} triggered stack fallback:\n${output}`,
+        );
+        assert.ok(
+          !/requer a definição do parâmetro --custom-prompt|requer prompt customizado/i.test(output),
+          `--stack ${stack} must not require --custom-prompt when base REVIEW.md exists:\n${output}`,
+        );
+        assertPolicyLogLine(output, BASE_REVIEW, 'REVIEW\\.md');
+      }
+    } finally {
+      cleanup();
+    }
   });
 });

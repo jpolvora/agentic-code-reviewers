@@ -103,6 +103,8 @@ describe('Custom Stack and Prompts', () => {
             'custom',
             '--custom-prompt',
             tempFile,
+            '--review-policy-ref',
+            'head',
           ]);
           assert.equal(config.stack, 'Custom');
           assert.equal(config.customPromptContent, 'Conteúdo do arquivo temporário de prompt customizado');
@@ -455,6 +457,8 @@ describe('Custom Stack and Prompts', () => {
             'custom',
             '--custom-prompt',
             `./${promptFileName}`,
+            '--review-policy-ref',
+            'head',
           ]);
           assert.equal(config.stack, 'Custom');
           assert.equal(config.customPromptContent, promptBody);

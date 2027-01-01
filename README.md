@@ -219,8 +219,9 @@ Defaults sensatos — omita salvo necessidade explícita.
 | `AGENTIC_CODE_REVIEWERS_META_REVIEWER` | `false` | Segunda passagem LLM para filtrar candidatos paralelos. |
 | `AGENTIC_CODE_REVIEWERS_MCP_ENABLED` | `false` | Injeta ferramentas MCP read-only no prompt. |
 | `AGENTIC_CODE_REVIEWERS_PROMPT_MODULES` | auto | Força módulos `skills/tasks/*` (ex. `security,performance`). |
-| `AGENTIC_CODE_REVIEWERS_STACK` | autodetect | Stack ou `Custom`. |
+| `AGENTIC_CODE_REVIEWERS_STACK` | autodetect | Stack, `Custom` ou `none` (genérica, sem prompt de stack). |
 | `AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT` | — | Prompt quando `stack=Custom`. |
+| `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF` | `base` | Origem do `REVIEW.md`/`--custom-prompt` repo-local: `base` (branch alvo), `head` (working tree, com warning) ou `none`. |
 | `AGENTIC_CODE_REVIEWERS_INCLUDE_PATTERNS` | stack | Globs de inclusão (CSV). |
 | `AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS` | — | Globs extras de exclusão. |
 | `AGENTIC_CODE_REVIEWERS_REPO_ROOT` | auto | Raiz do repositório alvo. |
@@ -269,8 +270,9 @@ npm run review -- [argumentos]
 *   `--repo-root <CAMINHO>` : Define o diretório do repositório Git alvo (deve conter uma pasta `.git` válida).
 *   `--ado` ou `--gh` : Força a plataforma do provedor (Azure DevOps ou GitHub).
 *   `--org <NOME>`, `--project <NOME>`, `--repo <NOME>`, `--pr-id <ID>` : Passa o contexto do repositório e ID da Pull Request explicitamente para execução local.
-*   `--stack <NOME>` ou `--stack=<NOME>` : Define a stack tecnológica ativa para o review (`ABP/Angular`, `PHP/Laravel`, `Next.js/React`, `TypeScript`, `Custom`).
-*   `--custom-prompt <VAL>` : Caminho do arquivo ou string de prompt quando a stack é `Custom` (requerido para `--stack=Custom`).
+*   `--stack <NOME>` ou `--stack=<NOME>` : Define a stack tecnológica ativa para o review (`ABP/Angular`, `PHP/Laravel`, `Next.js/React`, `TypeScript`, `Custom`, `none`).
+*   `--custom-prompt <VAL>` : Caminho do arquivo ou string de prompt quando a stack é `Custom` (requerido para `--stack=Custom`, salvo quando existe um `REVIEW.md` na branch base).
+*   `--review-policy-ref <base|head|none>` : Origem da leitura do `REVIEW.md` e de `--custom-prompt` repo-local (default `base`: lido da branch alvo via `git show`, nunca da cópia do PR; `head`: working tree com warning explícito; `none`: não carrega). Equivalente à variável `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF`.
 *   `--include-patterns <VAL>` : Lista separada por vírgulas de padrões glob de inclusão (ex.: `**/*.py,**/*.go`). Sobrescreve o padrão de arquivos a incluir no diff.
 *   `--model <id>` : Modelo LLM — ID Cursor no engine `cursor-sdk` (`composer-2.5`) ou `provider/model` nos engines `opencode`/`opencode-v2` (`opencode-go/deepseek-v4-flash`). Sobrescreve `AGENTIC_CODE_REVIEWERS_MODEL`.
 *   `--variant <NAME>` ou `--variant=<NAME>` : Variante do modelo / reasoning effort no OpenCode (ex: `none`, `low`, `medium`, `high`, `max`). Sobrescreve `AGENTIC_CODE_REVIEWERS_VARIANT`.
@@ -355,7 +357,7 @@ Você pode definir a stack de três formas (em ordem de prioridade):
 Se você precisa rodar o revisor em um projeto cuja tecnologia/stack não está pré-definida nas opções padrão, ou se deseja ter total controle das diretrizes de revisão da stack, você pode utilizar a stack `Custom`.
 
 Quando a stack `Custom` é selecionada, o runner:
-1. **Requer** que você informe um prompt customizado via `--custom-prompt` (ou pela variável `AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT`).
+1. **Requer** que você informe um prompt customizado via `--custom-prompt` (ou pela variável `AGENTIC_CODE_REVIEWERS_CUSTOM_PROMPT`) — **ou** que exista um `REVIEW.md` na raiz lido da branch base (ver abaixo), caso em que `--custom-prompt` não é necessário nem ocorre fallback de stack.
 2. Adota, por padrão, a inclusão de todos os arquivos (`**/*`) no diff de revisão, a menos que seja definido o parâmetro `--include-patterns` (ou a variável `AGENTIC_CODE_REVIEWERS_INCLUDE_PATTERNS`).
 
 #### Exemplos de Linhas de Comando:
@@ -382,6 +384,12 @@ Quando a stack `Custom` é selecionada, o runner:
   export AGENTIC_CODE_REVIEWERS_INCLUDE_PATTERNS="**/*.rs,**/*.toml"
   npm run review -- --dry-run
   ```
+
+### 📄 Review policy (`REVIEW.md`) e stack `none`
+
+Um `REVIEW.md` na raiz calibra a revisão (prosa de calibração, máx. 20.000 caracteres) sem precisar de `--custom-prompt`. Por padrão (`--review-policy-ref base`), o arquivo — e qualquer `--custom-prompt` repo-local — é lido da **branch alvo** via `git show <targetRef>:<path>`, nunca da cópia alterada pelo PR; edições do PR em `REVIEW.md`, `AGENTS.md` ou `.cursor/rules/**` geram warning no log e a revisão usa a cópia da base. O log de execução reporta a ref de origem e o hash SHA-256 curto (`sha256:<12 hex>`) sempre que uma policy é carregada. Precedência fixa no prompt: contrato do runner (modo read-only, contrato JSON, safe-outputs) > flags CLI/env do operador > policy da base > prompt da stack > harness do PR como advisory — a policy do repositório **não** pode sobrescrever read-only, contrato JSON, safe-outputs nem flags do operador, nem altera `excludePatterns`/`protectedPatterns`.
+
+`--stack none` seleciona uma stack genérica (`**/*`, sem prompt de stack embutido) e `--stack Custom` com `REVIEW.md` da base dispensa `--custom-prompt`: nenhum dos dois dispara o fallback `ABP/Angular`. Modelo completo, precedência e template pronto de `REVIEW.md`: [`docs/workflows.md`](docs/workflows.md#base-ref-review-policy-reviewmd).
 
 ### 🔍 Estratégia de Autodetecção
 Quando ativada, a estratégia de autodetecção analisa a raiz do repositório (`repoRoot`) e infere a tecnologia baseada nas seguintes regras:

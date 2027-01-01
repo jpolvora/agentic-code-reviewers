@@ -6,11 +6,10 @@ source: github
 sourceIssue: 42
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/42
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: high
 ---
-
 # Base-ref REVIEW.md review policy
 
 Goal: let a consumer repository calibrate review through a root `REVIEW.md` (and any repo-local `--custom-prompt`) read from the base branch, never from untrusted PR changes.
