@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { buildDiffPromptSection } from '../src/git/diff-prompt.js';
-import { getDiffBreakdown } from '../src/git/diff.js';
+import { formatDiffSizeKb, getDiffBreakdown, getDiffPatch } from '../src/git/diff.js';
 
 function createTempGitRepo(prefix: string): string {
   const baseDir = join(
@@ -98,6 +98,190 @@ describe('buildDiffPromptSection', () => {
       assert.equal(section.includedFiles, 0);
       assert.equal(section.omittedFiles, 1);
       assert.ok(section.content.includes('teto de bytes'));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildDiffPromptSection priority packing', () => {
+  function createFeatureFiles(repo: string, files: Record<string, string>): {
+    base: string;
+    diffRange: string;
+    filteredFiles: string[];
+  } {
+    initRepo(repo);
+    writeFileSync(resolve(repo, 'README.md'), 'base\n');
+    runGit(repo, ['add', 'README.md']);
+    runGit(repo, ['commit', '-q', '-m', 'base']);
+    const base = runGit(repo, ['branch', '--show-current']);
+
+    runGit(repo, ['checkout', '-q', '-b', 'feature']);
+    for (const [file, content] of Object.entries(files)) {
+      const fullPath = resolve(repo, file);
+      mkdirSync(dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, content);
+      runGit(repo, ['add', file]);
+    }
+    runGit(repo, ['commit', '-q', '-m', 'feature']);
+
+    const diffRange = `${base}...HEAD`;
+    const breakdown = getDiffBreakdown(repo, diffRange, [], []);
+    return { base, diffRange, filteredFiles: breakdown.filteredFiles };
+  }
+
+  function includedPaths(content: string): string[] {
+    return [...content.matchAll(/^### (.+)$/gm)].map((match) => match[1]!);
+  }
+
+  function sectionHeader(content: string): string {
+    const first = content.search(/^### /m);
+    return first === -1 ? content : content.slice(0, first);
+  }
+
+  function assertEnglishHeader(header: string): void {
+    assert.match(header, /omitted|included/i, `expected English header, got: ${header}`);
+    assert.doesNotMatch(header, /incluídos|omitido|arquivo|restante|por arquivo/i, header);
+  }
+
+  function assertOmittedWithSize(header: string, file: string, patchBytes: number): void {
+    const index = header.indexOf(file);
+    assert.notEqual(index, -1, `header must list omitted file ${file}: ${header}`);
+    const window = header.slice(Math.max(0, index - 100), index + 100);
+    const sizes = [...window.matchAll(/(\d+(?:\.\d+)?)\s*KB/g)].map((match) => Number(match[1]));
+    const expectedKb = patchBytes / 1024;
+    assert.ok(
+      sizes.some((kb) => Math.abs(kb - expectedKb) <= 1.5),
+      `header must report ~${formatDiffSizeKb(patchBytes)} near ${file}, got: ${window}`,
+    );
+  }
+
+  it('packs production code first and skips an oversized spec with its size in the English header', () => {
+    const repo = createTempGitRepo('priority-spec');
+    try {
+      const padding = 'x'.repeat(2_000);
+      const files: Record<string, string> = {
+        '.sdw/specs/big.md': `# Big\n\n${'y'.repeat(95_000)}\n`,
+      };
+      const skills: string[] = [];
+      for (let index = 1; index <= 10; index += 1) {
+        const name = `skills/skill-${String(index).padStart(2, '0')}.cjs`;
+        skills.push(name);
+        files[name] = `module.exports = '${padding}';\n`;
+      }
+
+      const { diffRange, filteredFiles } = createFeatureFiles(repo, files);
+      const section = buildDiffPromptSection(repo, diffRange, filteredFiles, {}, 100_000);
+      const header = sectionHeader(section.content);
+
+      assert.equal(section.mode, 'per-file');
+      assert.equal(section.includedFiles, 10);
+      assert.equal(section.omittedFiles, 1);
+      assert.deepEqual(includedPaths(section.content), skills);
+      assert.equal(section.content.includes('y'.repeat(64)), false);
+      assertEnglishHeader(header);
+      assertOmittedWithSize(header, '.sdw/specs/big.md', Buffer.byteLength(files['.sdw/specs/big.md']!));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('orders production/config, tests, then docs/specs alphabetically in per-file mode', () => {
+    const repo = createTempGitRepo('tiers');
+    try {
+      const content = (tag: string) => `// ${tag}\n${'z'.repeat(2_000)}\n`;
+      const files: Record<string, string> = {
+        'docs/b.md': content('docs-b'),
+        '.sdw/specs/z.md': content('spec-z'),
+        'test/z.test.ts': content('test-z'),
+        'src/b.ts': content('src-b'),
+        '.sdw/specs/a.md': content('spec-a'),
+        'test/a.test.ts': content('test-a'),
+        'config/z.json': content('config-z'),
+        'src/a.ts': content('src-a'),
+        'config/a.json': content('config-a'),
+      };
+      const expectedOrder = [
+        'config/a.json',
+        'config/z.json',
+        'src/a.ts',
+        'src/b.ts',
+        'test/a.test.ts',
+        'test/z.test.ts',
+        '.sdw/specs/a.md',
+        '.sdw/specs/z.md',
+        'docs/b.md',
+      ];
+      const { diffRange, filteredFiles } = createFeatureFiles(repo, files);
+      const fullBytes = Buffer.byteLength(getDiffPatch(repo, diffRange, { files: filteredFiles }), 'utf8');
+      const included = expectedOrder.slice(0, 7);
+      const budget =
+        included.reduce((sum, file) => sum + Buffer.byteLength(files[file]!, 'utf8'), 0) + 1_500;
+      assert.ok(fullBytes > budget, 'budget must force per-file mode');
+
+      const section = buildDiffPromptSection(repo, diffRange, filteredFiles, {}, budget);
+      const header = sectionHeader(section.content);
+
+      assert.equal(section.mode, 'per-file');
+      assert.equal(section.includedFiles, included.length);
+      assert.equal(section.omittedFiles, expectedOrder.length - included.length);
+      assert.deepEqual(includedPaths(section.content), included);
+      assertEnglishHeader(header);
+      for (const file of expectedOrder.slice(7)) {
+        assertOmittedWithSize(header, file, Buffer.byteLength(files[file]!));
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('skips an oversized Tier 1 patch and continues packing smaller Tier 1 files', () => {
+    const repo = createTempGitRepo('skip-tier1');
+    try {
+      const hugePayload = 'H'.repeat(120_000);
+      const files: Record<string, string> = {
+        'src/huge.ts': `export const huge = '${hugePayload}';\n`,
+        'src/a.ts': `export const a = '${'a'.repeat(5_000)}';\n`,
+        'src/b.ts': `export const b = '${'b'.repeat(5_000)}';\n`,
+        'src/c.ts': `export const c = '${'c'.repeat(5_000)}';\n`,
+      };
+      const { diffRange, filteredFiles } = createFeatureFiles(repo, files);
+      const section = buildDiffPromptSection(repo, diffRange, filteredFiles, {}, 100_000);
+      const header = sectionHeader(section.content);
+
+      assert.equal(section.mode, 'per-file');
+      assert.equal(section.includedFiles, 3);
+      assert.equal(section.omittedFiles, 1);
+      assert.deepEqual(includedPaths(section.content), ['src/a.ts', 'src/b.ts', 'src/c.ts']);
+      assert.equal(section.content.includes(hugePayload), false);
+      assertEnglishHeader(header);
+      assertOmittedWithSize(header, 'src/huge.ts', Buffer.byteLength(files['src/huge.ts']!));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('lists every omitted file and its patch size in the English header', () => {
+    const repo = createTempGitRepo('omitted-list');
+    try {
+      const files: Record<string, string> = {
+        'src/large.ts': `export const large = '${'L'.repeat(110_000)}';\n`,
+        'src/small.ts': `export const small = '${'s'.repeat(2_000)}';\n`,
+        'test/large.test.ts': `export const test = '${'T'.repeat(60_000)}';\n`,
+        '.sdw/specs/big.md': `# Big\n\n${'D'.repeat(95_000)}\n`,
+      };
+      const { diffRange, filteredFiles } = createFeatureFiles(repo, files);
+      const section = buildDiffPromptSection(repo, diffRange, filteredFiles, {}, 10_000);
+      const header = sectionHeader(section.content);
+
+      assert.equal(section.mode, 'per-file');
+      assert.equal(section.includedFiles, 1);
+      assert.equal(section.omittedFiles, 3);
+      assert.deepEqual(includedPaths(section.content), ['src/small.ts']);
+      assertEnglishHeader(header);
+      for (const file of ['src/large.ts', 'test/large.test.ts', '.sdw/specs/big.md']) {
+        assertOmittedWithSize(header, file, Buffer.byteLength(files[file]!));
+      }
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
