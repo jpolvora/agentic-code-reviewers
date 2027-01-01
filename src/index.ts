@@ -9,11 +9,12 @@ import {
 } from './ado/post-comments.js';
 import { buildSafeOutputOptions } from './ado/safe-outputs.js';
 import { filterGatePendingThreads } from './ado/review-context.js';
+import { buildReviewReport, writeReviewReport } from './ado/review-report.js';
 import {
   decideRoundEscalation,
   splitReviewsForEscalation,
 } from './ado/round-state.js';
-import type { CodeReviewItem, PendingPrThread, ReviewContextResult, ReviewFunnel } from './ado/types.js';
+import type { CodeReviewItem, GateEvaluation, PendingPrThread, ReviewContextResult, ReviewFunnel } from './ado/types.js';
 import { runCodeReviewAgent } from './agent/runner.js';
 import { runReviewArtifacts } from './agent/artifact-runner.js';
 import { EMPTY_METRICS, ENGINE_METRIC_KEYS } from './engine/types.js';
@@ -255,8 +256,61 @@ async function main(): Promise<void> {
     ? Boolean(config.organization && config.project && config.repositoryName && config.pullRequestId > 0)
     : Boolean(config.organization && config.repositoryName && config.pullRequestId > 0);
 
+  // Machine-readable review report (spec 00009): opt-in via --report-path /
+  // AGENTIC_CODE_REVIEWERS_REPORT_PATH (CLI > env, resolved in loadConfig).
+  // Fail-open: a write failure warns and never changes the run outcome or exit
+  // code; no path configured writes nothing. Emitted on every completed-run
+  // exit below (zero-diff, auto-fix, artifacts-only, and the normal tail).
+  const emitReviewReport = (overrides: {
+    gate?: GateEvaluation;
+    funnel?: ReviewFunnel | null;
+    round?: { current: number; max: number; escalated: boolean; suppressedCount: number };
+    suppressedMinorCount?: number;
+    metrics?: Record<string, number>;
+    newReviews?: CodeReviewItem[];
+    pendingThreads?: PendingPrThread[];
+    resolvedCount?: number;
+  } = {}): void => {
+    if (!config.reportPath) return;
+    try {
+      const gate = overrides.gate ?? evaluateGate({ newReviews: [], resolvedCount: 0, pendingThreads: [] });
+      const report = buildReviewReport({
+        generatedAt: new Date().toISOString(),
+        dryRun: config.dryRun,
+        provider: config.provider,
+        engine: config.engine,
+        model: config.model,
+        variant: config.variant ?? null,
+        botTag: config.botTag,
+        pullRequestId: config.pullRequestId,
+        reviewLevel: config.reviewLevel ?? 'standard',
+        policyHash: reviewPolicy.present ? reviewPolicy.sha256 : null,
+        policyRef: reviewPolicy.sourceRef || undefined,
+        gate,
+        funnel: overrides.funnel ?? null,
+        round: overrides.round ?? { current: 0, max: config.maxRounds, escalated: false, suppressedCount: 0 },
+        suppressedMinorCount: overrides.suppressedMinorCount ?? 0,
+        metrics: overrides.metrics ?? {},
+        elapsedMs: Math.round(performance.now() - startTime),
+        newReviews: overrides.newReviews ?? [],
+        pendingThreads: overrides.pendingThreads ?? [],
+        resolvedCount: overrides.resolvedCount ?? 0,
+      });
+      writeReviewReport(config.reportPath, report);
+      logger.info(
+        `Review report written: ${config.reportPath} (schemaVersion: ${report.schemaVersion}, verdict: ${report.verdict})`,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        `Failed to write review report to ${config.reportPath}: ${message} — continuing without report; run outcome and exit code unchanged.`,
+      );
+    }
+  };
+
   if (diffStats.fileCount === 0 && !hasContext) {
     logger.warn('Nenhum arquivo elegível e sem contexto configurado. Encerrando.');
+    emitReviewReport();
     return;
   }
 
@@ -296,12 +350,34 @@ async function main(): Promise<void> {
 
   if (config.autoFix) {
     logger.section('Iniciando fluxo Auto-Fix');
-    await runAutoFixFlow(config, reviewContext, provider, engine, logger);
+    const { resolvedCount: autoFixResolvedCount, metrics: autoFixMetrics } =
+      await runAutoFixFlow(config, reviewContext, provider, engine, logger);
+    if (!config.dryRun && hasContext && autoFixResolvedCount > 0) {
+      reviewContext = await provider.getPullRequestReviewContext(
+        config.botTag,
+        (msg) => logger.debug(msg),
+      );
+    }
+    const autoFixPending = filterGatePendingThreads(reviewContext.pendingThreads);
+    const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
+    emitReviewReport({
+      gate: evaluateGate({
+        newReviews: [],
+        resolvedCount: autoFixResolvedCount,
+        pendingThreads: autoFixPending,
+      }),
+      round: { current: priorRoundState.round, max: config.maxRounds, escalated: false, suppressedCount: 0 },
+      suppressedMinorCount: 0,
+      metrics: autoFixMetrics,
+      pendingThreads: autoFixPending,
+      resolvedCount: autoFixResolvedCount,
+    });
     return;
   }
 
+  let artifactMetrics: Record<string, number> = {};
   if (config.generateCommitMessage || config.generatePrDescription) {
-    await runReviewArtifacts(config, {
+    artifactMetrics = await runReviewArtifacts(config, {
       workItemContext,
       prDescriptionContext,
       existingReviewContext: reviewContext.contextForLlm,
@@ -316,6 +392,15 @@ async function main(): Promise<void> {
     });
     if (config.artifactsOnly) {
       logger.section('Concluído (artifacts-only)');
+      const artifactsPending = filterGatePendingThreads(reviewContext.pendingThreads);
+      const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
+      emitReviewReport({
+        gate: evaluateGate({ newReviews: [], resolvedCount: 0, pendingThreads: artifactsPending }),
+        round: { current: priorRoundState.round, max: config.maxRounds, escalated: false, suppressedCount: 0 },
+        suppressedMinorCount: 0,
+        metrics: artifactMetrics,
+        pendingThreads: artifactsPending,
+      });
       return;
     }
   }
@@ -413,9 +498,13 @@ async function main(): Promise<void> {
 
   let effectiveParsed = parsed;
   let suppressedCount = 0;
+  let suppressedMinorCount = 0;
   if (escalate) {
     const split = splitReviewsForEscalation(parsed.reviews);
     suppressedCount = split.suppressed.length;
+    suppressedMinorCount = split.suppressed.filter(
+      (review) => (review.kind ?? (review.severity === 'suggestion' ? 'minor' : 'important')) === 'minor',
+    ).length;
     effectiveParsed = {
       ...parsed,
       reviews: split.kept,
@@ -444,6 +533,9 @@ async function main(): Promise<void> {
   // dedup/escalation and strictly before any thread posting. Zero candidates
   // short-circuit inside the verifier with no engine session (INV2).
   let runMetrics: Record<string, number> = { ...agentResult.metrics };
+  if (Object.keys(artifactMetrics).length > 0) {
+    runMetrics = sumRunMetrics(runMetrics, artifactMetrics);
+  }
   if (config.verifyFindings && wouldPostReviews.length > 0) {
     const verification = await verifyReviews(config, engine, logger, wouldPostReviews, promptContext);
     runMetrics = sumRunMetrics(runMetrics, verification.metrics);
@@ -592,6 +684,18 @@ async function main(): Promise<void> {
   funnel.posted = postedReviews.length;
 
   const totalElapsed = performance.now() - startTime;
+
+  emitReviewReport({
+    gate,
+    funnel,
+    round: { current: currentRound, max: config.maxRounds, escalated: escalate, suppressedCount },
+    suppressedMinorCount,
+    metrics: runMetrics,
+    newReviews: postedReviews,
+    pendingThreads: gatePending,
+    resolvedCount,
+  });
+
   logger.section('Concluído');
   logger.info(`Agent: ${agentResult.sessionId} | Run: ${agentResult.runId}`);
   logger.info(`Tempo total: ${formatElapsedMs(totalElapsed)}`);

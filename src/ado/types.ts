@@ -1,5 +1,9 @@
 export type ReviewSeverity = 'critical' | 'warning' | 'suggestion';
 export type DeveloperAction = 'fix-code' | 'resolve-comment' | 'escalate';
+/** Finding origin (spec 00006/00009): introduced by this PR vs pre-existing. */
+export type FindingOrigin = 'introduced' | 'pre-existing';
+/** Finding kind (spec 00006/00009): important vs minor (suggestion defaults to minor). */
+export type FindingKind = 'important' | 'minor';
 
 export interface CodeReviewItem {
   fileName: string;
@@ -17,6 +21,8 @@ export interface CodeReviewItem {
   suggestedFix?: string;
   /** Agrupamento de ocorrências irmãs do mesmo defeito em outros arquivos */
   relatedOccurrences?: { fileName: string; lineNumber: number }[];
+  origin?: FindingOrigin;
+  kind?: FindingKind;
 }
 
 export interface ResolvedThreadItem {
@@ -69,6 +75,9 @@ export interface ActiveThreadInfo {
   description: string;
   botCommentId: string | number;
   hasResolutionReply: boolean;
+  origin?: FindingOrigin;
+  kind?: FindingKind;
+  severity?: ReviewSeverity;
 }
 
 export interface PendingPrThread {
@@ -80,6 +89,9 @@ export interface PendingPrThread {
   isBot: boolean;
   botTag: string | null;
   summary: string;
+  origin?: FindingOrigin;
+  kind?: FindingKind;
+  severity?: ReviewSeverity;
 }
 
 export interface ReviewContextResult {

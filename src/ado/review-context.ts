@@ -10,6 +10,7 @@ import {
   isAgenticReviewerComment,
   stripAgenticBotTags,
 } from '../bot-tag.js';
+import { parseFindingMetaMarker } from './review-report.js';
 
 import type {
   ActiveThreadInfo,
@@ -65,6 +66,7 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
     const isBot = isAgenticReviewerComment(rawContent);
     const detectedBotTag = isBot ? extractAgenticBotTagLine(rawContent) : null;
     const summary = getReviewSummaryFromComment(rawContent, botTag);
+    const meta = parseFindingMetaMarker(rawContent);
 
     pending.push({
       threadId: String(thread.id),
@@ -75,6 +77,9 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
       isBot,
       botTag: detectedBotTag,
       summary: summary || stripHtml(rawContent).replace(/\s+/g, ' ').slice(0, 160),
+      origin: meta?.origin,
+      kind: meta?.kind,
+      severity: meta?.severity,
     });
 
   }
@@ -155,6 +160,7 @@ export async function getPullRequestReviewContext(
           status: threadStatus,
           summary,
         });
+        const meta = parseFindingMetaMarker(rootComment.content);
         fileReviewThreads.push({
           threadId: String(thread.id),
           filePath: canonicalPath,
@@ -164,6 +170,9 @@ export async function getPullRequestReviewContext(
           description: getThreadDescription(rootComment.content, botTag),
           botCommentId: rootComment.id,
           hasResolutionReply,
+          origin: meta?.origin,
+          kind: meta?.kind,
+          severity: meta?.severity,
         });
       } else {
         resolvedContextRows.push({

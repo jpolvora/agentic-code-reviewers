@@ -6,11 +6,10 @@ source: github
 sourceIssue: 46
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/46
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: high
 ---
-
 # Machine-readable review report artifact
 
 Goal: emit a versioned, metadata-only `review-report.json` describing both current-run findings and all still-open bot threads so external CI consumers can gate merges semantically without brittle GraphQL scripts.

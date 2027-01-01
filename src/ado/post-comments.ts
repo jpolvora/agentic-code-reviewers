@@ -11,6 +11,7 @@ import {
   type SafeOutputOptions,
 } from './safe-outputs.js';
 import { normalizeFilePath, reviewDedupKey as pathLineDedupKey } from './utils.js';
+import { formatFindingMetaMarker } from './review-report.js';
 import { CLEAN_PR_SUMMARY_MESSAGE, RESOLUTION_MARKER, REVIEW_SUMMARY_MARKER } from '../git/markers.js';
 import { testReviewSummaryAlreadyPosted } from './review-context.js';
 import type {
@@ -360,7 +361,9 @@ export async function setPullRequestComments(
   const failures: string[] = [];
 
   for (const review of newReviews) {
-    const commentBody = formatCommentForPosting(review, botTag);
+    // Append the hidden acr-meta marker (parity with the GitHub provider) so
+    // later rounds recover origin/kind/severity instead of defaulting.
+    const commentBody = `${formatCommentForPosting(review, botTag)}\n\n${formatFindingMetaMarker(review)}`;
 
     try {
       const postBody: Record<string, unknown> = {

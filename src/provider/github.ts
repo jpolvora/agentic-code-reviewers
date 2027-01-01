@@ -2,6 +2,7 @@ import { writeFileSync } from 'node:fs';
 import type { ReviewerConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { formatCommentForPosting } from '../ado/format-thread.js';
+import { formatFindingMetaMarker, parseFindingMetaMarker } from '../ado/review-report.js';
 import { getReviewSummaryFromComment, getThreadDescription } from '../ado/review-context.js';
 import {
   filterValidResolvedItems,
@@ -134,6 +135,7 @@ export class GithubProvider implements PlatformProvider {
         );
 
         if (!isResolved) {
+          const meta = parseFindingMetaMarker(rawContent);
           existingKeys.set(reviewDedupKey(canonicalPath, lineNumber), true);
           activeContextRows.push({
             filePath: canonicalPath,
@@ -150,6 +152,9 @@ export class GithubProvider implements PlatformProvider {
             description: getThreadDescription(rawContent, botTag),
             botCommentId: firstComment.databaseId,
             hasResolutionReply,
+            origin: meta?.origin,
+            kind: meta?.kind,
+            severity: meta?.severity,
           });
           pendingThreads.push({
             threadId: thread.id,
@@ -160,6 +165,9 @@ export class GithubProvider implements PlatformProvider {
             isBot,
             botTag: detectedBotTag,
             summary: summary || rawContent.slice(0, 160),
+            origin: meta?.origin,
+            kind: meta?.kind,
+            severity: meta?.severity,
           });
         } else {
           resolvedContextRows.push({
@@ -173,11 +181,45 @@ export class GithubProvider implements PlatformProvider {
 
       // Findings posted as PR-level fallback comments (line outside the PR
       // diff) are not review threads, so seed dedup keys from their marker
-      // to avoid re-posting the same finding on every run.
+      // to avoid re-posting the same finding on every run. They are still
+      // open bot findings, so also surface them as pending threads (with the
+      // acr-meta metadata) or the review report would claim a clean verdict
+      // while an introduced/important fallback finding remains open. They
+      // stay out of fileReviewThreads: auto-fix/resolution expects GraphQL
+      // review-thread ids, not PR comment database ids. Suppression is
+      // bot-scoped (gate-visible pending threads only): a human inline
+      // thread at the same location must not hide the bot fallback.
       for (const comment of pr.prComments) {
         const location = parseOutOfDiffFallbackLocation(comment.body ?? '');
         if (location) {
-          existingKeys.set(reviewDedupKey(location.filePath, location.lineNumber), true);
+          const dedupKey = reviewDedupKey(location.filePath, location.lineNumber);
+          const alreadyPendingAsBotFinding = pendingThreads.some(
+            (thread) =>
+              thread.isBot &&
+              thread.botTag != null &&
+              thread.filePath != null &&
+              thread.lineNumber != null &&
+              reviewDedupKey(thread.filePath, thread.lineNumber) === dedupKey,
+          );
+          if (!alreadyPendingAsBotFinding) {
+            const body = comment.body ?? '';
+            const meta = parseFindingMetaMarker(body);
+            const isBot = isAgenticReviewerComment(body);
+            pendingThreads.push({
+              threadId: `comment-${comment.databaseId}`,
+              status: 'active',
+              filePath: canonicalFilePath(location.filePath),
+              lineNumber: location.lineNumber,
+              author: comment.author?.login ?? 'unknown',
+              isBot,
+              botTag: isBot ? extractAgenticBotTagLine(body) : null,
+              summary: getReviewSummaryFromComment(body, botTag) || body.slice(0, 160),
+              origin: meta?.origin,
+              kind: meta?.kind,
+              severity: meta?.severity,
+            });
+          }
+          existingKeys.set(dedupKey, true);
         }
       }
 
@@ -413,8 +455,9 @@ These issues were reported in a previous round and already resolved/closed. Do *
 
     const failures: string[] = [];
     for (const review of newReviews) {
-      // Use true for isGithub to keep ```suggestion fences intact
-      const body = formatCommentForPosting(review, botTag, true);
+      // Use true for isGithub to keep ```suggestion fences intact; append the
+      // hidden acr-meta marker so later rounds recover origin/kind/severity.
+      const body = `${formatCommentForPosting(review, botTag, true)}\n\n${formatFindingMetaMarker(review)}`;
       const filePath = review.fileName.replace(/^\/+/, '');
 
       try {
