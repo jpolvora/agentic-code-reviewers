@@ -9,6 +9,7 @@ import {
 } from './ado/post-comments.js';
 import { buildSafeOutputOptions } from './ado/safe-outputs.js';
 import { filterGatePendingThreads } from './ado/review-context.js';
+import { buildReviewReport, writeReviewReport } from './ado/review-report.js';
 import {
   decideRoundEscalation,
   splitReviewsForEscalation,
@@ -592,6 +593,47 @@ async function main(): Promise<void> {
   funnel.posted = postedReviews.length;
 
   const totalElapsed = performance.now() - startTime;
+
+  // Machine-readable review report (spec 00009): opt-in via --report-path /
+  // AGENTIC_CODE_REVIEWERS_REPORT_PATH (CLI > env, resolved in loadConfig).
+  // Fail-open (AC4/INV2): a write failure warns and never changes the run
+  // outcome or exit code; no path configured writes nothing (AC5).
+  if (config.reportPath) {
+    try {
+      const report = buildReviewReport({
+        generatedAt: new Date().toISOString(),
+        dryRun: config.dryRun,
+        provider: config.provider,
+        engine: config.engine,
+        model: config.model,
+        variant: config.variant ?? null,
+        botTag: config.botTag,
+        pullRequestId: config.pullRequestId,
+        reviewLevel: config.reviewLevel ?? 'standard',
+        policyHash: reviewPolicy.present ? reviewPolicy.sha256 : null,
+        policyRef: reviewPolicy.sourceRef || undefined,
+        gate,
+        funnel,
+        round: { current: currentRound, max: config.maxRounds, escalated: escalate, suppressedCount },
+        suppressedMinorCount: 0,
+        metrics: runMetrics,
+        elapsedMs: Math.round(totalElapsed),
+        newReviews: postedReviews,
+        pendingThreads: gatePending,
+        resolvedCount,
+      });
+      writeReviewReport(config.reportPath, report);
+      logger.info(
+        `Review report written: ${config.reportPath} (schemaVersion: ${report.schemaVersion}, verdict: ${report.verdict})`,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger.warn(
+        `Failed to write review report to ${config.reportPath}: ${message} — continuing without report; run outcome and exit code unchanged.`,
+      );
+    }
+  }
+
   logger.section('Concluído');
   logger.info(`Agent: ${agentResult.sessionId} | Run: ${agentResult.runId}`);
   logger.info(`Tempo total: ${formatElapsedMs(totalElapsed)}`);
