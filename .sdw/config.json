@@ -342,7 +342,7 @@
         "agent": "opencode"
       },
       "ship": {
-        "model": "opencode-go/beam-contributor",
+        "model": "opencode-go/claude-haiku-5-5",
         "effort": "low",
         "agent": "opencode"
       },
