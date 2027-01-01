@@ -152,8 +152,8 @@ export class GithubProvider implements PlatformProvider {
             description: getThreadDescription(rawContent, botTag),
             botCommentId: firstComment.databaseId,
             hasResolutionReply,
-            origin: meta?.origin,
-            kind: meta?.kind,
+            origin: meta?.origin ?? 'introduced',
+            kind: meta?.kind ?? 'important',
             severity: meta?.severity,
           });
           pendingThreads.push({
@@ -165,8 +165,8 @@ export class GithubProvider implements PlatformProvider {
             isBot,
             botTag: detectedBotTag,
             summary: summary || rawContent.slice(0, 160),
-            origin: meta?.origin,
-            kind: meta?.kind,
+            origin: meta?.origin ?? 'introduced',
+            kind: meta?.kind ?? 'important',
             severity: meta?.severity,
           });
         } else {
@@ -214,8 +214,8 @@ export class GithubProvider implements PlatformProvider {
               isBot,
               botTag: isBot ? extractAgenticBotTagLine(body) : null,
               summary: getReviewSummaryFromComment(body, botTag) || body.slice(0, 160),
-              origin: meta?.origin,
-              kind: meta?.kind,
+              origin: meta?.origin ?? 'introduced',
+              kind: meta?.kind ?? 'important',
               severity: meta?.severity,
             });
           }

@@ -77,8 +77,8 @@ function extractPendingThreads(threads: AdoThreadsResponse, botTag: string): Pen
       isBot,
       botTag: detectedBotTag,
       summary: summary || stripHtml(rawContent).replace(/\s+/g, ' ').slice(0, 160),
-      origin: meta?.origin,
-      kind: meta?.kind,
+      origin: meta?.origin ?? 'introduced',
+      kind: meta?.kind ?? 'important',
       severity: meta?.severity,
     });
 
@@ -170,8 +170,8 @@ export async function getPullRequestReviewContext(
           description: getThreadDescription(rootComment.content, botTag),
           botCommentId: rootComment.id,
           hasResolutionReply,
-          origin: meta?.origin,
-          kind: meta?.kind,
+          origin: meta?.origin ?? 'introduced',
+          kind: meta?.kind ?? 'important',
           severity: meta?.severity,
         });
       } else {
