@@ -6,7 +6,7 @@ source: github
 sourceIssue: 48
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/48
 type: feature
-status: ready-to-implement
+status: implemented
 specDate: 2027-01-01
 priority: high
 ---
