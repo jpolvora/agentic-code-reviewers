@@ -68,6 +68,9 @@ JSON (`AUTO_FIX.md`):
 
 - `replacements[]` — modified intervals in the file.
 - `resolvedThreads[]` — `{ threadId, explanation }` per closed thread.
+- `outcomes[]` — one per evaluated thread: `outcome` (`fixed`, `reply-only`, or `skipped`) plus a `reasonCode` (reason code). Valid reason codes: `design-level`, `cause-outside-diff`, `pre-existing`, `minor`, `unsafe-fix`, `already-replied`. A `reply-only` outcome carries drafted English `replyBody` text and changes no code; a `skipped` outcome records only its reason code. Unknown outcome or reason code values are rejected by the runner.
+
+The runner records one outcome and reason code for every active thread evaluated. Deterministic pre-filters run before any engine call: `pre-existing` and `minor` threads (spec 00006 markers), `already-replied` threads (open thread already carrying a reply-only reply, unless a newer non-bot comment arrived), and threads whose file is outside `diffStats.allChangedFiles` (`cause-outside-diff`) are recorded as `skipped` with zero engine invocations. Legacy threads without origin/kind markers stay eligible as introduced/important. Reply-only replies are tagged with `<!-- auto-fix-reply-only -->` and leave the thread open; posting order relative to commit/build/push is governed by the auto-fix flow sections below.
 
 ---
 

@@ -353,7 +353,7 @@ async function main(): Promise<void> {
   if (config.autoFix) {
     logger.section('Iniciando fluxo Auto-Fix');
     const { resolvedCount: autoFixResolvedCount, metrics: autoFixMetrics } =
-      await runAutoFixFlow(config, reviewContext, provider, engine, logger);
+      await runAutoFixFlow(config, reviewContext, provider, engine, logger, diffStats.allChangedFiles);
     if (!config.dryRun && hasContext && autoFixResolvedCount > 0) {
       reviewContext = await provider.getPullRequestReviewContext(
         config.botTag,

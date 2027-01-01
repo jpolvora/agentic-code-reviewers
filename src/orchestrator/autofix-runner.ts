@@ -10,7 +10,7 @@ import { extractJsonFromAgentOutput } from '../parser/review-response.js';
 import { commitAutoFixChanges, isLocalAheadOfRemote, pushAutoFixChanges } from '../git/autofix-commit.js';
 import { runAutoFixBuild } from '../git/autofix-build.js';
 import { simulateThreadResolution } from '../ado/post-comments.js';
-import { AUTO_FIX_SUMMARY_MARKER } from '../git/markers.js';
+import { AUTO_FIX_REPLY_ONLY_MARKER, AUTO_FIX_SUMMARY_MARKER } from '../git/markers.js';
 import { isAgenticReviewerComment, stripAgenticBotTags } from '../bot-tag.js';
 
 export interface Replacement {
@@ -123,6 +123,146 @@ export function isThreadLineModified(
 interface AutoFixAgentResponse {
   replacements: Replacement[];
   resolvedThreads?: Array<{ threadId: string | number; explanation: string }>;
+  outcomes?: Array<{
+    threadId: string | number;
+    outcome: string;
+    reasonCode?: string;
+    reason?: string;
+    replyBody?: string;
+  }>;
+}
+
+export type AutoFixOutcome = 'fixed' | 'reply-only' | 'skipped';
+
+export type AutoFixReasonCode =
+  | 'design-level'
+  | 'cause-outside-diff'
+  | 'pre-existing'
+  | 'minor'
+  | 'unsafe-fix'
+  | 'already-replied';
+
+/** Per-thread outcome recorded for every active thread evaluated (spec 00008 AC1). */
+export interface ThreadOutcomeRecord {
+  threadId: string;
+  outcome: AutoFixOutcome;
+  reasonCode: string;
+  replyBody?: string;
+}
+
+const VALID_AUTO_FIX_OUTCOMES: ReadonlySet<string> = new Set(['fixed', 'reply-only', 'skipped']);
+const VALID_AUTO_FIX_REASON_CODES: ReadonlySet<string> = new Set([
+  'design-level',
+  'cause-outside-diff',
+  'pre-existing',
+  'minor',
+  'unsafe-fix',
+  'already-replied',
+]);
+
+function normalizeRepoPath(filePath: string | undefined): string {
+  if (!filePath) return '';
+  return filePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+}
+
+/** Accepts `diffStats.allChangedFiles`, the whole diffStats object, or undefined (no filtering). */
+function normalizeChangedFiles(
+  changed: string[] | { allChangedFiles: string[] } | undefined,
+): Set<string> | undefined {
+  if (!changed) return undefined;
+  const files = Array.isArray(changed) ? changed : changed.allChangedFiles;
+  if (!Array.isArray(files)) return undefined;
+  return new Set(files.map(normalizeRepoPath));
+}
+
+/**
+ * Whether the thread already carries an unanswered reply-only bot reply.
+ * Providers populate `hasAutoFixReplyOnly` (false when a newer non-bot comment
+ * follows the bot reply); when absent, derive it from `allThreads` comments.
+ */
+function threadHasAutoFixReplyOnly(
+  thread: ActiveThreadInfo,
+  reviewContext: ReviewContextResult,
+  botTag: string | undefined,
+): boolean {
+  const flagged = (thread as { hasAutoFixReplyOnly?: unknown }).hasAutoFixReplyOnly;
+  if (typeof flagged === 'boolean') return flagged;
+
+  const threads = reviewContext.allThreads?.value ?? [];
+  const byId = threads.filter((t) => String(t.id) === String(thread.threadId));
+  const candidates =
+    byId.length > 0
+      ? byId
+      : threads.filter(
+          (t) => normalizeRepoPath(t.threadContext?.filePath ?? '') === normalizeRepoPath(thread.filePath),
+        );
+  const isBotComment = (content: string): boolean =>
+    isAgenticReviewerComment(content) || Boolean(botTag && content.includes(botTag));
+  return candidates.some((candidate) => {
+    const comments = candidate.comments ?? [];
+    let markerIndex = -1;
+    comments.forEach((comment, index) => {
+      if (comment.content?.includes(AUTO_FIX_REPLY_ONLY_MARKER) && isBotComment(comment.content)) {
+        markerIndex = index;
+      }
+    });
+    if (markerIndex < 0) return false;
+    return !comments
+      .slice(markerIndex + 1)
+      .some((comment) => !comment.isDeleted && Boolean(comment.content) && !isBotComment(comment.content));
+  });
+}
+
+/**
+ * Deterministic pre-filter (spec 00008 AC2/AC3): returns the skip reason code
+ * for threads that must never reach the engine, or undefined when eligible.
+ * Legacy threads without origin/kind markers stay eligible (introduced/important).
+ */
+function preFilterReasonCode(
+  thread: ActiveThreadInfo,
+  reviewContext: ReviewContextResult,
+  botTag: string | undefined,
+  changedFiles: Set<string> | undefined,
+): AutoFixReasonCode | undefined {
+  if (threadHasAutoFixReplyOnly(thread, reviewContext, botTag)) return 'already-replied';
+  if (thread.origin === 'pre-existing') return 'pre-existing';
+  if (thread.kind === 'minor') return 'minor';
+  if (changedFiles && !changedFiles.has(normalizeRepoPath(thread.filePath))) {
+    return 'cause-outside-diff';
+  }
+  return undefined;
+}
+
+/**
+ * Validates subagent `outcomes[]` entries against the contract vocabulary.
+ * Unknown outcome/reason codes are rejected (never recorded); `fixed` claims
+ * are only honored after deterministic line-modified verification.
+ */
+function collectAgentOutcomes(
+  parsed: AutoFixAgentResponse,
+  threads: ActiveThreadInfo[],
+  target: Map<string, ThreadOutcomeRecord>,
+): void {
+  const entries = Array.isArray(parsed.outcomes) ? parsed.outcomes : [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const threadId = String(entry.threadId);
+    if (!threads.some((t) => String(t.threadId) === threadId)) continue;
+    if (target.has(threadId)) continue;
+    const outcome = entry.outcome;
+    if (!VALID_AUTO_FIX_OUTCOMES.has(outcome)) continue;
+    const reasonCode = entry.reasonCode ?? entry.reason ?? '';
+    // `fixed` claims are recorded only from verified resolved items below.
+    if (outcome === 'fixed') continue;
+    if (!VALID_AUTO_FIX_REASON_CODES.has(reasonCode)) continue;
+    if (outcome === 'reply-only') {
+      const replyBody = entry.replyBody?.trim();
+      if (!replyBody) continue;
+      target.set(threadId, { threadId, outcome: outcome as AutoFixOutcome, reasonCode, replyBody });
+    } else {
+      target.set(threadId, { threadId, outcome: outcome as AutoFixOutcome, reasonCode: reasonCode as AutoFixReasonCode });
+    }
+  }
 }
 
 function buildResolvedItemsFromAgent(
@@ -383,6 +523,23 @@ export interface AutoFixFlowResult {
   resolvedCount: number;
   /** Summed engine token metrics across every per-file engine.run call. */
   metrics: Record<string, number>;
+  /** One outcome record per active thread evaluated, in active-thread order (spec 00008 AC1). */
+  outcomes: ThreadOutcomeRecord[];
+}
+
+/** Builds the final per-thread outcome list; any thread without a recorded outcome falls back to skipped/unsafe-fix. */
+function assembleOutcomes(
+  activeThreads: ActiveThreadInfo[],
+  outcomeByThreadId: Map<string, ThreadOutcomeRecord>,
+): ThreadOutcomeRecord[] {
+  return activeThreads.map(
+    (thread) =>
+      outcomeByThreadId.get(String(thread.threadId)) ?? {
+        threadId: String(thread.threadId),
+        outcome: 'skipped' as AutoFixOutcome,
+        reasonCode: 'unsafe-fix' as AutoFixReasonCode,
+      },
+  );
 }
 
 function accumulateEngineMetrics(target: Record<string, number>, source: Record<string, number> | undefined): void {
@@ -397,20 +554,44 @@ export async function runAutoFixFlow(
   provider: PlatformProvider,
   engine: ExecutionEngine,
   logger: Logger,
+  changedFilesInput?: string[] | { allChangedFiles: string[] },
 ): Promise<AutoFixFlowResult> {
   const metrics: Record<string, number> = {};
   const activeThreads = getAutoFixThreads(reviewContext);
   if (activeThreads.length === 0) {
     logger.info('Nenhuma thread de review aberta (com arquivo/linha) para correção automática.');
     await tryRecoverPendingPush(config, reviewContext, provider, logger);
-    return { resolvedCount: 0, metrics };
+    return { resolvedCount: 0, metrics, outcomes: [] };
   }
 
   logger.info(`Total de threads ativas encontradas: ${activeThreads.length}`);
 
-  // Agrupa as threads por arquivo
-  const threadsByFile = new Map<string, ActiveThreadInfo[]>();
+  // Deterministic pre-filter before any engine call (spec 00008 AC2/AC3).
+  const changedFiles = normalizeChangedFiles(changedFilesInput);
+  const outcomeByThreadId = new Map<string, ThreadOutcomeRecord>();
+  const eligibleThreads: ActiveThreadInfo[] = [];
   for (const thread of activeThreads) {
+    const reasonCode = preFilterReasonCode(thread, reviewContext, config.botTag, changedFiles);
+    if (reasonCode) {
+      outcomeByThreadId.set(String(thread.threadId), {
+        threadId: String(thread.threadId),
+        outcome: 'skipped',
+        reasonCode,
+      });
+      logger.info(`Skipping thread ${thread.threadId} (${reasonCode}) without an engine call.`);
+    } else {
+      eligibleThreads.push(thread);
+    }
+  }
+
+  if (eligibleThreads.length === 0) {
+    logger.info('Nenhuma thread elegível para correção automática após o pré-filtro.');
+    return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
+  }
+
+  // Agrupa as threads elegíveis por arquivo
+  const threadsByFile = new Map<string, ActiveThreadInfo[]>();
+  for (const thread of eligibleThreads) {
     if (!thread.filePath) continue;
     const list = threadsByFile.get(thread.filePath) || [];
     list.push(thread);
@@ -471,7 +652,7 @@ ${fileContent}
 ## Threads abertas neste arquivo (analise cada descrição em profundidade):
 ${threadListText}
 
-Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhada por thread corrigida).
+Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada por thread corrigida) e \`outcomes\` (um outcome + reasonCode por thread avaliada; \`reply-only\` carrega \`replyBody\`).
 `;
 
     logger.info(`Disparando subagente de correção para o arquivo: ${filePath}`);
@@ -493,6 +674,9 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
       }
 
       const parsed = JSON.parse(jsonText) as AutoFixAgentResponse;
+
+      // Record validated reply-only/skipped outcomes even when no replacement is applied.
+      collectAgentOutcomes(parsed, threads, outcomeByThreadId);
 
       if (!parsed.replacements || !Array.isArray(parsed.replacements)) {
         logger.error(`Formato de replacements inválido retornado para o arquivo: ${filePath}`);
@@ -551,6 +735,14 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
         fs.writeFileSync(fullFilePath, updatedContent, 'utf8');
       }
 
+      for (const item of verifiedResolvedItems) {
+        outcomeByThreadId.set(String(item.threadId), {
+          threadId: String(item.threadId),
+          outcome: 'fixed',
+          reasonCode: '',
+        });
+      }
+
       fileResults.push({ relativePath, resolvedItems: verifiedResolvedItems });
     } catch (err: any) {
       logger.error(`Erro ao executar correção para o arquivo ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
@@ -564,7 +756,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
 
   if (resolvedItems.length === 0) {
     logger.info('Nenhuma correção foi aplicada com sucesso.');
-    return { resolvedCount: 0, metrics };
+    return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
   }
 
   // commit local → build → fechar threads com explicação detalhada → push
@@ -573,7 +765,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
   const commitSuccess = await commitAutoFixChanges(config, logger, modifiedFiles, resolvedThreadIds);
   if (!commitSuccess) {
     logger.info('Commit local não realizado; abortando build, resolução e push.');
-    return { resolvedCount: 0, metrics };
+    return { resolvedCount: 0, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
   }
 
   logger.section('Validando build após commit local');
@@ -610,7 +802,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
         'Gate cooperativo: resolução incompleta — push abortado. Commit local preservado; ' +
           'corrija token/permissões ou resolva manualmente (skill solve-pr).',
       );
-      return { resolvedCount, metrics };
+      return { resolvedCount, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
     }
 
     if (Array.isArray(reviewContext.pendingThreads)) {
@@ -630,7 +822,7 @@ Retorne o JSON com \`replacements\` e \`resolvedThreads\` (explicação detalhad
 
   const summary = buildAutoFixSummary(config, resolvedItems, activeThreads, modifiedFiles);
   await postAutoFixSummary(config, reviewContext, provider, summary, logger);
-  return { resolvedCount: actualResolvedCount, metrics };
+  return { resolvedCount: actualResolvedCount, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
 }
 
 

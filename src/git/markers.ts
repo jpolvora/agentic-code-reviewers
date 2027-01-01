@@ -13,6 +13,9 @@ export const CLEAN_PR_SUMMARY_MESSAGE =
 /** Marcador usado nos comentários de sumário do auto-fix. */
 export const AUTO_FIX_SUMMARY_MARKER = '<!-- auto-fix-summary -->';
 
+/** Hidden marker on reply-only auto-fix replies (spec 00008); the thread stays open. */
+export const AUTO_FIX_REPLY_ONLY_MARKER = '<!-- auto-fix-reply-only -->';
+
 /** Marker on PR-level fallback comments for findings GitHub rejected inline (line outside the PR diff). */
 export const OUT_OF_DIFF_FALLBACK_MARKER = '<!-- agentic-code-reviewers:out-of-diff -->';
 
