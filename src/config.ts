@@ -12,7 +12,7 @@ import {
 import { parseEngineName } from './engine/index.js';
 import type { ReviewerEngineName } from './engine/types.js';
 import { buildBotTag } from './bot-tag.js';
-import { detectSourceBranchRef } from './git/diff.js';
+import { detectSourceBranchRef, runGit, toShortRef } from './git/diff.js';
 import { resolveAutoFixBuildCommand } from './git/autofix-build.js';
 import { MAX_DIFF_PROMPT_BYTES } from './git/diff-prompt.js';
 import { ENV, ENV_PREFIX, env } from './env.js';
@@ -103,6 +103,13 @@ export function getStackConfig(stackName: string): StackConfig | undefined {
     return {
       name: 'Custom',
       includePatterns: DEFAULT_INCLUDE,
+      promptFileName: '',
+    };
+  }
+  if (normalized === 'none') {
+    return {
+      name: 'None',
+      includePatterns: ['**/*'],
       promptFileName: '',
     };
   }
@@ -432,6 +439,37 @@ function resolveReviewPolicyRef(cli: CliArgs): ReviewPolicyRefMode {
     );
   }
   return normalized;
+}
+
+/**
+ * Presence probe only (no content enters the prompt here): tells loadConfig
+ * whether a root REVIEW.md will be loaded later by src/index.ts, so
+ * `--stack Custom` without `--custom-prompt` is allowed without forcing a
+ * stack fallback. In `base` mode the probe reads the target ref only.
+ */
+function hasReviewPolicyFile(repoRoot: string, targetBranch: string, refMode: ReviewPolicyRefMode): boolean {
+  if (refMode === 'none') {
+    return false;
+  }
+  if (refMode === 'head') {
+    try {
+      return readFileSync(resolve(repoRoot, 'REVIEW.md'), 'utf8').trim().length > 0;
+    } catch {
+      return false;
+    }
+  }
+  const short = toShortRef(targetBranch);
+  const candidates = [...new Set([targetBranch, short, `origin/${short}`, `refs/remotes/origin/${short}`].filter(Boolean))];
+  for (const ref of candidates) {
+    try {
+      if (runGit(repoRoot, ['show', `${ref}:REVIEW.md`]).trim().length > 0) {
+        return true;
+      }
+    } catch {
+      // Ref or file absent at this candidate — try the next one.
+    }
+  }
+  return false;
 }
 
 function parseCsvPatterns(value: string | undefined): string[] {
@@ -920,9 +958,11 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
   } else if (stackConfig.name === 'Custom' || customPromptVal) {
     try {
       if (stackConfig.name === 'Custom' && !customPromptVal) {
-        throw new Error(
-          `A stack "Custom" requer a definição do parâmetro --custom-prompt ou da variável de ambiente ${ENV.CUSTOM_PROMPT}.`,
-        );
+        if (!hasReviewPolicyFile(repoRoot, targetBranch, reviewPolicyRef)) {
+          throw new Error(
+            `A stack "Custom" requer a definição do parâmetro --custom-prompt ou da variável de ambiente ${ENV.CUSTOM_PROMPT}.`,
+          );
+        }
       }
 
       if (customPromptVal) {

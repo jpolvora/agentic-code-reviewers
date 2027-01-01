@@ -181,6 +181,11 @@ async function main(): Promise<void> {
     if (customPolicy.warning && !reviewPolicy.warning) {
       logger.warn(customPolicy.warning);
     }
+    if (customPolicy.present) {
+      logger.info(
+        `Review policy: custom prompt ${config.customPromptPath} from ${customPolicy.sourceRef} (sha256:${customPolicy.sha256.slice(0, 12)})`,
+      );
+    }
     // Never fall back to the PR-head working-tree copy in base mode.
     config.customPromptContent = customPolicy.present ? customPolicy.content : undefined;
   }

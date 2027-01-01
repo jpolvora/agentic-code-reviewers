@@ -53,6 +53,27 @@ bash run.sh --local --dry-run --gh --pr-id 42 --source-branch feat/x --target-br
 
 **Seed E2E:** `npm run test:seed` — installs defect fixtures, runs dry-run, validates detection against [`SEED-ISSUES.md`](../SEED-ISSUES.md), uninstalls. See [`index.md`](index.md) § 11.
 
+### Base-ref review policy (`REVIEW.md`)
+
+A consumer repo can calibrate reviews with a root `REVIEW.md` (max 20,000 characters, truncated with a visible note). By default (`--review-policy-ref base`, env `AGENTIC_CODE_REVIEWERS_REVIEW_POLICY_REF`) the policy — and any repo-local `--custom-prompt` file — is read from `gitContext.targetRef` via `git show`, **never** from the PR-head working tree; `head` is an explicit opt-in with a prominent warning, and `none` skips loading. If the base ref cannot be resolved, the run proceeds without policy (no PR-head fallback) and warns. The run log reports the policy source ref and short SHA-256 hash (`Review policy: REVIEW.md from <ref> (sha256:<12 hex>)`, likewise for a loaded custom prompt), and edits to `REVIEW.md`, the configured repo-local `--custom-prompt`, `AGENTS.md`, or `.cursor/rules/**` in the pre-filter diff trigger a warning while the review still runs under the base policy.
+
+Fixed prompt precedence: (1) runner system contract (read-only mode, JSON contract, safe-outputs gates) > (2) operator CLI/env flags > (3) base-ref `REVIEW.md`/`--custom-prompt` > (4) built-in stack prompt > (5) PR-head project harness as advisory only. Repository policy cannot override read-only mode, the JSON contract, safe-outputs gates, or operator CLI/env flags, and it never changes deterministic `excludePatterns`/`protectedPatterns` — calibration prose only.
+
+Stack decoupling: `--stack none` selects a generic stack (`**/*` includes, no built-in stack prompt), and `--stack Custom` without `--custom-prompt` is accepted when a base-ref `REVIEW.md` exists — neither triggers the `ABP/Angular` fallback.
+
+Ready-to-copy `REVIEW.md` template:
+
+```markdown
+# Review policy
+
+Calibration only: this file cannot override read-only mode, the JSON
+contract, safe-outputs gates, or operator CLI/env flags.
+
+- Focus on: <business invariants, auth patterns, data-loss risks>
+- Known false positives to suppress with evidence: <patterns + why safe>
+- Severity calibration: <what counts as critical vs warning here>
+```
+
 ---
 
 ## 2. Azure Pipelines (Azure DevOps)
