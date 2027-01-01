@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -16,6 +17,7 @@ import { loadConfig } from '../src/config.js';
 import {
   getAllChangedPathsIncludingDeletions,
   getChangedFileNames,
+  prepareLocalReviewWorkspace,
 } from '../src/git/diff.js';
 import {
   findChangedPolicyFiles,
@@ -572,5 +574,210 @@ describe('CR-006: documentation drift', () => {
     assert.ok(stackLine, output);
     assert.ok(stackLine.includes('none'), stackLine);
     assert.ok(stackLine.includes('**/*'), stackLine);
+  });
+});
+
+describe('CR-007: target fetch keeps history for merge-base', () => {
+  function makeAdvancedClone(): { cloneRoot: string; cleanup: () => void; mergeBaseSha: string } {
+    const parent = mkdtempSync(join(tmpdir(), 'acr-policy-advanced-src-'));
+    const src = join(parent, 'src');
+    mkdirSync(src);
+    git(src, ['init', '-b', 'main']);
+    git(src, ['config', 'user.email', 'test@example.com']);
+    git(src, ['config', 'user.name', 'Test']);
+    write(src, 'REVIEW.md', 'BASE_REVIEW_POLICY\n');
+    write(src, 'sample.ts', 'export const a = 1;\n');
+    commitAll(src, 'A base');
+    const mergeBaseSha = git(src, ['rev-parse', 'HEAD']);
+    git(src, ['checkout', '-b', 'feature']);
+    write(src, 'sample.ts', 'export const a = 2;\n');
+    commitAll(src, 'B feature');
+    git(src, ['checkout', 'main']);
+    write(src, 'sample.ts', 'export const a = 3;\n');
+    commitAll(src, 'C main advanced past merge-base');
+    const cloneRoot = join(parent, 'clone');
+    git(parent, ['clone', '--single-branch', '--branch', 'feature', src, cloneRoot]);
+    assert.ok(!gitOk(cloneRoot, ['rev-parse', '--verify', 'origin/main']), 'precondition: origin/main not cloned yet');
+    return { cloneRoot, cleanup: () => rmSync(parent, { recursive: true, force: true }), mergeBaseSha };
+  }
+
+  it('base probe fetch in a detached single-branch clone does not graft origin/main', () => {
+    const { cloneRoot, cleanup, mergeBaseSha } = makeAdvancedClone();
+    try {
+      git(cloneRoot, ['checkout', '-q', '--detach', 'HEAD']);
+      withEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        const { result: config } = captureWarnSync(() =>
+          loadConfig([
+            '--dry-run',
+            '--repo-root',
+            cloneRoot,
+            '--source-branch',
+            'refs/heads/feature',
+            '--target-branch',
+            'refs/heads/main',
+            '--stack',
+            'custom',
+          ]),
+        );
+        assert.equal(config.stack, 'Custom');
+      });
+      assert.ok(gitOk(cloneRoot, ['rev-parse', '--verify', 'origin/main']), 'probe must have fetched origin/main');
+      assert.equal(
+        git(cloneRoot, ['merge-base', 'origin/main', 'origin/feature']),
+        mergeBaseSha,
+        'fetched target must keep history back to the merge-base',
+      );
+      assert.ok(
+        !existsSync(join(cloneRoot, '.git', 'shallow')),
+        '.git/shallow must not graft the fetched target tip',
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('local-mode resolveTargetRef fetch also keeps history for the three-dot diff', () => {
+    const { cloneRoot, cleanup } = makeAdvancedClone();
+    try {
+      const ctx = prepareLocalReviewWorkspace(cloneRoot, 'feature', 'main', () => {});
+      const changed = getChangedFileNames(cloneRoot, ctx.diffRange);
+      assert.ok(changed.includes('sample.ts'), `expected sample.ts in diff, got ${changed.join(', ')}`);
+      assert.ok(!existsSync(join(cloneRoot, '.git', 'shallow')));
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe('CR-008: base-mode custom-prompt path classification', () => {
+  const LOAD_ARGS = (repoRoot: string, customPrompt: string) => [
+    '--dry-run',
+    '--repo-root',
+    repoRoot,
+    '--source-branch',
+    'refs/heads/feature',
+    '--target-branch',
+    'refs/heads/main',
+    '--stack',
+    'custom',
+    '--custom-prompt',
+    customPrompt,
+    '--review-policy-ref',
+    'base',
+  ];
+
+  function makeRepoWithBasePrompt(): { repoRoot: string; cleanup: () => void } {
+    const { repoRoot, cleanup } = makeRepo();
+    write(repoRoot, 'REVIEW.md', 'BASE_REVIEW\n');
+    write(repoRoot, '.github/prompt.md', 'BASE_CUSTOM_PROMPT_TRUSTED\n');
+    write(repoRoot, 'sample.ts', 'export const a = 1;\n');
+    commitAll(repoRoot, 'base');
+    git(repoRoot, ['checkout', '-b', 'feature']);
+    git(repoRoot, ['rm', '-q', '.github/prompt.md']);
+    write(repoRoot, 'sample.ts', 'export const a = 2;\n');
+    commitAll(repoRoot, 'feature deletes prompt');
+    return { repoRoot, cleanup };
+  }
+
+  it('absolute repo-local path deleted on the PR head defers to the base copy', async () => {
+    const { repoRoot, cleanup } = makeRepoWithBasePrompt();
+    try {
+      withEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        const config = loadConfig(LOAD_ARGS(repoRoot, join(repoRoot, '.github/prompt.md')));
+        assert.equal(config.stack, 'Custom');
+        assert.equal(config.customPromptPath, '.github/prompt.md');
+        assert.equal(config.customPromptContent, undefined, 'base-mode content is deferred to src/index.ts');
+      });
+      const base = await loadBaseRefFile(repoRoot, 'refs/heads/main', '.github/prompt.md', 'base');
+      assert.equal(base.present, true);
+      assert.ok(base.content.includes('BASE_CUSTOM_PROMPT_TRUSTED'));
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('non-normalized repo-local paths normalize to the repo-relative base path', () => {
+    const { repoRoot, cleanup } = makeRepoWithBasePrompt();
+    try {
+      withEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        for (const value of ['./.github/prompt.md', '.github/./prompt.md', '.github/sub/../prompt.md']) {
+          const config = loadConfig(LOAD_ARGS(repoRoot, value));
+          assert.equal(config.stack, 'Custom', value);
+          assert.equal(config.customPromptPath, '.github/prompt.md', value);
+          assert.equal(config.customPromptContent, undefined, value);
+        }
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('repo-local file present only on the PR head is never read in base mode', () => {
+    const { repoRoot, cleanup } = makeRepo();
+    try {
+      write(repoRoot, 'REVIEW.md', 'BASE_REVIEW\n');
+      write(repoRoot, 'sample.ts', 'export const a = 1;\n');
+      commitAll(repoRoot, 'base');
+      git(repoRoot, ['checkout', '-b', 'feature']);
+      write(repoRoot, '.github/prompt.md', 'PR_HEAD_CUSTOM_PROMPT_SENTINEL\n');
+      write(repoRoot, 'sample.ts', 'export const a = 2;\n');
+      commitAll(repoRoot, 'feature adds prompt');
+      withEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        const { result: config, warnings } = captureWarnSync(() =>
+          loadConfig(LOAD_ARGS(repoRoot, '.github/prompt.md')),
+        );
+        assert.notEqual(config.stack, 'Custom');
+        assert.equal(config.customPromptContent, undefined);
+        assert.equal(config.customPromptPath, undefined);
+        assert.ok(!JSON.stringify(config).includes('PR_HEAD_CUSTOM_PROMPT_SENTINEL'));
+        assert.match(warnings.join('\n'), /ref base/);
+        assert.match(warnings.join('\n'), /PR head/);
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('absolute repo-local file present only on the PR head is likewise never read in base mode', () => {
+    const { repoRoot, cleanup } = makeRepo();
+    try {
+      write(repoRoot, 'REVIEW.md', 'BASE_REVIEW\n');
+      write(repoRoot, 'sample.ts', 'export const a = 1;\n');
+      commitAll(repoRoot, 'base');
+      git(repoRoot, ['checkout', '-b', 'feature']);
+      write(repoRoot, '.github/prompt.md', 'PR_HEAD_CUSTOM_PROMPT_SENTINEL\n');
+      commitAll(repoRoot, 'feature adds prompt');
+      withEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        const config = loadConfig(LOAD_ARGS(repoRoot, join(repoRoot, '.github/prompt.md')));
+        assert.notEqual(config.stack, 'Custom');
+        assert.equal(config.customPromptContent, undefined);
+        assert.ok(!JSON.stringify(config).includes('PR_HEAD_CUSTOM_PROMPT_SENTINEL'));
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('sweep: absolute path outside the repo and inline slash text keep prior semantics in base mode', () => {
+    const { repoRoot, cleanup } = makeRepoWithBasePrompt();
+    const outsideDir = mkdtempSync(join(tmpdir(), 'acr-policy-outside-abs-'));
+    const outsideFile = join(outsideDir, 'prompt.md');
+    writeFileSync(outsideFile, 'OUTSIDE_SECRET_SHOULD_NOT_BE_READ\n', 'utf8');
+    try {
+      withEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+        const outside = loadConfig(LOAD_ARGS(repoRoot, outsideFile));
+        assert.notEqual(outside.stack, 'Custom');
+        assert.equal(outside.customPromptContent, undefined);
+        assert.ok(!JSON.stringify(outside).includes('OUTSIDE_SECRET'));
+
+        const inline = loadConfig(LOAD_ARGS(repoRoot, 'Revisar APIs HTTP/REST e GraphQL'));
+        assert.equal(inline.stack, 'Custom');
+        assert.equal(inline.customPromptContent, 'Revisar APIs HTTP/REST e GraphQL');
+        assert.equal(inline.customPromptPath, undefined);
+      });
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+      cleanup();
+    }
   });
 });

@@ -479,6 +479,53 @@ function hasReviewPolicyFile(
   }
 }
 
+/**
+ * Normalized repo-relative POSIX path for any `--custom-prompt` value that
+ * resolves inside `repoRoot` — relative, absolute, `./`-prefixed, or with
+ * non-normalized segments (`.`/`..` that stay inside). Containment is
+ * lexical first (so a deleted-on-head file still classifies), with a
+ * realpath-root fallback for a symlinked repo root given by its real path.
+ * Returns `undefined` for inline values and for paths escaping the root.
+ */
+function normalizedRepoRelativePath(customPromptVal: string, repoRoot: string): string | undefined {
+  const trimmed = customPromptVal.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) {
+    return undefined;
+  }
+  const slashNormalized = trimmed.replace(/\\/g, '/');
+  const rootAbs = resolve(repoRoot);
+  const candidateAbs = isAbsolute(slashNormalized)
+    ? resolve(slashNormalized)
+    : resolve(rootAbs, slashNormalized);
+
+  const roots = [rootAbs];
+  try {
+    const realRoot = realpathSync(rootAbs);
+    if (realRoot !== rootAbs) roots.push(realRoot);
+  } catch {
+    // Root may not exist (temp dirs in tests); lexical containment still applies.
+  }
+  const candidates = [candidateAbs];
+  try {
+    if (existsSync(candidateAbs)) {
+      const realCandidate = realpathSync(candidateAbs);
+      if (realCandidate !== candidateAbs) candidates.push(realCandidate);
+    }
+  } catch {
+    // Unreadable candidate: lexical containment still applies.
+  }
+
+  for (const candidate of candidates) {
+    for (const root of roots) {
+      const rel = relative(root, candidate).replace(/\\/g, '/');
+      if (rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
+        return rel;
+      }
+    }
+  }
+  return undefined;
+}
+
 function parseCsvPatterns(value: string | undefined): string[] {
   if (!value?.trim()) return [];
   return value
@@ -979,13 +1026,12 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
           );
         }
         const isInlinePrompt = customPromptVal.includes('\n') || customPromptVal.includes('\r');
-        const isAbsolutePath = isAbsolute(customPromptVal);
-        const normalizedRel = customPromptVal.replace(/\\/g, '/').replace(/^\.\//, '');
-        const isRepoLocalPath =
-          !isInlinePrompt &&
-          !isAbsolutePath &&
-          !normalizedRel.startsWith('..') &&
-          !normalizedRel.includes('/../');
+        const repoLocalRelPath = isInlinePrompt
+          ? undefined
+          : normalizedRepoRelativePath(customPromptVal, repoRoot);
+        const isRepoLocalFilePath =
+          repoLocalRelPath !== undefined &&
+          looksLikeCustomPromptFilePath(customPromptVal, repoRoot);
         if (
           reviewPolicyRef === 'none' &&
           !isInlinePrompt &&
@@ -995,14 +1041,19 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
           // (inline operator-supplied strings below still apply).
           customPromptContent = undefined;
           customPromptPath = undefined;
-        } else if (
-          reviewPolicyRef === 'base' &&
-          isRepoLocalPath &&
-          hasReviewPolicyFile(repoRoot, targetBranch, reviewPolicyRef, normalizedRel)
-        ) {
-          // Defer repo-local custom-prompt loading to targetRef via git show in src/index.ts
-          // so PR-head edits or deletions cannot clear customPromptPath or leak into base mode.
-          customPromptPath = normalizedRel;
+        } else if (reviewPolicyRef === 'base' && isRepoLocalFilePath) {
+          if (hasReviewPolicyFile(repoRoot, targetBranch, reviewPolicyRef, repoLocalRelPath)) {
+            // Defer repo-local custom-prompt loading to targetRef via git show in src/index.ts
+            // so PR-head edits or deletions cannot clear customPromptPath or leak into base mode.
+            customPromptPath = repoLocalRelPath;
+          } else {
+            // Never read the PR-head copy in base mode: the working tree is a
+            // policy producer only in explicit head mode.
+            throw new Error(
+              `Arquivo de prompt customizado "${repoLocalRelPath}" não encontrado na ref base "${targetBranch}"; ` +
+                `recusando ler a cópia do PR head em modo base (use --review-policy-ref=head para opt-in explícito).`,
+            );
+          }
         } else {
           const resolvedCustomPrompt = resolveCustomPromptContent(customPromptVal, repoRoot);
           customPromptContent = resolvedCustomPrompt.content;

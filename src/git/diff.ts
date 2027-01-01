@@ -78,7 +78,6 @@ function resolveTargetRef(cwd: string, target: string, log: (msg: string) => voi
     'fetch',
     'origin',
     `refs/heads/${target}:${remoteRef}`,
-    '--depth=1',
     '--no-tags',
   ]);
   return originRef;
@@ -120,7 +119,6 @@ export function tryResolveTargetRef(cwd: string, targetBranch: string): string |
       'fetch',
       'origin',
       `refs/heads/${short}:${remoteTrackingRef(short)}`,
-      '--depth=1',
       '--no-tags',
     ]);
   } catch {
