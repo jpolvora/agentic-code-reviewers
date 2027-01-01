@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { chunkFilesByCount } from '../src/orchestrator/chunk-diff.js';
 import { mergeReviews, mergeCodeReviewResponses } from '../src/orchestrator/merge-reviews.js';
@@ -8,7 +11,10 @@ import type { PromptContext } from '../src/agent/prompt.js';
 import { loadConfig } from '../src/config.js';
 import { Logger } from '../src/logger.js';
 import { ENGINE_METRIC_KEYS, type ExecutionEngine, type ReviewerEngineName } from '../src/engine/types.js';
-import { runParallelReview } from '../src/orchestrator/parallel-runner.js';
+import {
+  runParallelReview,
+  warnIfSingleSessionPromptExceedsTokenBudget,
+} from '../src/orchestrator/parallel-runner.js';
 
 describe('chunkFilesByCount', () => {
   it('returns single chunk when count is 1', () => {
@@ -552,5 +558,76 @@ describe('parallel chunk metrics and token budget guardrail', () => {
         );
       },
     );
+  });
+
+  it('shared preflight helper warns for the default single-session branch and respects budget 0 / undersized prompts', () => {
+    const largeContext: PromptContext = { ...PROMPT_CONTEXT, rulesContext: 'x'.repeat(120_000) };
+    const warnings: string[] = [];
+
+    assert.equal(warnIfSingleSessionPromptExceedsTokenBudget(100, largeContext, silentLogger(warnings)), true);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /token budget/i);
+
+    assert.equal(warnIfSingleSessionPromptExceedsTokenBudget(0, largeContext, silentLogger(warnings)), false);
+    assert.equal(warnIfSingleSessionPromptExceedsTokenBudget(100, PROMPT_CONTEXT, silentLogger(warnings)), false);
+    assert.equal(warnings.length, 1, 'disabled budget and undersized prompts must not warn');
+
+    // Wiring guard (CR-001): src/index.ts must invoke the helper on the
+    // parallelChunks <= 1 branch before the single-session agent call, which
+    // is the default path that never reaches runParallelReview.
+    const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const indexSource = fs.readFileSync(path.join(repoRoot, 'src/index.ts'), 'utf8');
+    const helperCall = indexSource.indexOf('warnIfSingleSessionPromptExceedsTokenBudget(');
+    const singleSessionCall = indexSource.indexOf('await runCodeReviewAgent(config, promptContext');
+    assert.ok(helperCall > 0, 'index.ts must call the shared preflight helper');
+    assert.ok(singleSessionCall > helperCall, 'index.ts must warn before the single-session agent call');
+    assert.match(indexSource, /config\.parallelChunks <= 1/);
+  });
+
+  it('sums total tokens from input+output when chunks omit total_tokens, and handles mixed shapes', async () => {
+    const omitTotal = (input: number, output: number): Record<string, number> => ({
+      [ENGINE_METRIC_KEYS.inputTokens]: input,
+      [ENGINE_METRIC_KEYS.outputTokens]: output,
+      [ENGINE_METRIC_KEYS.turnCount]: 1,
+    });
+    await withReviewEnvAsync({ CURSOR_API_KEY: 'cursor_test' }, async () => {
+      const config = loadConfig(BASE_ARGS);
+      const trace = newTrace();
+      const result = await runParallelReview(
+        config,
+        PROMPT_CONTEXT,
+        chunkEngine([omitTotal(100, 20), omitTotal(200, 40), omitTotal(300, 60)], trace),
+        silentLogger(),
+        OPTIONS,
+      );
+      assertMetricsSubset(result.metrics, {
+        [ENGINE_METRIC_KEYS.inputTokens]: 600,
+        [ENGINE_METRIC_KEYS.outputTokens]: 120,
+        [ENGINE_METRIC_KEYS.totalTokens]: 720,
+      });
+    });
+
+    // Mixed shapes: authoritative total on chunk 1, omitted on chunk 2, explicit 0 on chunk 3.
+    await withReviewEnvAsync({ CURSOR_API_KEY: 'cursor_test' }, async () => {
+      const config = loadConfig(BASE_ARGS);
+      const trace = newTrace();
+      const mixed = [
+        metrics(100, 20, 0, 0, 1),
+        omitTotal(50, 10),
+        { ...omitTotal(30, 10), [ENGINE_METRIC_KEYS.totalTokens]: 0 },
+      ];
+      const result = await runParallelReview(
+        config,
+        PROMPT_CONTEXT,
+        chunkEngine(mixed, trace),
+        silentLogger(),
+        OPTIONS,
+      );
+      assertMetricsSubset(result.metrics, {
+        [ENGINE_METRIC_KEYS.inputTokens]: 180,
+        [ENGINE_METRIC_KEYS.outputTokens]: 40,
+        [ENGINE_METRIC_KEYS.totalTokens]: 220,
+      });
+    });
   });
 });

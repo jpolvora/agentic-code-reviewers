@@ -153,7 +153,9 @@ All runner variables use the **`AGENTIC_CODE_REVIEWERS_`** prefix, except creden
 
 Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/index.md`](docs/index.md).
 
-**Precedence:** CLI flags (`--engine`, `--model`, `--variant`, `--score-min`, `--diff-max-bytes`) > canonical env > default.
+**Review-level presets** (`scoreMin` / `timeoutMs` / `maxRounds` / `diffMaxBytes`): `quick` = `7 / 300000 / 5 / 50000`; `standard` = `6 / 600000 / 10 / 100000` (current defaults; also the level reported in summaries when none is configured); `deep` = `6 / 1200000 / 10 / 200000`. An explicitly configured knob (CLI `--score-min`/`--timeout-ms`/`--max-rounds`/`--diff-max-bytes` or the matching env var) wins over the preset for that knob only. `--max-tokens-per-run` is preset-independent.
+
+**Precedence:** CLI flags (`--engine`, `--model`, `--variant`, `--score-min`, `--diff-max-bytes`, `--review-level`, `--timeout-ms`, `--max-rounds`, `--max-tokens-per-run`) > canonical env > preset > default.
 
 ---
 

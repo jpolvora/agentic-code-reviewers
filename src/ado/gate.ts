@@ -111,7 +111,7 @@ export function formatGateSummary(
     lines.push('├───────────────────────────────────────────────');
     const input = metrics![ENGINE_METRIC_KEYS.inputTokens] ?? 0;
     const output = metrics![ENGINE_METRIC_KEYS.outputTokens] ?? 0;
-    const total = metrics![ENGINE_METRIC_KEYS.totalTokens] ?? input + output;
+    const total = metrics![ENGINE_METRIC_KEYS.totalTokens] || input + output;
     const cacheRead = metrics![ENGINE_METRIC_KEYS.cacheReadTokens] ?? 0;
     const cacheWrite = metrics![ENGINE_METRIC_KEYS.cacheWriteTokens] ?? 0;
 

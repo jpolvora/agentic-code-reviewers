@@ -644,7 +644,7 @@ function buildGHSummaryMarkdown(
   if (hasEngineMetrics(metrics)) {
     const input = metrics![ENGINE_METRIC_KEYS.inputTokens] ?? 0;
     const output = metrics![ENGINE_METRIC_KEYS.outputTokens] ?? 0;
-    const total = metrics![ENGINE_METRIC_KEYS.totalTokens] ?? input + output;
+    const total = metrics![ENGINE_METRIC_KEYS.totalTokens] || input + output;
     lines.push(
       `- **Tokens total:** ${formatTokenCount(total)} (Input: ${formatTokenCount(input)}, Output: ${formatTokenCount(output)})`,
     );

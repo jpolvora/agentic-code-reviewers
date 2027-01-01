@@ -755,7 +755,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
   }
 
   // Fail fast on an unknown level before any workspace preparation.
-  const reviewLevel = resolveReviewLevel(cli.reviewLevel ?? env.reviewLevel());
+  const reviewLevel = resolveReviewLevel(cli.reviewLevel) ?? resolveReviewLevel(env.reviewLevel());
   const preset = reviewLevel ? REVIEW_LEVEL_PRESETS[reviewLevel] : undefined;
 
   const moduleUrl = import.meta.url;

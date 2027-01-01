@@ -20,6 +20,35 @@ export interface ParallelReviewOptions {
   diffOptions: DiffOptions;
 }
 
+/**
+ * Single-session preflight guardrail: adapters expose no mid-turn token
+ * cancellation, so an oversized prompt only warns (AC5/AC6, INV1). Shared by
+ * the parallel runner (single-chunk case) and the index.ts single-session
+ * branch (`parallelChunks <= 1`), which never reaches `runParallelReview`.
+ * Returns true when a warning was emitted.
+ */
+export function warnIfSingleSessionPromptExceedsTokenBudget(
+  maxTokensPerRun: number,
+  context: PromptContext,
+  logger: Logger,
+): boolean {
+  if (maxTokensPerRun <= 0) return false;
+  const promptChars =
+    context.workItemContext.length +
+    context.prDescriptionContext.length +
+    context.existingReviewContext.length +
+    context.rulesContext.length +
+    context.diffSection.content.length;
+  const estimatedTokens = Math.ceil(promptChars / 4);
+  if (estimatedTokens <= maxTokensPerRun) return false;
+  logger.warn(
+    `Token budget warning: estimated prompt size (~${estimatedTokens} tokens) may exceed ` +
+      `maxTokensPerRun (${maxTokensPerRun} tokens); single-session runs cannot abort mid-engine ` +
+      `on tokens, so the run completes and reports actual usage.`,
+  );
+  return true;
+}
+
 export async function runParallelReview(
   config: ReviewerConfig,
   baseContext: PromptContext,
@@ -34,24 +63,8 @@ export async function runParallelReview(
 
   const maxTokensPerRun = config.maxTokensPerRun ?? 0;
 
-  // Single-session runs cannot abort mid-engine on tokens (adapters expose no
-  // mid-turn cancellation); the guardrail there is this preflight warning
-  // plus post-run token reporting (AC5/AC6, INV1).
-  if (maxTokensPerRun > 0 && fileChunks.length === 1) {
-    const promptChars =
-      baseContext.workItemContext.length +
-      baseContext.prDescriptionContext.length +
-      baseContext.existingReviewContext.length +
-      baseContext.rulesContext.length +
-      baseContext.diffSection.content.length;
-    const estimatedTokens = Math.ceil(promptChars / 4);
-    if (estimatedTokens > maxTokensPerRun) {
-      logger.warn(
-        `Token budget warning: estimated prompt size (~${estimatedTokens} tokens) may exceed ` +
-          `maxTokensPerRun (${maxTokensPerRun} tokens); single-session runs cannot abort mid-engine ` +
-          `on tokens, so the run completes and reports actual usage.`,
-      );
-    }
+  if (fileChunks.length === 1) {
+    warnIfSingleSessionPromptExceedsTokenBudget(maxTokensPerRun, baseContext, logger);
   }
 
   const runChunk = async (files: string[], index: number): Promise<EngineRunResult> => {
@@ -134,6 +147,15 @@ export async function runParallelReview(
   for (const key of Object.values(ENGINE_METRIC_KEYS)) {
     summedMetrics[key] = chunkResults.reduce((sum, r) => sum + (r.metrics[key] ?? 0), 0);
   }
+  // Chunks may report only input/output tokens (no total, or an explicit 0);
+  // summing the raw total key would persist 0 and defeat the
+  // `total ?? input + output` fallbacks in the summary consumers. Recompute
+  // the total per chunk via chunkTokens (authoritative total when > 0,
+  // otherwise input + output), covering all-missing and mixed shapes alike.
+  summedMetrics[ENGINE_METRIC_KEYS.totalTokens] = chunkResults.reduce(
+    (sum, r) => sum + chunkTokens(r.metrics),
+    0,
+  );
 
   const last = chunkResults[chunkResults.length - 1];
   return {

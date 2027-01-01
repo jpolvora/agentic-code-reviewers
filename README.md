@@ -237,6 +237,18 @@ Defaults sensatos — omita salvo necessidade explícita.
 
 **Só workflow CI:** variável de repositório `AGENTIC_CODE_REVIEWERS_EXECUTION_MODE` (`parallel` \| `sequential`); controla a matrix do workflow — **não** é lida pelo runner TypeScript.
 
+#### Review-level presets
+
+`--review-level` / `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL` (`quick` \| `standard` \| `deep`) resolve os knobs abaixo; um knob explicitamente configurado via CLI ou env prevalece sobre o preset apenas naquele knob. Sem preset, `standard` reproduz os defaults individuais atuais (e é o nível reportado nos resumos quando nenhum nível é configurado).
+
+| Preset | `scoreMin` | `timeoutMs` | `maxRounds` | `diffMaxBytes` |
+| :--- | :--- | :--- | :--- | :--- |
+| `quick` | `7` | `300000` | `5` | `50000` |
+| `standard` | `6` | `600000` | `10` | `100000` |
+| `deep` | `6` | `1200000` | `10` | `200000` |
+
+`AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN` (`--max-tokens-per-run`) é independente do preset: `0` (default) desliga o guardrail; positivo serializa os chunks paralelos com parada entre chunks (`partial`) e, em runs single-session, emite o warning preflight.
+
 ---
 
 ## 💻 Uso e Parâmetros da CLI
@@ -266,6 +278,10 @@ npm run review -- [argumentos]
 *   `--verbose` / `--quiet` : Controle de logs (`AGENTIC_CODE_REVIEWERS_VERBOSE`). Com `opencode`/`opencode-v2`, `--quiet` desativa stream `[assistant]`.
 *   `--score-min <N>` ou `--score-min=<N>` : Score mínimo (inclusive) para publicar issue como thread (default: `6`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_SCORE_MIN`. **Opcional** — pipelines e scripts existentes que não passam este parâmetro continuam com limiar 6. Injetado no prompt e aplicado pelo gate TypeScript + Safe Outputs (mesmo valor em `cursor-sdk`, `opencode` e `opencode-v2`).
 *   `--diff-max-bytes <N>` ou `--diff-max-bytes=<N>` : Limite máximo em bytes do git diff embutido no prompt do reviewer (default: `100000` / ~100 KB). Equivalente à variável `AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES`. Acima deste limite, arquivos excedentes são omitidos do prompt e inspecionados pelo agente via tools.
+*   `--review-level <LEVEL>` ou `--review-level=<LEVEL>` : Preset `quick` \| `standard` \| `deep` (default reportado: `standard` quando omitido, sem alterar knobs não configurados). Equivalente à variável `AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL`, com precedência da CLI. Knobs explícitos (`--score-min`, `--timeout-ms`, `--max-rounds`, `--diff-max-bytes` ou os envs correspondentes) prevalecem sobre o preset por knob. Valor desconhecido falha rápido nomeando os níveis válidos.
+*   `--timeout-ms <N>` ou `--timeout-ms=<N>` : Timeout da sessão do agente em ms (default: `600000`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_TIMEOUT_MS`.
+*   `--max-rounds <N>` ou `--max-rounds=<N>` : Rodadas máximas review↔fix antes do escalonamento para handoff humano (default: `10`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_MAX_ROUNDS`.
+*   `--max-tokens-per-run <N>` ou `--max-tokens-per-run=<N>` : Orçamento de tokens por run, `0` = desligado (default: `0`). Equivalente à variável `AGENTIC_CODE_REVIEWERS_MAX_TOKENS_PER_RUN`.
 *   Diff packing priority (3-tier): when the diff exceeds the byte limit, files are packed in priority order — Tier 1 production code and config files first, Tier 2 test files second, and Tier 3 markdown, docs, and specs last — with alphabetical ordering inside each tier. An oversized file is skipped (listed with its size in the diff header) and packing continues with smaller files; diffs that fit keep the full unified diff unchanged.
 *   Prompt log collapsing: in GitHub Actions (`GITHUB_ACTIONS=true`) the emitted prompt is wrapped in collapsible `::group::` / `::endgroup::` markers with English labels; Azure Pipelines keeps `##[group]` / `##[endgroup]`, and local terminal output stays ungrouped.
 *   `--auto-fix` : Modo correção automática — lê threads ativas do bot, aplica fixes via subagentes, commit/push e resolve threads (requer contexto de PR e token com escrita). Equivalente a `AGENTIC_CODE_REVIEWERS_AUTO_FIX=true`. **Mutuamente exclusivo** com o fluxo de review padrão na mesma invocação.

@@ -33,7 +33,10 @@ import { parseAgentReviewOutput } from './parser/review-response.js';
 import { buildRulesMap } from './project/rules-map.js';
 import { formatCommentForPosting } from './ado/format-thread.js';
 import { getProvider } from './provider/index.js';
-import { runParallelReview } from './orchestrator/parallel-runner.js';
+import {
+  runParallelReview,
+  warnIfSingleSessionPromptExceedsTokenBudget,
+} from './orchestrator/parallel-runner.js';
 import { runAutoFixFlow } from './orchestrator/autofix-runner.js';
 
 function logDiffFileSummaries(
@@ -239,44 +242,35 @@ async function main(): Promise<void> {
   if (diffStats.fileCount > 0 && config.pullRequestId > 0 && !hasContext) {
     logger.info(`Iniciando revisão somente leitura da PR #${config.pullRequestId}.`);
   }
+  const promptContext = {
+    workItemContext,
+    prDescriptionContext,
+    existingReviewContext: reviewContext.contextForLlm,
+    rulesContext: rulesMap.contextForPrompt,
+    diffSection,
+    diffStats,
+    gitContext,
+  };
+  // Default runs (parallelChunks <= 1) take the single-session branch below
+  // and never reach runParallelReview's preflight warning, so emit it here.
+  if (diffStats.fileCount > 0 && config.parallelChunks <= 1) {
+    warnIfSingleSessionPromptExceedsTokenBudget(
+      config.maxTokensPerRun ?? 0,
+      promptContext,
+      logger,
+    );
+  }
   const agentResult =
     diffStats.fileCount > 0
       ? config.parallelChunks > 1
-        ? await runParallelReview(
-            config,
-            {
-              workItemContext,
-              prDescriptionContext,
-              existingReviewContext: reviewContext.contextForLlm,
-              rulesContext: rulesMap.contextForPrompt,
-              diffSection,
-              diffStats,
-              gitContext,
-            },
-            engine,
-            logger,
-            {
-              parallelChunks: config.parallelChunks,
-              metaReviewer: config.metaReviewer,
-              filteredFiles: diffStats.filteredFiles,
-              diffRange: gitContext.diffRange,
-              diffOptions,
-            },
-          )
-        : await runCodeReviewAgent(
-            config,
-            {
-              workItemContext,
-              prDescriptionContext,
-              existingReviewContext: reviewContext.contextForLlm,
-              rulesContext: rulesMap.contextForPrompt,
-              diffSection,
-              diffStats,
-              gitContext,
-            },
-            engine,
-            logger,
-          )
+        ? await runParallelReview(config, promptContext, engine, logger, {
+            parallelChunks: config.parallelChunks,
+            metaReviewer: config.metaReviewer,
+            filteredFiles: diffStats.filteredFiles,
+            diffRange: gitContext.diffRange,
+            diffOptions,
+          })
+        : await runCodeReviewAgent(config, promptContext, engine, logger)
       : {
           fullText: '{"reviews":[],"resolvedThreads":[],"reviewSummary":""}',
           sessionId: 'skipped',
@@ -473,7 +467,7 @@ async function main(): Promise<void> {
   logger.info(`Agent: ${agentResult.sessionId} | Run: ${agentResult.runId}`);
   logger.info(`Tempo total: ${formatElapsedMs(totalElapsed)}`);
   const summaryContext = {
-    reviewLevel: config.reviewLevel,
+    reviewLevel: config.reviewLevel ?? 'standard',
     wallTimeMs: totalElapsed,
     maxTokensPerRun: config.maxTokensPerRun,
   };

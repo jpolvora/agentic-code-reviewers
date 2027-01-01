@@ -1025,6 +1025,44 @@ describe('review level presets', () => {
     );
   });
 
+  it('treats an empty --review-level= value as absent and falls through to the env preset', () => {
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'deep' },
+      () => {
+        const config = loadResolved([...BASE_ARGS, '--review-level=']);
+        assert.equal(config.reviewLevel, 'deep');
+        assertKnobs(config, PRESET_KNOBS.deep);
+      },
+    );
+
+    // Whitespace-only and dangling forms are likewise absent, not a silent override.
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'quick' },
+      () => {
+        assert.equal(loadResolved([...BASE_ARGS, '--review-level=   ']).reviewLevel, 'quick');
+        assert.equal(loadResolved([...BASE_ARGS, '--review-level']).reviewLevel, 'quick');
+      },
+    );
+
+    // With no env level either, an empty CLI value leaves the level unset (standard defaults).
+    withReviewEnv({ CURSOR_API_KEY: 'cursor_test' }, () => {
+      const config = loadResolved([...BASE_ARGS, '--review-level=']);
+      assert.equal(config.reviewLevel, undefined);
+      assertKnobs(config, PRESET_KNOBS.standard);
+    });
+
+    // A non-empty invalid CLI value still fails fast instead of falling through to env.
+    withReviewEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_REVIEW_LEVEL: 'deep' },
+      () => {
+        assert.throws(
+          () => loadConfig([...BASE_ARGS, '--review-level=turbo']),
+          /Invalid review level "turbo"/,
+        );
+      },
+    );
+  });
+
   it('prefers explicit env knobs over preset while keeping unrelated preset knobs', () => {
     const cases: Array<{
       label: string;
