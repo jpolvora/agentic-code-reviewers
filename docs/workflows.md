@@ -242,17 +242,23 @@ jobs:
   review:
     uses: jpolvora/agentic-code-reviewers/.github/workflows/review-remote.yml@release
     with:
-      engine: cursor-sdk            # or opencode
+      engine: opencode-v2          # cursor-sdk | opencode | opencode-v2 (+ aliases cursor, opencode2, opencode-2; case-insensitive)
       model: ''                     # empty = engine default
       score_min: '6'                # optional; omit = default 6
+      report_path: review-report.json   # optional; workspace-relative or absolute
+      upload_report_artifact: true      # optional; requires report_path
+      skip_on_missing_secrets: true     # optional fork-friendly mode
     secrets:
-      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
-      # Opencode:
-      # OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}   # for opencode / opencode-v2
+      # CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}     # for cursor-sdk instead
       AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN }}
 ```
 
 The reusable workflow downloads `run.sh` from the configured `release` branch, clones artifacts and invokes `--gh` against the runner checkout.
+
+Optional inputs beyond `engine`/`model`/`score_min`: `variant`, `stack`, `custom_prompt`, `include_patterns`, `extra_exclude_patterns`, `max_rounds`, `timeout_ms`, `parallel_chunks`, `verbose`, `runner_sha256`, `verify_findings`, `review_policy_ref`, `review_level`, `max_minor`, `max_tokens_per_run`, `report_path`, `upload_report_artifact`, `report_artifact_name`, `skip_on_missing_secrets` (empty = runner default; see `review-remote.yml` for every declaration).
+
+Outputs are consumed as `needs.<job>.outputs.*` in a downstream gate job: `skipped` is `true` only when the engine secret is missing and `skip_on_missing_secrets` is `true`; `verdict`, `open_bot_threads`, `open_introduced_important`, and `report_path` are parsed from the report file and stay empty when no report was produced. A relative `report_path` is resolved against the consumer workspace (`github.workspace`) — never the temporary runner clone that `run.sh` removes on exit. Gate example: fail the downstream job when `needs.review.outputs.open_introduced_important` is not `'0'`.
 
 ### Option B — cURL + `run.sh`
 

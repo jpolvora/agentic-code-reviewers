@@ -18,12 +18,23 @@
 #       secrets:
 #         CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
 #
-# OpenCode:
+# OpenCode v1:
 #       with:
 #         engine: opencode
 #         model: opencode-go/deepseek-v4-flash
 #       secrets:
 #         OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+#
+# OpenCode v2 (aliases: opencode2, opencode-2; engine matching is case-insensitive):
+#       with:
+#         engine: opencode-v2
+#         report_path: review-report.json   # optional; resolved against the consumer workspace
+#         upload_report_artifact: true      # optional; requires report_path
+#       secrets:
+#         OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+#
+# Caller outputs (needs.<job>.outputs.*): skipped, verdict, open_bot_threads,
+# open_introduced_important, report_path (the last four are empty when no report was produced).
 #
 # Alternative without the reusable workflow: examples/consumer-github-workflow.yml
 name: Review (remote runner)
@@ -200,6 +211,9 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           SKIP_ON_MISSING_SECRETS: ${{ inputs.skip_on_missing_secrets }}
         run: |
+          ENGINE_INPUT="${ENGINE_INPUT,,}"
+          ENGINE_INPUT="${ENGINE_INPUT#"${ENGINE_INPUT%%[![:space:]]*}"}"
+          ENGINE_INPUT="${ENGINE_INPUT%"${ENGINE_INPUT##*[![:space:]]}"}"
           case "$ENGINE_INPUT" in
             cursor|cursor-sdk)
               if [ -z "$CURSOR_API_KEY" ]; then
@@ -303,7 +317,13 @@ jobs:
           if [ "$REVIEW_LEVEL" != '' ]; then EXTRA_ARGS+=(--review-level "$REVIEW_LEVEL"); fi
           if [ "$MAX_MINOR" != '' ]; then EXTRA_ARGS+=(--max-minor "$MAX_MINOR"); fi
           if [ "$MAX_TOKENS_PER_RUN" != '' ]; then EXTRA_ARGS+=(--max-tokens-per-run "$MAX_TOKENS_PER_RUN"); fi
-          if [ "$REPORT_PATH" != '' ]; then EXTRA_ARGS+=(--report-path "$REPORT_PATH"); fi
+          if [ "$REPORT_PATH" != '' ]; then
+            case "$REPORT_PATH" in
+              /*) ;;
+              *) REPORT_PATH="$GITHUB_WORKSPACE/$REPORT_PATH" ;;
+            esac
+            EXTRA_ARGS+=(--report-path "$REPORT_PATH")
+          fi
 
           RUNNER_SCRIPT="$(mktemp)"
           curl -fsSL -o "$RUNNER_SCRIPT" "$RUNNER_SCRIPT_URL"
@@ -325,7 +345,12 @@ jobs:
         if: steps.validate-secret.outputs.skipped != 'true'
         env:
           REPORT_PATH: ${{ inputs.report_path }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
+          case "$REPORT_PATH" in
+            ''|/*) ;;
+            *) REPORT_PATH="$WORKSPACE/$REPORT_PATH" ;;
+          esac
           if [ -n "$REPORT_PATH" ] && [ -f "$REPORT_PATH" ]; then
             echo "verdict=$(jq -r '.verdict // empty' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
             echo "open_bot_threads=$(jq -r '.counts.openBotTotal // 0' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
@@ -338,4 +363,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.report_artifact_name || 'review-report' }}
-          path: ${{ inputs.report_path }}
+          path: ${{ steps.publish-report.outputs.report_path }}

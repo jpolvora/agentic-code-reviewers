@@ -584,9 +584,9 @@ jobs:
       AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN }}
 ```
 
-Com **OpenCode**, passe também `with: { engine: opencode, model: opencode-go/deepseek-v4-flash }` e o secret `OPENCODE_API_KEY`. O reusable workflow usa `secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token` internamente.
+Com **OpenCode**, passe também `with: { engine: opencode-v2, model: opencode-go/deepseek-v4-flash }` (aliases aceitos: `opencode`, `opencode2`, `opencode-2`; matching case-insensitive) e o secret `OPENCODE_API_KEY`; para Cursor use `engine: cursor-sdk` (alias `cursor`) e `CURSOR_API_KEY`. O reusable workflow usa `secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token` internamente. Outros inputs opcionais: `variant`, `stack`, `custom_prompt`, `include_patterns`, `extra_exclude_patterns`, `max_rounds`, `timeout_ms`, `parallel_chunks`, `verbose`, `runner_sha256`, `verify_findings`, `review_policy_ref`, `review_level`, `max_minor`, `max_tokens_per_run`, `report_path`, `upload_report_artifact`, `report_artifact_name`, `skip_on_missing_secrets` — lista completa em [`docs/workflows.md`](docs/workflows.md) §4 Option A.
 
-When `report_path` is set, the reusable workflow also publishes the `verdict`, `open_bot_threads`, `open_introduced_important`, and `report_path` outputs parsed from the report file, and uploads the report artifact when `upload_report_artifact` is `true` (artifact name from `report_artifact_name`, default `review-report`).
+When `report_path` is set, the reusable workflow also publishes the `verdict`, `open_bot_threads`, `open_introduced_important`, and `report_path` outputs parsed from the report file, and uploads the report artifact when `upload_report_artifact` is `true` (artifact name from `report_artifact_name`, default `review-report`). A relative `report_path` is resolved against the consumer workspace (`github.workspace`), never the temporary runner clone. The `skipped` output is `true` only when the engine secret is missing and `skip_on_missing_secrets` is `true`; gate downstream jobs on `needs.<job>.outputs.open_introduced_important == '0'`.
 
 **Opção B — `curl` + `run.sh`** (sem reusable workflow):
 

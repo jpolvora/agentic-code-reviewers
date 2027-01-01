@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
@@ -122,6 +124,36 @@ function stepBlocks(workflow: string): Array<{ header: string; text: string; scr
     const text = all.slice(start, starts[index + 1] ?? all.length).join('\n');
     return { header: all[start], text, script: runScript(text) };
   });
+}
+
+function runBashScript(
+  script: string,
+  env: Record<string, string>,
+  cwd: string,
+): { status: number | null; stdout: string; githubOutput: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-'));
+  try {
+    const outputFile = path.join(dir, 'github-output.txt');
+    fs.writeFileSync(outputFile, '', 'utf8');
+    const result = spawnSync('bash', ['-c', script], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: cwd,
+        GITHUB_OUTPUT: outputFile,
+        ...env,
+      },
+    });
+    return {
+      status: result.status,
+      stdout: `${result.stdout ?? ''}${result.stderr ?? ''}`,
+      githubOutput: fs.readFileSync(outputFile, 'utf8'),
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function enclosingIfBlock(script: string, marker: string): string | undefined {
@@ -462,5 +494,172 @@ describe('consumer reusable workflow contract', () => {
       !/\$\{\{\s*(?:inputs\.|github\.(?:head_ref|event\.pull_request))/.test(scripts),
       'untrusted inputs and PR refs must never appear inside run blocks',
     );
+  });
+
+  it('CR-003 regression: validates engine secrets case-insensitively, matching run.sh and parseEngineName', () => {
+    const validation = stepBlocks(REMOTE_WORKFLOW)
+      .find((block) => /name:\s*.*Validate engine secret/i.test(block.header));
+    assert.ok(validation, 'expected a "Validate engine secret" step');
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-cwd-'));
+    try {
+      const base = { CURSOR_API_KEY: '', OPENCODE_API_KEY: '' };
+
+      // Mixed-case engine + missing secret + skip=false must fail, not fall through.
+      const failRun = runBashScript(validation.script, {
+        ...base, ENGINE_INPUT: 'OpenCode-V2', SKIP_ON_MISSING_SECRETS: 'false',
+      }, cwd);
+      assert.equal(failRun.status, 1, `mixed-case engine missing secret must fail: ${failRun.stdout}`);
+      assert.match(failRun.stdout, /::error::/);
+
+      // Mixed-case engine + missing secret + skip=true must skip cleanly.
+      const skipRun = runBashScript(validation.script, {
+        ...base, ENGINE_INPUT: 'OpenCode-V2', SKIP_ON_MISSING_SECRETS: 'true',
+      }, cwd);
+      assert.equal(skipRun.status, 0, `mixed-case engine with skip=true must exit 0: ${skipRun.stdout}`);
+      assert.match(skipRun.stdout, /::notice::/);
+      assert.match(skipRun.githubOutput, /^skipped=true$/m);
+
+      // Whitespace-padded mixed-case engine follows the same path (parseEngineName trims).
+      const paddedRun = runBashScript(validation.script, {
+        ...base, ENGINE_INPUT: '  OpenCode-V2  ', SKIP_ON_MISSING_SECRETS: 'true',
+      }, cwd);
+      assert.equal(paddedRun.status, 0, `padded mixed-case engine must skip cleanly: ${paddedRun.stdout}`);
+      assert.match(paddedRun.githubOutput, /^skipped=true$/m);
+
+      // Cursor branch is case-insensitive too.
+      const cursorRun = runBashScript(validation.script, {
+        CURSOR_API_KEY: '', OPENCODE_API_KEY: 'present',
+        ENGINE_INPUT: 'Cursor-SDK', SKIP_ON_MISSING_SECRETS: 'true',
+      }, cwd);
+      assert.equal(cursorRun.status, 0, `mixed-case cursor engine must skip cleanly: ${cursorRun.stdout}`);
+      assert.match(cursorRun.githubOutput, /^skipped=true$/m);
+
+      // Present secret still publishes skipped=false for a lowercase engine.
+      const okRun = runBashScript(validation.script, {
+        CURSOR_API_KEY: '', OPENCODE_API_KEY: 'present',
+        ENGINE_INPUT: 'opencode-v2', SKIP_ON_MISSING_SECRETS: 'false',
+      }, cwd);
+      assert.equal(okRun.status, 0, `present secret must pass validation: ${okRun.stdout}`);
+      assert.match(okRun.githubOutput, /^skipped=false$/m);
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('CR-001 regression: absolutizes a relative report_path against the consumer workspace end to end', () => {
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const runner = blocks.find((block) => /name:\s*.*Run code reviewer/i.test(block.header));
+    assert.ok(runner, 'expected a "Run code reviewer" step');
+    const absolutize = runner.script.indexOf('REPORT_PATH="$GITHUB_WORKSPACE/$REPORT_PATH"');
+    assert.ok(absolutize >= 0, 'runner step must absolutize a relative REPORT_PATH against $GITHUB_WORKSPACE');
+    assert.ok(
+      absolutize < runner.script.indexOf('--report-path'),
+      'absolutization must happen before --report-path is forwarded to run.sh',
+    );
+
+    const publish = blocks.find((block) => /name:\s*.*Publish review report outputs/i.test(block.header));
+    assert.ok(publish, 'expected a "Publish review report outputs" step');
+    assert.match(publish.text, /WORKSPACE:\s*\$\{\{\s*github\.workspace\s*\}\}/);
+
+    const upload = blocks.find((block) => /uses:\s*actions\/upload-artifact@/.test(block.text));
+    assert.ok(upload, 'expected an actions/upload-artifact step');
+    assert.ok(
+      /path:\s*\$\{\{\s*steps\.publish-report\.outputs\.report_path\s*\}\}/.test(upload.text),
+      'artifact upload path must come from the publish step output, not the raw input',
+    );
+
+    // Executed publish script: a workspace-relative report resolves even when
+    // the step cwd is somewhere else (the run.sh temp-clone failure shape).
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-ws-'));
+    const otherCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'acr-consumer-workflow-other-'));
+    try {
+      const reportFile = path.join(workspace, 'reports/review-report.json');
+      fs.mkdirSync(path.dirname(reportFile), { recursive: true });
+      fs.writeFileSync(reportFile, JSON.stringify({
+        verdict: 'issues',
+        counts: { openBotTotal: 2, openIntroducedImportant: 1 },
+      }), 'utf8');
+      const run = runBashScript(publish.script, {
+        REPORT_PATH: 'reports/review-report.json',
+        WORKSPACE: workspace,
+      }, otherCwd);
+      assert.equal(run.status, 0, `publish script must succeed: ${run.stdout}`);
+      assert.match(run.githubOutput, /^verdict=issues$/m);
+      assert.match(run.githubOutput, /^open_bot_threads=2$/m);
+      assert.match(run.githubOutput, /^open_introduced_important=1$/m);
+      assert.ok(
+        run.githubOutput.includes(`report_path=${reportFile}`),
+        `publish output must carry the absolutized report path: ${run.githubOutput}`,
+      );
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true });
+      fs.rmSync(otherCwd, { recursive: true, force: true });
+    }
+  });
+
+  it('CR-002 regression: documents every reusable-workflow input and output in all consumer surfaces', () => {
+    const allInputs = [
+      ...CONSUMER_INPUTS, 'upload_report_artifact', 'report_artifact_name', 'skip_on_missing_secrets',
+    ];
+    const allOutputs = ['skipped', 'verdict', 'open_bot_threads', 'open_introduced_important', 'report_path'];
+
+    const workflowsDoc = readWorkflow('docs/workflows.md');
+    const optionAStart = workflowsDoc.indexOf('Option A');
+    const optionBStart = workflowsDoc.indexOf('Option B', optionAStart);
+    assert.ok(optionAStart >= 0 && optionBStart > optionAStart, 'docs/workflows.md must keep an Option A section');
+    const optionA = workflowsDoc.slice(optionAStart, optionBStart);
+    assert.ok(optionA.includes('opencode-v2'), 'docs Option A must show engine opencode-v2');
+    for (const alias of ['cursor', 'opencode2', 'opencode-2']) {
+      assert.ok(optionA.includes(alias), `docs Option A must mention engine alias "${alias}"`);
+    }
+    for (const name of allInputs) {
+      assert.ok(optionA.includes(name), `docs Option A must document input "${name}"`);
+    }
+    for (const name of allOutputs) {
+      assert.ok(optionA.includes(name), `docs Option A must document output "${name}"`);
+    }
+
+    const example = readWorkflow('examples/consumer-github-workflow.yml');
+    assert.ok(
+      example.includes('jpolvora/agentic-code-reviewers/.github/workflows/review-remote.yml@release'),
+      'example must contain the reusable-workflow consumer template',
+    );
+    for (const token of [
+      'engine: opencode-v2', 'workflow_dispatch', 'custom_prompt',
+      'extra_exclude_patterns', 'skip_on_missing_secrets',
+      'needs.review.outputs.open_introduced_important',
+    ]) {
+      assert.ok(example.includes(token), `example reusable template must include "${token}"`);
+    }
+
+    const readme = readWorkflow('README.md');
+    const readmeStart = readme.indexOf('examples/consumer-github-workflow.yml');
+    const readmeEnd = readme.indexOf('Opção B', readmeStart);
+    assert.ok(readmeStart >= 0 && readmeEnd > readmeStart, 'README Option A section must exist');
+    const readmeOptionA = readme.slice(readmeStart, readmeEnd);
+    assert.ok(readmeOptionA.includes('opencode-v2'), 'README Option A must mention engine opencode-v2');
+    for (const name of [...allOutputs, 'skip_on_missing_secrets']) {
+      assert.ok(readmeOptionA.includes(name), `README Option A must document "${name}"`);
+    }
+
+    const header = REMOTE_WORKFLOW.slice(0, REMOTE_WORKFLOW.indexOf('\nname: Review'));
+    assert.ok(header.includes('opencode-v2'), 'review-remote.yml header must show the opencode-v2 example');
+    assert.ok(
+      header.includes('open_introduced_important'),
+      'review-remote.yml header must document the report outputs',
+    );
+  });
+
+  it('CR-004 regression: release.yml uses English for its comments and log messages', () => {
+    assert.ok(
+      RELEASE_WORKFLOW.includes('Compiled engines: cursor-sdk, opencode, opencode-v2'),
+      'release.yml must announce compiled engines in English',
+    );
+    for (const portuguese of ['Engines compiladas', 'Publicando artefatos', 'Merge em main']) {
+      assert.ok(
+        !RELEASE_WORKFLOW.includes(portuguese),
+        `release.yml must not contain Portuguese text: "${portuguese}"`,
+      );
+    }
   });
 });
