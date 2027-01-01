@@ -364,4 +364,103 @@ describe('consumer reusable workflow contract', () => {
       'branch resolution must run before invoking run.sh',
     );
   });
+
+  it('publishes verdict, open_bot_threads, open_introduced_important and report_path from the report file (AC7)', () => {
+    const outputNames = ['verdict', 'open_bot_threads', 'open_introduced_important', 'report_path'];
+    const declared = declaredWorkflowCallOutputs(REMOTE_WORKFLOW);
+    for (const name of outputNames) {
+      assert.ok(declared.includes(name), `review-remote.yml must declare workflow_call output "${name}"`);
+      assert.ok(
+        new RegExp(`^\\s+${name}:\\s*\\$\\{\\{\\s*steps\\.[\\w-]+\\.outputs\\.`, 'm').test(REMOTE_WORKFLOW),
+        `review job must map output "${name}" from a step output`,
+      );
+    }
+    assert.ok(
+      /^\s+REPORT_PATH:\s*\$\{\{\s*inputs\.report_path\s*\}\}/m.test(REMOTE_WORKFLOW),
+      'report path must be bound from inputs.report_path via env',
+    );
+
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const reportStep = blocks.find((block) => /\.counts\.openBotTotal\b|\.openBotTotal\b/.test(block.script)
+      || /\.counts\.openIntroducedImportant\b/.test(block.script));
+    assert.ok(reportStep, 'a step must parse the review report JSON into outputs');
+    const script = reportStep.script;
+    assert.ok(/\bjq\b/.test(script), 'report fields must be parsed with jq');
+    for (const selector of [/\.verdict\b/, /\.openBotTotal\b/, /\.openIntroducedImportant\b/]) {
+      assert.ok(selector.test(script), `report parser must read ${selector}`);
+    }
+    for (const name of outputNames) {
+      assert.ok(
+        new RegExp(`\\b${name}=`).test(script),
+        `report step must emit output "${name}"`,
+      );
+    }
+    assert.ok(/\$GITHUB_OUTPUT/.test(script), 'report step must write to $GITHUB_OUTPUT');
+    assert.ok(
+      /(?:-[fes]\s+"?\$|if:\s*[^\n]*(?:hashFiles|REPORT_PATH))/.test(reportStep.text),
+      'report output publishing must be guarded by report file existence',
+    );
+  });
+
+  it('uploads the report artifact only when upload_report_artifact is true (AC7)', () => {
+    assert.ok(
+      declaredWorkflowCallInputs(REMOTE_WORKFLOW).includes('upload_report_artifact'),
+      'review-remote.yml must declare input "upload_report_artifact"',
+    );
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const upload = blocks.find((block) => /uses:\s*actions\/upload-artifact@/.test(block.text));
+    assert.ok(upload, 'workflow must include an actions/upload-artifact step for the report');
+    assert.ok(
+      /if:\s*[^\n]*(?:inputs\.upload_report_artifact|\bUPLOAD_REPORT_ARTIFACT\b)[^\n]*==\s*['"]?true/.test(upload.text),
+      'artifact upload must be gated on upload_report_artifact == true',
+    );
+    assert.ok(
+      /path:\s*[^\n]*(?:REPORT_PATH|report_path|report\.json)/.test(upload.text),
+      'artifact upload path must point to the review report file',
+    );
+    assert.ok(
+      /name:\s*[^\n]*(?:report_artifact_name|REPORT_ARTIFACT_NAME|review-report)/.test(upload.text),
+      'artifact upload must assign a review report artifact name',
+    );
+  });
+
+  it('uses English for all comments, input descriptions and error/notice messages (AC8)', () => {
+    const all = lines(REMOTE_WORKFLOW);
+    const comments = all.filter((line) => /^\s*#/.test(line)).map((line) => line.replace(/^\s*#\s?/, ''));
+    const descriptions = all
+      .filter((line) => /^\s+description:/.test(line))
+      .map((line) => line.replace(/^\s+description:\s*/, ''));
+    const messages = all.filter((line) => /::(?:error|notice|warning)::/.test(line));
+    const texts = [...comments, ...descriptions, ...messages];
+    assert.ok(texts.length > 0, 'expected comments, descriptions and diagnostic messages to inspect');
+    const nonEnglish = /[À-ÿ]|\b(?:reutilizavel|repositorios|consumidores|origem|destino|minimo|maximo|embutido|padrao|limite|verificacao|execucao|revisao|falha|erro|baixa|clona|apenas|quando|sem|com|para|nao)\b/i;
+    for (const text of texts) {
+      assert.ok(!nonEnglish.test(text), `review-remote.yml must use English only: "${text}"`);
+    }
+  });
+
+  it('passes untrusted inputs exclusively via env bindings, never ${{ }} in run blocks (AC9, INV1)', () => {
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    assert.ok(blocks.length > 0, 'expected workflow steps');
+    for (const block of blocks) {
+      if (!block.script) continue;
+      assert.ok(
+        !/\$\{\{/.test(block.script),
+        `run block must not interpolate expressions directly: ${block.header}`,
+      );
+    }
+    const runner = blocks.find((block) => /name:\s*.*Run code reviewer/i.test(block.header));
+    assert.ok(runner, 'expected a "Run code reviewer" step');
+    for (const variable of ['PR_NUMBER', 'SOURCE_BRANCH', 'TARGET_BRANCH', 'REPORT_PATH']) {
+      assert.ok(
+        new RegExp(`^\\s+${variable}:\\s*\\$\\{\\{`, 'm').test(runner.text),
+        `${variable} must be passed through an env binding in the runner step`,
+      );
+    }
+    const scripts = blocks.map((block) => block.script).join('\n');
+    assert.ok(
+      !/\$\{\{\s*(?:inputs\.|github\.(?:head_ref|event\.pull_request))/.test(scripts),
+      'untrusted inputs and PR refs must never appear inside run blocks',
+    );
+  });
 });
