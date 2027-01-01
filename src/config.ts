@@ -1220,7 +1220,11 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
     reportPath: (() => {
       const raw = cli.reportPath ?? env.reportPath() ?? '';
       const trimmed = raw.trim();
-      return trimmed && !isUnexpandedPipelineMacro(trimmed) ? trimmed : '';
+      if (!trimmed || isUnexpandedPipelineMacro(trimmed)) return '';
+      // Relative paths resolve against the repo root, never process.cwd():
+      // run.sh executes the reviewer from the temporary release clone, so a
+      // cwd-relative report would be written there and deleted on cleanup.
+      return isAbsolute(trimmed) ? trimmed : resolve(repoRoot, trimmed);
     })(),
     stack: stackConfig.name,
     stackPromptPath,

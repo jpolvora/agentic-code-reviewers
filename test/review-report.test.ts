@@ -352,6 +352,39 @@ describe('review report — schema v1 (AC1)', () => {
       '/ci/out/from-cli.json',
     );
   });
+
+  it('CR-001 regression: resolves a relative reportPath against repoRoot, never process.cwd()', () => {
+    const repoRoot = makeTempDir();
+    const baseArgs = [
+      '--dry-run', '--engine', 'opencode-v2',
+      '--source-branch', 'refs/heads/feature',
+      '--repo-root', repoRoot,
+    ];
+
+    setEnv('AGENTIC_CODE_REVIEWERS_REPORT_PATH', undefined);
+    assert.equal(
+      loadConfig([...baseArgs, '--report-path', 'reports/review-report.json']).reportPath,
+      path.join(repoRoot, 'reports/review-report.json'),
+    );
+    assert.equal(
+      loadConfig([...baseArgs, '--report-path', 'review-report.json']).reportPath,
+      path.join(repoRoot, 'review-report.json'),
+    );
+
+    // Env-sourced relative paths follow the same repo-root resolution.
+    setEnv('AGENTIC_CODE_REVIEWERS_REPORT_PATH', 'ci/from-env.json');
+    assert.equal(
+      loadConfig(baseArgs).reportPath,
+      path.join(repoRoot, 'ci/from-env.json'),
+    );
+
+    // Absolute paths are preserved verbatim.
+    setEnv('AGENTIC_CODE_REVIEWERS_REPORT_PATH', undefined);
+    assert.equal(
+      loadConfig([...baseArgs, '--report-path', '/ci/out/abs.json']).reportPath,
+      '/ci/out/abs.json',
+    );
+  });
 });
 
 describe('review report — metadata only, counts and multi-round separation (AC2, INV1)', () => {

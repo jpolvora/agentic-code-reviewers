@@ -72,8 +72,11 @@ EOF
 }
 
 normalize_engine() {
-  case "${1,,}" in
-    cursor | cursor-sdk)
+  local normalized="${1}"
+  normalized="${normalized#"${normalized%%[![:space:]]*}"}"
+  normalized="${normalized%"${normalized##*[![:space:]]}"}"
+  case "${normalized,,}" in
+    '' | cursor | cursor-sdk)
       echo "cursor-sdk"
       ;;
     opencode)

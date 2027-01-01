@@ -1,5 +1,5 @@
-# Merge em main → testes, build de todas as engines e deploy da versão de package.json na branch release.
-# O CI não incrementa versão; commits com [skip ci] no message não re-disparam este workflow.
+# Merge to main -> tests, build of all engines, and deploy of the package.json version to the release branch.
+# CI never bumps the version; commits with [skip ci] in the message do not re-trigger this workflow.
 name: Release and Deploy
 
 on:
@@ -47,7 +47,8 @@ jobs:
           test -f dist/engine/index.js
           test -f dist/engine/cursor-sdk/engine.js
           test -f dist/engine/opencode/engine.js
-          echo "Engines compiladas: cursor-sdk, opencode"
+          test -f dist/engine/opencode-v2/engine.js
+          echo "Compiled engines: cursor-sdk, opencode, opencode-v2"
 
 
 
@@ -68,6 +69,8 @@ jobs:
           cp AGENTS.md .release-tmp/AGENTS.md 2>/dev/null || true
           cp run.sh .release-tmp/run.sh
           chmod +x .release-tmp/run.sh
+          mkdir -p .release-tmp/.github/workflows
+          cp .github/workflows/review-remote.yml .release-tmp/.github/workflows/review-remote.yml
 
           echo "node_modules/" > .release-tmp/.gitignore
           echo ".release-tmp/" >> .release-tmp/.gitignore
@@ -79,5 +82,5 @@ jobs:
           NEW_VERSION=$(node -e "console.log(require('./package.json').version)")
           git commit -m "chore: release build v$NEW_VERSION from GitHub Actions ($GITHUB_SHA)"
 
-          echo "Publicando artefatos compilados (todas as engines) na branch release..."
+          echo "Publishing compiled artifacts (all engines) to the release branch..."
           git push https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git release --force

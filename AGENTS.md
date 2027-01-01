@@ -186,7 +186,7 @@ Full list: [`.env.example`](.env.example), [`README.md`](README.md), [`docs/inde
 | `.github/workflows/code-review.yml` | CI of this repo — `run.sh --local`, engine matrix. |
 | `.github/workflows/engine-matrix.yml` | PR/push test matrix against OpenCode `1.19.6` (`opencode-ai`) and `2.4.6` (`@opencode/cli`). |
 | `.github/rulesets/agentic-main.json` | Branch ruleset on **`main`**: PR required, all review threads resolved before merge. Apply via `scripts/apply-rulesets.sh`. |
-| `.github/workflows/review-remote.yml` | Reusable workflow for consumer repositories. |
+| `.github/workflows/review-remote.yml` | Reusable workflow for consumer repositories. Publishes report outputs (`verdict`, `open_bot_threads`, `open_introduced_important`, `report_path`) parsed via `jq` from the report file and optionally uploads the report artifact (`upload_report_artifact` / `report_artifact_name`). |
 | `.github/workflows/auto-fix.yml` | CI self-healing loop — triggers after successful code review (`workflow_run`) |
 | `.github/workflows/deploy-site.yml` | GitHub Pages docs site — on push to `main`, regenerates the skill catalog in `docs/index.html` via `scripts/build-site.js` (Node stdlib only) and commits `docs/` back with `[skip ci]` |
 | `.github/workflows/release.yml` | Push to `main`: `npm test` → build → validate `dist/engine/` → force-push runtime artifacts (`dist/`, `skills/`, `package.json`, `run.sh`) to `release`. Version comes from `package.json`; CI never bumps it. |
