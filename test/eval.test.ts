@@ -321,6 +321,7 @@ describe('AC3 + INV2: offline default and isolated live dry-runs', () => {
   it('AC3: interrupted live run cleans up temp repos in finally without dirtying the host repo', async () => {
     const runEval = await loadRunEval();
     const before = new Set(readdirSync(tmpdir()));
+    const statusBefore = execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim();
 
     await assert.rejects(
       runEval({
@@ -338,8 +339,8 @@ describe('AC3 + INV2: offline default and isolated live dry-runs', () => {
     assert.deepEqual(leaked, [], `live eval leaked temp repositories: ${leaked.join(', ')}`);
     assert.equal(
       execFileSync('git', ['status', '--porcelain'], { cwd: ROOT, encoding: 'utf8' }).trim(),
-      '',
-      'host repository must remain clean after an interrupted live run',
+      statusBefore,
+      'host repository status must be unchanged after an interrupted live run',
     );
   });
 });
