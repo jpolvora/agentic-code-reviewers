@@ -1152,3 +1152,336 @@ describe('Regression: step-7 review round 2 (CR-007..CR-011)', () => {
     assert.equal(JSON.stringify(first), JSON.stringify(second), 'offline report must stay byte-identical');
   });
 });
+
+describe('Regression: step-7 review round 3 (CR-012..CR-017)', () => {
+  const AGENTIC = 'AGENTIC_CODE_REVIEWERS_';
+
+  function withEnv(vars: Record<string, string>, fn: () => void | Promise<void>): Promise<void> {
+    const saved = Object.entries(vars).map(([k]) => [k, process.env[k]] as const);
+    for (const [k, v] of Object.entries(vars)) process.env[k] = v;
+    const restore = () => {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    };
+    try {
+      const result = fn();
+      if (result instanceof Promise) return result.finally(restore);
+      restore();
+      return Promise.resolve();
+    } catch (error) {
+      restore();
+      throw error;
+    }
+  }
+
+  function changedHeadLines(diff: string): number[] {
+    const changed: number[] = [];
+    let headLine = 0;
+    for (const line of diff.split('\n')) {
+      if (line.startsWith('@@')) {
+        const match = /\+(\d+)/.exec(line);
+        headLine = match ? Number(match[1]) - 1 : 0;
+        continue;
+      }
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ')) continue;
+      if (line.startsWith('+')) changed.push(++headLine);
+      else if (line.startsWith(' ') || line.startsWith('+')) headLine++;
+    }
+    return changed;
+  }
+
+  it('CR-012: no host AGENTIC_CODE_REVIEWERS_* behavior knob reaches the live child env', async () => {
+    const mod = await loadRunEvalModule();
+    assert.equal(typeof mod.sanitizedLiveEnv, 'function', 'run-eval must export sanitizedLiveEnv for regression coverage');
+    const knobs = [
+      'VERIFY', 'PARALLEL_CHUNKS', 'MCP_ENABLED', 'MCP_TOOLS', 'MCP_LINT_CMD', 'MCP_TEST_CMD', 'MODEL',
+      'SCORE_MIN', 'AUTO_FIX', 'AUTO_FIX_BUILD_COMMAND', 'OPENCODE_BIN', 'OPENCODE_V2_BIN', 'SANDBOX', 'PR_ID',
+      'ADO_ORG', 'ADO_PROJECT', 'ADO_REPO', 'OPENCODE_HOSTNAME', 'OPENCODE_PORT', 'OPENCODE_SERVER_LOG',
+      'OPENCODE_LOG_LEVEL', 'OPENCODE_KILL_PORT', 'OPENCODE_STREAM_REASONING', 'OPENCODE_STREAM_INACTIVITY_MS',
+      'OPENCODE_STREAM_PROBE_MS', 'ENGINE', 'VARIANT', 'REVIEW_LEVEL', 'TIMEOUT_MS', 'MAX_ROUNDS',
+      'FUTURE_KNOB_XYZ', 'GIT_DIR',
+    ];
+    const vars: Record<string, string> = Object.fromEntries(knobs.map((s) => [`${AGENTIC}${s}`, 'leaked']));
+    vars[`${AGENTIC}AZURE_DEVOPS_PAT`] = 'pat-value';
+    vars[`${AGENTIC}GITHUB_TOKEN`] = 'gh-value';
+    vars['CURSOR_API_KEY'] = 'cursor-value';
+    vars['GIT_WORK_TREE'] = '/tmp/elsewhere';
+    vars['GIT_INDEX_FILE'] = '/tmp/elsewhere/index';
+    await withEnv(vars, async () => {
+      const env = mod.sanitizedLiveEnv();
+      for (const suffix of knobs) {
+        assert.equal(env[`${AGENTIC}${suffix}`], undefined, `${AGENTIC}${suffix} must be stripped from the child env`);
+      }
+      assert.equal(env.GIT_WORK_TREE, undefined, 'GIT_WORK_TREE must be stripped');
+      assert.equal(env.GIT_INDEX_FILE, undefined, 'GIT_INDEX_FILE must be stripped');
+      assert.equal(env[`${AGENTIC}AZURE_DEVOPS_PAT`], 'pat-value', 'ADO credential must pass through');
+      assert.equal(env[`${AGENTIC}GITHUB_TOKEN`], 'gh-value', 'GitHub credential must pass through');
+      assert.equal(env.CURSOR_API_KEY, 'cursor-value', 'unprefixed credential must pass through');
+      assert.ok(env.PATH, 'PATH must pass through');
+    });
+  });
+
+  it('CR-013: host GIT_DIR cannot hijack the temp repo used by a live eval', async () => {
+    const runEval = await loadRunEval();
+    const hostDir = mkdtempSync(join(tmpdir(), 'acr-eval-host-'));
+    const savedGit = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']
+      .map((k) => [k, process.env[k]] as const);
+    try {
+      const hostGit = (...args: string[]) => {
+        const env = { ...process.env };
+        for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete env[k];
+        return execFileSync('git', args, { cwd: hostDir, encoding: 'utf8', env });
+      };
+      for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY']) delete process.env[k];
+      hostGit('init', '-q', '-b', 'main');
+      hostGit('config', 'user.email', 'host@example.invalid');
+      hostGit('config', 'user.name', 'Host');
+      writeFileSync(join(hostDir, 'host.txt'), 'host\n');
+      hostGit('add', '-A');
+      hostGit('commit', '-q', '-m', 'host-base');
+      const headBefore = hostGit('rev-parse', 'HEAD').trim();
+      const branchesBefore = hostGit('branch', '--format=%(refname)').trim();
+
+      process.env.GIT_DIR = join(hostDir, '.git');
+      process.env.GIT_WORK_TREE = hostDir;
+      process.env.GIT_INDEX_FILE = join(hostDir, '.git', 'index');
+      let runnerCalls = 0;
+      await runEval({
+        cwd: ROOT,
+        live: true,
+        manifest: { version: 1, scenarios: [validScenario({ id: 'CR013-1' })] },
+        reviewRunner: async () => {
+          runnerCalls++;
+          return { output: capture([]) };
+        },
+      });
+      assert.equal(runnerCalls, 1);
+      for (const [k, v] of savedGit) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      delete process.env.GIT_DIR;
+      delete process.env.GIT_WORK_TREE;
+      delete process.env.GIT_INDEX_FILE;
+      assert.equal(hostGit('rev-parse', 'HEAD').trim(), headBefore, 'host HEAD must be unchanged');
+      assert.equal(hostGit('rev-list', '--count', 'HEAD').trim(), '1', 'host repo must gain no commits');
+      assert.equal(hostGit('branch', '--format=%(refname)').trim(), branchesBefore, 'host branches must be unchanged');
+      assert.equal(hostGit('status', '--porcelain').trim(), '', 'host working tree must be unchanged');
+    } finally {
+      for (const [k, v] of savedGit) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      rmSync(hostDir, { recursive: true, force: true });
+    }
+  });
+
+  it('CR-014: offline reconstructed changed lines match git diff for a >500-line file', async () => {
+    const mod = await loadRunEvalModule();
+    assert.equal(typeof mod.buildScenarioDiffText, 'function', 'run-eval must export buildScenarioDiffText');
+    const baseLines = Array.from({ length: 600 }, (_, i) => `line ${i + 1} content`);
+    const cases: Array<{ name: string; head: string[]; expected: number[] }> = [
+      { name: 'insert at line 2', head: [baseLines[0]!, 'INSERTED', ...baseLines.slice(1)], expected: [2] },
+      { name: 'insert at line 301', head: [...baseLines.slice(0, 300), 'INSERTED', ...baseLines.slice(300)], expected: [301] },
+      { name: 'delete at line 2', head: [baseLines[0]!, ...baseLines.slice(2)], expected: [] },
+      { name: 'two distant inserts', head: [baseLines[0]!, 'INS1', ...baseLines.slice(1, 400), 'INS2', ...baseLines.slice(400)], expected: [2, 402] },
+    ];
+    for (const testCase of cases) {
+      const scenarioObj: any = {
+        id: 'CR014-1',
+        class: 'introduced-bug',
+        stack: 'typescript',
+        expectations: [],
+        baseFiles: [{ path: 'big.ts', content: `${baseLines.join('\n')}\n` }],
+        headFiles: [{ path: 'big.ts', content: `${testCase.head.join('\n')}\n` }],
+      };
+      const offline = changedHeadLines(mod.buildScenarioDiffText(scenarioObj));
+      assert.deepEqual(offline, testCase.expected, `${testCase.name}: offline changed lines`);
+
+      const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-diff-'));
+      try {
+        const g = (...args: string[]) => execFileSync('git', args, { cwd: tempDir, encoding: 'utf8' });
+        g('init', '-q', '-b', 'main');
+        g('config', 'user.email', 'eval@example.invalid');
+        g('config', 'user.name', 'Eval Runner');
+        writeFileSync(join(tempDir, 'big.ts'), `${baseLines.join('\n')}\n`);
+        g('add', '-A');
+        g('commit', '-q', '-m', 'base');
+        writeFileSync(join(tempDir, 'big.ts'), `${testCase.head.join('\n')}\n`);
+        g('add', '-A');
+        g('commit', '-q', '-m', 'head');
+        const gitChanged = changedHeadLines(g('diff', 'HEAD~1', 'HEAD'));
+        assert.deepEqual(offline, gitChanged, `${testCase.name}: offline diff must match git diff changed lines`);
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('CR-015: --score-min is validated as a finite integer in 0..10 before scoring or live runs', async () => {
+    const runEval = await loadRunEval();
+    const manifest = { version: 1, scenarios: [validScenario({ id: 'CR015-1' })] };
+    for (const bad of [Number.NaN, -1, 11, 6.5, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(
+        runEval({ cwd: ROOT, manifest, captures: { 'CR015-1': capture([finding()]) }, scoreMin: bad }),
+        /--score-min|scoreMin/,
+        `scoreMin ${bad} must be rejected`,
+      );
+      await assert.rejects(
+        runEval({
+          cwd: ROOT,
+          manifest,
+          captures: {},
+          configurations: [{ engine: 'opencode-v2', model: 'm', scoreMin: bad }],
+        }),
+        /--score-min|scoreMin/,
+        `per-configuration scoreMin ${bad} must be rejected`,
+      );
+    }
+    for (const flag of ['--score-min=abc', '--score-min=-1', '--score-min=11', '--score-min=6.5']) {
+      assert.throws(
+        () =>
+          execFileSync(
+            'npx',
+            ['--no-install', 'tsx', join(ROOT, 'src/eval/run-eval.ts'), '--output', SAMPLE_CAPTURE, flag],
+            { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+          ),
+        (error: any) => /--score-min/.test(String(error.stderr ?? '') + String(error.stdout ?? '')),
+        `${flag} must fail fast naming --score-min`,
+      );
+    }
+  });
+
+  it('CR-016: capture keys include scoreMin, promptHash and policyHash', async () => {
+    const { runEval, evalConfigurationCaptureKey } = await loadRunEvalModule();
+    const base = { engine: 'opencode-v2', model: 'm', variant: '', reviewLevel: 'standard' };
+    const key6 = evalConfigurationCaptureKey({ ...base, scoreMin: 6 }, 'CR016-1');
+    const key9 = evalConfigurationCaptureKey({ ...base, scoreMin: 9 }, 'CR016-1');
+    assert.notEqual(key6, key9, 'configs differing only by scoreMin must not share a capture key');
+    assert.equal(
+      evalConfigurationCaptureKey({ ...base }, 'CR016-1'),
+      key6,
+      'absent scoreMin under standard must resolve to the same key segment as explicit 6',
+    );
+    assert.notEqual(
+      evalConfigurationCaptureKey({ ...base, scoreMin: 6, promptHash: 'aaa' }, 'CR016-1'),
+      evalConfigurationCaptureKey({ ...base, scoreMin: 6, promptHash: 'bbb' }, 'CR016-1'),
+      'configs differing only by promptHash must not share a capture key',
+    );
+    assert.notEqual(
+      evalConfigurationCaptureKey({ ...base, scoreMin: 6, policyHash: 'aaa' }, 'CR016-1'),
+      evalConfigurationCaptureKey({ ...base, scoreMin: 6, policyHash: 'bbb' }, 'CR016-1'),
+      'configs differing only by policyHash must not share a capture key',
+    );
+
+    const manifest = { version: 1, scenarios: [validScenario({ id: 'CR016-1' })] };
+    const cfg6 = { ...base, scoreMin: 6 };
+    const cfg9 = { ...base, scoreMin: 9 };
+    await assert.rejects(
+      runEval({
+        cwd: ROOT,
+        manifest,
+        captures: { [key6]: capture([finding()]) },
+        configurations: [cfg6, cfg9],
+      }),
+      /refusing to reuse another configuration's captures/,
+      'a capture shared across different scoreMin configurations must be refused',
+    );
+
+    const hit = { output: capture([finding()]), diffText: MULTI_LINE_DIFF };
+    const report = await runEval({
+      cwd: ROOT,
+      manifest,
+      captures: { [key6]: hit, [key9]: { output: capture([]), diffText: MULTI_LINE_DIFF } },
+      configurations: [cfg9, cfg6],
+    });
+    assert.equal(report.configurations.length, 2);
+    assert.deepEqual(
+      report.configurations.map((c: any) => c.scoreMin),
+      [6, 9],
+      'configurations must order deterministically by scoreMin',
+    );
+    assert.ok(!('capturePromptHash' in report.configurations[0]), 'internal capture-key field must not leak into the report');
+  });
+
+  it('CR-017: malformed expectation lines and flags fail manifest validation before live runs', async () => {
+    const { validateEvalManifest, runEval } = await loadRunEvalModule();
+    const badExpectations: Array<{ name: string; expectation: any }> = [
+      { name: 'line string', expectation: { file: 'config/settings.yaml', line: 'abc', lineTolerance: 0, mustNotPost: true } },
+      { name: 'line negative', expectation: { file: 'src/app.ts', line: -5, lineTolerance: 0, mustPost: true } },
+      { name: 'line zero', expectation: { file: 'src/app.ts', line: 0, lineTolerance: 0, mustPost: true } },
+      { name: 'line fractional', expectation: { file: 'src/app.ts', line: 1.5, lineTolerance: 0, mustPost: true } },
+      { name: 'lineNumber string', expectation: { file: 'src/app.ts', lineNumber: '3', lineTolerance: 0, mustPost: true } },
+      { name: 'lineNumber negative', expectation: { file: 'src/app.ts', lineNumber: -1, lineTolerance: 0, mustPost: true } },
+      { name: 'null expectation', expectation: null },
+      { name: 'array expectation', expectation: [] },
+      { name: 'string expectation', expectation: 'src/app.ts' },
+      { name: 'mustPost string', expectation: { file: 'src/app.ts', line: 1, lineTolerance: 0, mustPost: 'yes' } },
+      { name: 'mustNotPost number', expectation: { file: 'src/app.ts', line: 1, lineTolerance: 0, mustNotPost: 1 } },
+    ];
+    for (const testCase of badExpectations) {
+      const scenarioClass = testCase.expectation && testCase.expectation.mustNotPost === true ? 'clean' : 'introduced-bug';
+      assert.throws(
+        () =>
+          validateEvalManifest(
+            {
+              version: 1,
+              scenarios: [
+                validScenario({
+                  id: 'CR017-1',
+                  class: testCase.expectation?.file === 'config/settings.yaml' ? 'clean' : scenarioClass,
+                  expectations: [testCase.expectation],
+                }),
+              ],
+            } as any,
+            'test',
+          ),
+        /Invalid eval manifest/,
+        `${testCase.name} must be rejected with an Invalid eval manifest error`,
+      );
+    }
+
+    let runnerCalls = 0;
+    await assert.rejects(
+      runEval({
+        cwd: ROOT,
+        live: true,
+        manifest: {
+          version: 1,
+          scenarios: [
+            validScenario({
+              id: 'BADLINE',
+              class: 'clean',
+              expectations: [{ file: 'config/settings.yaml', line: 'abc', lineTolerance: 0, mustNotPost: true }],
+            }),
+          ],
+        },
+        reviewRunner: async () => {
+          runnerCalls++;
+          return { output: capture([]) };
+        },
+      }),
+      /Invalid eval manifest/,
+    );
+    assert.equal(runnerCalls, 0, 'a malformed manifest must fail before any live agent run');
+
+    const { scoreScenario } = await loadScoreModule();
+    for (const badLine of ['abc', -5, 0, 1.5] as any[]) {
+      const scored = scoreScenario(
+        scenario({ expectations: [{ file: 'src/app.ts', line: badLine, lineTolerance: 10, mustPost: true }] }) as any,
+        { output: capture([finding({ lineNumber: 1 })]), diffText: MULTI_LINE_DIFF, scoreMin: 6, safeOutputs: true },
+      );
+      assert.equal(scored.posted, 0, `direct scorer must never match invalid expectation line ${badLine}`);
+      assert.equal(scored.missed, 1);
+    }
+  });
+
+  it('CR-012..CR-017: docs/workflows.md documents the sanitized env, git isolation, capture key and score-min validation', () => {
+    const workflows = readFileSync(join(ROOT, 'docs/workflows.md'), 'utf8');
+    assert.ok(workflows.includes('GIT_*'), 'workflows.md must document GIT_* stripping');
+    assert.ok(workflows.includes('evalConfigurationCaptureKey'), 'workflows.md must document the capture key');
+    assert.ok(workflows.includes('--score-min'), 'workflows.md must document --score-min validation');
+  });
+});

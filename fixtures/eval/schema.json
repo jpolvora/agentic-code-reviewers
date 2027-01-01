@@ -59,8 +59,8 @@
               "required": ["file", "lineTolerance"],
               "properties": {
                 "file": { "type": "string" },
-                "line": { "type": "integer" },
-                "lineNumber": { "type": "integer" },
+                "line": { "type": "integer", "minimum": 1 },
+                "lineNumber": { "type": "integer", "minimum": 1 },
                 "lineTolerance": { "type": "integer", "minimum": 0 },
                 "mustPost": { "type": "boolean" },
                 "mustNotPost": { "type": "boolean" }

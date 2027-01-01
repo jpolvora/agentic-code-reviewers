@@ -243,6 +243,27 @@ export function validateEvalManifest(manifest: EvalManifest, source: string): vo
       throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare expectations`);
     }
     for (const expectation of scenario.expectations) {
+      if (!expectation || typeof expectation !== 'object' || Array.isArray(expectation)) {
+        throw new Error(
+          `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must be an object declaring file, lineTolerance and mustPost or mustNotPost`,
+        );
+      }
+      for (const lineField of ['line', 'lineNumber'] as const) {
+        const lineValue = expectation[lineField];
+        if (lineValue !== undefined && (!Number.isInteger(lineValue) || lineValue < 1)) {
+          throw new Error(
+            `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation ${lineField} must be a positive integer`,
+          );
+        }
+      }
+      for (const flagField of ['mustPost', 'mustNotPost'] as const) {
+        const flagValue = expectation[flagField];
+        if (flagValue !== undefined && typeof flagValue !== 'boolean') {
+          throw new Error(
+            `Invalid eval manifest at ${source}: scenario ${scenario.id} expectation ${flagField} must be a boolean`,
+          );
+        }
+      }
       const lineTolerance = expectation.lineTolerance ?? scenario.lineTolerance;
       if (typeof expectation.file !== 'string' || !expectation.file.trim() || typeof lineTolerance !== 'number' || !Number.isInteger(lineTolerance) || lineTolerance < 0) {
         throw new Error(
@@ -315,28 +336,31 @@ function splitDiffLines(content: string): string[] {
   return lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
 }
 
-function diffOps(base: string[], head: string[]): Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> {
-  if (base.length * head.length > 250_000) {
-    const ops: Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> = [];
-    const shared = Math.min(base.length, head.length);
-    for (let i = 0; i < shared; i++) {
-      if (base[i] === head[i]) ops.push({ kind: 'equal', line: head[i]! });
-      else {
-        ops.push({ kind: 'delete', line: base[i]! });
-        ops.push({ kind: 'insert', line: head[i]! });
-      }
+type DiffOp = { kind: 'equal' | 'delete' | 'insert'; line: string };
+
+function diffOpsPositional(base: string[], head: string[]): DiffOp[] {
+  const ops: DiffOp[] = [];
+  const shared = Math.min(base.length, head.length);
+  for (let i = 0; i < shared; i++) {
+    if (base[i] === head[i]) ops.push({ kind: 'equal', line: head[i]! });
+    else {
+      ops.push({ kind: 'delete', line: base[i]! });
+      ops.push({ kind: 'insert', line: head[i]! });
     }
-    for (let i = shared; i < base.length; i++) ops.push({ kind: 'delete', line: base[i]! });
-    for (let i = shared; i < head.length; i++) ops.push({ kind: 'insert', line: head[i]! });
-    return ops;
   }
+  for (let i = shared; i < base.length; i++) ops.push({ kind: 'delete', line: base[i]! });
+  for (let i = shared; i < head.length; i++) ops.push({ kind: 'insert', line: head[i]! });
+  return ops;
+}
+
+function diffOpsDp(base: string[], head: string[]): DiffOp[] {
   const dp: number[][] = Array.from({ length: base.length + 1 }, () => new Array(head.length + 1).fill(0));
   for (let i = base.length - 1; i >= 0; i--) {
     for (let j = head.length - 1; j >= 0; j--) {
       dp[i]![j] = base[i] === head[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
     }
   }
-  const ops: Array<{ kind: 'equal' | 'delete' | 'insert'; line: string }> = [];
+  const ops: DiffOp[] = [];
   let i = 0;
   let j = 0;
   while (i < base.length && j < head.length) {
@@ -355,6 +379,86 @@ function diffOps(base: string[], head: string[]): Array<{ kind: 'equal' | 'delet
   while (i < base.length) ops.push({ kind: 'delete', line: base[i++]! });
   while (j < head.length) ops.push({ kind: 'insert', line: head[j++]! });
   return ops;
+}
+
+/** Myers O(ND) diff for large middles; returns null when the edit distance exceeds the cap (caller falls back). */
+function diffOpsMyers(a: string[], b: string[]): DiffOp[] | null {
+  const n = a.length;
+  const m = b.length;
+  const max = n + m;
+  const trace: Array<Map<number, number>> = [];
+  let v = new Map<number, number>([[1, 0]]);
+  let found = -1;
+  outer: for (let d = 0; d <= max; d++) {
+    trace.push(new Map(v));
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && (v.get(k - 1) ?? 0) < (v.get(k + 1) ?? 0))) x = v.get(k + 1) ?? 0;
+      else x = (v.get(k - 1) ?? 0) + 1;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) {
+        x++;
+        y++;
+      }
+      v.set(k, x);
+      if (x >= n && y >= m) {
+        found = d;
+        break outer;
+      }
+    }
+    if (d > 2000) return null;
+  }
+  if (found < 0) return null;
+  const ops: DiffOp[] = [];
+  let x = n;
+  let y = m;
+  for (let d = found; d > 0; d--) {
+    const vPrev = trace[d]!;
+    const k = x - y;
+    const prevK = k === -d || (k !== d && (vPrev.get(k - 1) ?? 0) < (vPrev.get(k + 1) ?? 0)) ? k + 1 : k - 1;
+    const prevX = vPrev.get(prevK) ?? 0;
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      ops.push({ kind: 'equal', line: b[y - 1]! });
+      x--;
+      y--;
+    }
+    if (x === prevX) {
+      ops.push({ kind: 'insert', line: b[y - 1]! });
+      y--;
+    } else {
+      ops.push({ kind: 'delete', line: a[x - 1]! });
+      x--;
+    }
+  }
+  while (x > 0 && y > 0) {
+    ops.push({ kind: 'equal', line: b[y - 1]! });
+    x--;
+    y--;
+  }
+  while (x > 0) ops.push({ kind: 'delete', line: a[--x]! });
+  while (y > 0) ops.push({ kind: 'insert', line: b[--y]! });
+  return ops.reverse();
+}
+
+function diffOps(base: string[], head: string[]): DiffOp[] {
+  let start = 0;
+  while (start < base.length && start < head.length && base[start] === head[start]) start++;
+  let baseEnd = base.length;
+  let headEnd = head.length;
+  while (baseEnd > start && headEnd > start && base[baseEnd - 1] === head[headEnd - 1]) {
+    baseEnd--;
+    headEnd--;
+  }
+  const prefix: DiffOp[] = base.slice(0, start).map((line) => ({ kind: 'equal', line }));
+  const suffix: DiffOp[] = head.slice(headEnd).map((line) => ({ kind: 'equal', line }));
+  const midBase = base.slice(start, baseEnd);
+  const midHead = head.slice(start, headEnd);
+  const middle =
+    midBase.length * midHead.length <= 250_000
+      ? diffOpsDp(midBase, midHead)
+      : (diffOpsMyers(midBase, midHead) ?? diffOpsPositional(midBase, midHead));
+  return [...prefix, ...middle, ...suffix];
 }
 
 /** Unified diff reconstructed from a scenario's baseFiles/headFiles (same shape as `git diff HEAD~1 HEAD` in live mode). */
@@ -439,8 +543,17 @@ function clearWorktree(tempDir: string): void {
   }
 }
 
+/** Environment without Git scoping variables (GIT_DIR, GIT_INDEX_FILE, …): a host hook/worktree must never redirect temp-repo git calls. */
+function envWithoutGit(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('GIT_')) delete env[key];
+  }
+  return env;
+}
+
 function git(tempDir: string, args: string[]): string {
-  return execFileSync('git', args, { cwd: tempDir, encoding: 'utf8' });
+  return execFileSync('git', args, { cwd: tempDir, encoding: 'utf8', env: envWithoutGit() });
 }
 
 function materializeScenario(tempDir: string, scenario: EvalScenario): void {
@@ -457,41 +570,22 @@ function materializeScenario(tempDir: string, scenario: EvalScenario): void {
   git(tempDir, ['commit', '-q', '--allow-empty', '-m', 'head']);
 }
 
-/** Host env knobs that would alter the live review without appearing in the recorded configuration. */
-const SANITIZED_LIVE_ENV = [
-  'ENGINE',
-  'MODEL',
-  'VARIANT',
-  'SCORE_MIN',
-  'REVIEW_LEVEL',
-  'INCLUDE_PATTERNS',
-  'EXTRA_EXCLUDE_PATTERNS',
-  'STACK',
-  'CUSTOM_PROMPT',
-  'PROMPT_MODULES',
-  'OPENCODE_URL',
-  'OPENCODE_AGENT',
-  'TARGET_BRANCH',
-  'SAFE_OUTPUTS',
-  'REQUIRE_DIFF_LINE',
-  'PROTECTED_PATTERNS',
-  'MAX_COMMENT_CHARS',
-  'DIFF_MAX_BYTES',
-  'MAX_DIFF_BYTES',
-  'TIMEOUT_MS',
-  'MAX_ROUNDS',
-  'MAX_TOKENS_PER_RUN',
-  'REVIEW_SELF',
-  'SEED_TEST',
-  'INCLUDE_UNCOMMITTED',
-  'REPORT_PATH',
-  'REVIEW_POLICY_REF',
-] as const;
+/**
+ * Host env knobs that would alter the live review without appearing in the
+ * recorded configuration are stripped by prefix, not by a partial denylist:
+ * every `AGENTIC_CODE_REVIEWERS_*` behavior knob (and every `GIT_*` scoping
+ * variable) is removed, so future knobs cannot leak either. Credentials pass
+ * through: the prefixed PAT/GitHub tokens below plus the unprefixed
+ * `CURSOR_API_KEY` / `OPENCODE_API_KEY` / `GITHUB_TOKEN` / `GH_TOKEN`.
+ */
+const LIVE_ENV_CREDENTIAL_SUFFIXES = new Set(['AZURE_DEVOPS_PAT', 'GITHUB_TOKEN']);
 
-function sanitizedLiveEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const suffix of SANITIZED_LIVE_ENV) {
-    delete env[`AGENTIC_CODE_REVIEWERS_${suffix}`];
+export function sanitizedLiveEnv(): NodeJS.ProcessEnv {
+  const env = envWithoutGit();
+  for (const key of Object.keys(env)) {
+    if (!key.startsWith('AGENTIC_CODE_REVIEWERS_')) continue;
+    const suffix = key.slice('AGENTIC_CODE_REVIEWERS_'.length);
+    if (!LIVE_ENV_CREDENTIAL_SUFFIXES.has(suffix)) delete env[key];
   }
   return env;
 }
@@ -671,15 +765,27 @@ interface ResolvedEvalConfiguration {
   scoreMin: number;
   promptHash: string;
   policyHash?: string;
+  /** Prompt hash as supplied on the input configuration ('' when absent): the capture-key segment callers can reproduce from their own config objects. */
+  capturePromptHash: string;
 }
 
-/** Flat capture key for one scenario under one measured configuration: `<engine>|<model>|<variant>|<reviewLevel>::<scenarioId>`. */
+/**
+ * Flat capture key for one scenario under one measured configuration:
+ * `<engine>|<model>|<variant>|<reviewLevel>|<scoreMin>|<promptHash>|<policyHash>::<scenarioId>`.
+ * scoreMin resolves through the review-level preset (explicit > preset > 6)
+ * exactly as in resolveConfigurations, so keys built from raw inputs match
+ * keys built from resolved configurations; promptHash/policyHash default to
+ * '' when the caller did not supply them.
+ */
 export function evalConfigurationCaptureKey(config: EvalConfigurationInput, scenarioId: string): string {
   const engine = config.engine ?? 'cursor-sdk';
   const model = config.model ?? '';
   const variant = config.variant ?? '';
   const reviewLevel = config.reviewLevel ?? 'standard';
-  return `${engine}|${model}|${variant}|${reviewLevel}::${scenarioId}`;
+  const scoreMin = resolveScoreMinForReviewLevel(reviewLevel, config.scoreMin);
+  const promptHash = config.promptHash ?? '';
+  const policyHash = config.policyHash ?? '';
+  return `${engine}|${model}|${variant}|${reviewLevel}|${scoreMin}|${promptHash}|${policyHash}::${scenarioId}`;
 }
 
 function resolveConfigurations(options: RunEvalOptions, hostCwd: string): ResolvedEvalConfiguration[] {
@@ -703,6 +809,7 @@ function resolveConfigurations(options: RunEvalOptions, hostCwd: string): Resolv
       ),
       promptHash: input.promptHash ?? options.promptHash ?? promptHash,
       policyHash: input.policyHash ?? options.policyHash,
+      capturePromptHash: input.promptHash ?? options.promptHash ?? '',
     };
   });
   configurations.sort(
@@ -711,7 +818,9 @@ function resolveConfigurations(options: RunEvalOptions, hostCwd: string): Resolv
       a.model.localeCompare(b.model) ||
       a.variant.localeCompare(b.variant) ||
       a.reviewLevel.localeCompare(b.reviewLevel) ||
-      a.promptHash.localeCompare(b.promptHash),
+      a.scoreMin - b.scoreMin ||
+      a.promptHash.localeCompare(b.promptHash) ||
+      (a.policyHash ?? '').localeCompare(b.policyHash ?? ''),
   );
   return configurations;
 }
@@ -733,14 +842,17 @@ function readPerConfigurationCaptures(
     );
   }
   return configurations.map((config) => {
+    // Keys are built from the caller-supplied prompt hash (capturePromptHash),
+    // not the computed report hash, so keys built from raw input configurations match.
+    const keyConfig: EvalConfigurationInput = { ...config, promptHash: config.capturePromptHash };
     const perConfiguration: Record<string, Exclude<EvalCapture, undefined>> = {};
     for (const scenario of manifest.scenarios) {
-      const key = evalConfigurationCaptureKey(config, scenario.id);
+      const key = evalConfigurationCaptureKey(keyConfig, scenario.id);
       if (key in flat) perConfiguration[scenario.id] = withScenarioDiff(scenario, flat[key]);
     }
     if (Object.keys(perConfiguration).length === 0) {
       throw new Error(
-        `Invalid eval captures: configuration ${evalConfigurationCaptureKey(config, '').slice(0, -2)} has no per-configuration captures; refusing to reuse another configuration's captures`,
+        `Invalid eval captures: configuration ${evalConfigurationCaptureKey(keyConfig, '').slice(0, -2)} has no per-configuration captures; refusing to reuse another configuration's captures`,
       );
     }
     return perConfiguration;
@@ -773,7 +885,7 @@ function toReport(
   configurations: ResolvedEvalConfiguration[],
   runsByConfiguration: EvalScenarioRunMetrics[][] = [],
 ): EvalReport {
-  const entries: EvalConfigurationReport[] = configurations.map((config, index) => {
+  const entries: EvalConfigurationReport[] = configurations.map(({ capturePromptHash: _capturePromptHash, ...config }, index) => {
     const score = cloneScore(scores[index]!);
     const runs = runsByConfiguration[index] ?? [];
     const tokens = aggregateTokens(runs);
@@ -990,7 +1102,14 @@ function parseCliArgs(argv: string[]): RunEvalOptions {
     else if (arg === '--variant' || arg.startsWith('--variant=')) options.variant = readValue('--variant');
     else if (arg === '--review-level' || arg.startsWith('--review-level=')) options.reviewLevel = readValue('--review-level');
     else if (arg === '--reviewLevel' || arg.startsWith('--reviewLevel=')) options.reviewLevel = readValue('--reviewLevel');
-    else if (arg === '--score-min' || arg.startsWith('--score-min=')) options.scoreMin = Number(readValue('--score-min'));
+    else if (arg === '--score-min' || arg.startsWith('--score-min=')) {
+      const raw = readValue('--score-min');
+      const parsed = Number(raw);
+      if (!raw.trim() || !Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
+        throw new Error(`Invalid --score-min (scoreMin) value "${raw}": expected a finite integer between 0 and 10.`);
+      }
+      options.scoreMin = parsed;
+    }
   }
   return options;
 }

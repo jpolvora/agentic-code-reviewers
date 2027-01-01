@@ -132,6 +132,7 @@ function expectationMatchesReview(
   if (!fileMatches(review.fileName, expectation.file)) return false;
   const expectedLine = expectation.line ?? expectation.lineNumber;
   if (expectedLine === undefined) return true;
+  if (!Number.isInteger(expectedLine) || expectedLine < 1) return false;
   const tolerance = expectation.lineTolerance ?? scenarioTolerance ?? 0;
   return Math.abs(review.lineNumber - expectedLine) <= tolerance;
 }

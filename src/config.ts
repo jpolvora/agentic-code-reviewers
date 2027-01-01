@@ -299,7 +299,14 @@ export function resolveScoreMinForReviewLevel(
   level: string | undefined,
   explicitScoreMin?: number,
 ): number {
-  if (explicitScoreMin !== undefined) return explicitScoreMin;
+  if (explicitScoreMin !== undefined) {
+    if (!Number.isInteger(explicitScoreMin) || explicitScoreMin < 0 || explicitScoreMin > MAX_SCORE_MIN) {
+      throw new Error(
+        `Invalid --score-min (scoreMin) value "${explicitScoreMin}": expected a finite integer between 0 and 10.`,
+      );
+    }
+    return explicitScoreMin;
+  }
   return getReviewLevelPreset(level)?.scoreMin ?? DEFAULT_SCORE_MIN;
 }
 
