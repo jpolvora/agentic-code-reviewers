@@ -12,6 +12,7 @@ import { filterGatePendingThreads } from './ado/review-context.js';
 import { buildReviewReport, writeReviewReport } from './ado/review-report.js';
 import {
   decideRoundEscalation,
+  hasIntroducedOpenIssues,
   splitReviewsForEscalation,
 } from './ado/round-state.js';
 import type { CodeReviewItem, GateEvaluation, PendingPrThread, ReviewContextResult, ReviewFunnel } from './ado/types.js';
@@ -493,7 +494,7 @@ async function main(): Promise<void> {
   // Frente C — orçamento de rodadas + escalonamento (garantia de convergência).
   const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
   const currentRound = hasContext ? priorRoundState.round + 1 : 0;
-  const hasOpenIssues = wouldPostReviewsPre.length > 0 || gatePendingBeforePost.length > 0;
+  const hasOpenIssues = hasIntroducedOpenIssues(wouldPostReviewsPre, gatePendingBeforePost);
   const escalate = decideRoundEscalation({ currentRound, maxRounds: config.maxRounds, hasOpenIssues });
 
   let effectiveParsed = parsed;
