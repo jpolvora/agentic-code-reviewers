@@ -70,6 +70,71 @@ function declaredWorkflowCallInputs(workflow: string): string[] {
   return names;
 }
 
+function declaredWorkflowCallOutputs(workflow: string): string[] {
+  const names: string[] = [];
+  let inCall = false;
+  let inOutputs = false;
+  for (const line of lines(workflow)) {
+    if (/^  workflow_call:\s*$/.test(line)) {
+      inCall = true;
+      continue;
+    }
+    if (inCall && /^  [a-zA-Z_]+:\s*$/.test(line)) {
+      inCall = false;
+      inOutputs = false;
+    }
+    if (inCall && /^    outputs:\s*$/.test(line)) {
+      inOutputs = true;
+      continue;
+    }
+    if (inCall && inOutputs && /^    [a-zA-Z_]+:\s*$/.test(line)) {
+      inOutputs = false;
+      continue;
+    }
+    if (inCall && inOutputs) {
+      const match = line.match(/^      ([a-z_][a-z0-9_]*):\s*$/);
+      if (match) names.push(match[1]);
+    }
+  }
+  return names;
+}
+
+function runScript(stepText: string): string {
+  const all = lines(stepText);
+  const idx = all.findIndex((line) => /^\s+run:\s*[|>]-?\s*$/.test(line));
+  if (idx < 0) return '';
+  const indent = (all[idx].match(/^(\s*)/) ?? ['', ''])[1].length;
+  const body: string[] = [];
+  for (const line of all.slice(idx + 1)) {
+    if (line.trim() !== '' && (line.match(/^(\s*)/) ?? ['', ''])[1].length <= indent) break;
+    body.push(line);
+  }
+  return body.join('\n');
+}
+
+function stepBlocks(workflow: string): Array<{ header: string; text: string; script: string }> {
+  const all = lines(workflow);
+  const starts: number[] = [];
+  for (let i = 0; i < all.length; i += 1) {
+    if (/^      - /.test(all[i])) starts.push(i);
+  }
+  return starts.map((start, index) => {
+    const text = all.slice(start, starts[index + 1] ?? all.length).join('\n');
+    return { header: all[start], text, script: runScript(text) };
+  });
+}
+
+function enclosingIfBlock(script: string, marker: string): string | undefined {
+  const all = lines(script);
+  const at = all.findIndex((line) => line.includes(marker));
+  if (at < 0) return undefined;
+  let start = at;
+  while (start > 0 && !/\bif\b[^\n]*\bthen\s*$/.test(all[start - 1])) start -= 1;
+  let end = at;
+  while (end < all.length - 1 && !/^\s*fi\s*$/.test(all[end])) end += 1;
+  return all.slice(start === 0 ? 0 : start - 1, end + 1).join('\n');
+}
+
 describe('consumer reusable workflow contract', () => {
   it('validates OPENCODE_API_KEY for opencode-v2 and its aliases before downloading run.sh (AC1)', () => {
     const all = lines(REMOTE_WORKFLOW);
@@ -160,6 +225,143 @@ describe('consumer reusable workflow contract', () => {
     assert.ok(
       !/\bcontinue-on-error:\s*true\b/i.test(REMOTE_WORKFLOW),
       'review step must not hide runner crashes behind continue-on-error: true',
+    );
+  });
+
+  it('downloads run.sh and verifies runner_sha256 before executing it (AC4)', () => {
+    assert.ok(
+      declaredWorkflowCallInputs(REMOTE_WORKFLOW).includes('runner_sha256'),
+      'review-remote.yml must declare input "runner_sha256"',
+    );
+    const runner = stepBlocks(REMOTE_WORKFLOW).find((block) => /name:\s*.*Run code reviewer/i.test(block.header));
+    assert.ok(runner, 'expected a "Run code reviewer" step');
+    assert.ok(
+      /^\s+RUNNER_SHA256:\s*\$\{\{\s*inputs\.runner_sha256\s*\}\}/m.test(runner.text),
+      'runner step must bind RUNNER_SHA256 from inputs.runner_sha256',
+    );
+
+    const script = runner.script;
+    const download = script.match(/curl\b[^\n]*-o\s+"?\$([A-Z0-9_]+)"?[^\n]*\$RUNNER_SCRIPT_URL/);
+    assert.ok(download, 'runner step must download run.sh from RUNNER_SCRIPT_URL to a local file');
+    const downloadedVar = download[1];
+
+    const verify = script.match(/if\s+\[\s+"?\$RUNNER_SHA256"?\s*!=\s*''\s*\];\s*then([\s\S]*?)\bfi\b/);
+    assert.ok(verify, 'SHA-256 verification must be guarded by a non-empty runner_sha256');
+    assert.ok(
+      verify[1].includes(`$${downloadedVar}`),
+      'checksum verification must target the downloaded run.sh',
+    );
+    assert.ok(
+      /printf[^\n]*\$RUNNER_SHA256[^\n]*\|[^\n]*sha256sum\s+-c\b/.test(verify[1]),
+      'checksum verification must feed runner_sha256 into sha256sum -c',
+    );
+    assert.ok(!/\|\|\s*true\b/.test(verify[1]), 'a checksum mismatch must abort, not be ignored');
+
+    const checksumIndex = script.indexOf('sha256sum -c');
+    const execIndex = script.search(new RegExp(`bash\\s+"?\\$${downloadedVar}"?`));
+    assert.ok(execIndex >= 0, 'runner step must execute the downloaded run.sh');
+    assert.ok(checksumIndex >= 0 && checksumIndex < execIndex, 'sha256sum -c must verify run.sh before it executes');
+  });
+
+  it('declares skip_on_missing_secrets (default false) and a skipped workflow output (AC5)', () => {
+    assert.ok(
+      declaredWorkflowCallInputs(REMOTE_WORKFLOW).includes('skip_on_missing_secrets'),
+      'review-remote.yml must declare input "skip_on_missing_secrets"',
+    );
+    const declaration = REMOTE_WORKFLOW.match(/^      skip_on_missing_secrets:\s*\n(?:^        .*\n)*/m);
+    assert.ok(declaration, 'expected skip_on_missing_secrets input declaration');
+    assert.ok(/^\s+type:\s*boolean\s*$/m.test(declaration[0]), 'skip_on_missing_secrets must be boolean');
+    assert.ok(/^\s+default:\s*false\s*$/m.test(declaration[0]), 'skip_on_missing_secrets must default to false (fail fast)');
+    assert.ok(
+      declaredWorkflowCallOutputs(REMOTE_WORKFLOW).includes('skipped'),
+      'review-remote.yml must declare a "skipped" workflow_call output',
+    );
+  });
+
+  it('skips with a notice and skipped=true output when the engine secret is absent (AC5)', () => {
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const validation = blocks.find((block) => /name:\s*.*Validate engine secret/i.test(block.header));
+    assert.ok(validation, 'expected a "Validate engine secret" step');
+    assert.ok(
+      /^\s+SKIP_ON_MISSING_SECRETS:\s*\$\{\{\s*inputs\.skip_on_missing_secrets\s*\}\}/m.test(validation.text),
+      'validation step must bind SKIP_ON_MISSING_SECRETS via env',
+    );
+
+    const script = validation.script;
+    const noticeBlock = enclosingIfBlock(script, '::notice::');
+    assert.ok(noticeBlock, 'missing-secret skip must be conditional and emit a ::notice::');
+    assert.ok(/SKIP_ON_MISSING_SECRETS/.test(script), 'skip notice must depend on skip_on_missing_secrets');
+    assert.ok(
+      /skipped=true[^\n]*GITHUB_OUTPUT|GITHUB_OUTPUT[^\n]*skipped=true/.test(noticeBlock),
+      'skip path must publish skipped=true to $GITHUB_OUTPUT',
+    );
+    assert.ok(/\bexit\s+0\b/.test(noticeBlock) && !/\bexit\s+1\b/.test(noticeBlock), 'skip path must exit 0 cleanly');
+    assert.ok(
+      /::error::/.test(script) && /\bexit\s+1\b/.test(script),
+      'missing secret must still fail when skip_on_missing_secrets is not true',
+    );
+
+    const runner = blocks.find((block) => /name:\s*.*Run code reviewer/i.test(block.header));
+    assert.ok(runner, 'expected a "Run code reviewer" step');
+    assert.ok(
+      /^\s+if:\s*[^\n]*\bskipped\b[^\n]*!=\s*['"]?true/m.test(runner.text)
+      || /^\s+if:\s*[^\n]*SKIP_ON_MISSING_SECRETS/m.test(runner.text),
+      'runner step must be guarded so skipped runs never execute the reviewer',
+    );
+    assert.ok(
+      /skipped:\s*\$\{\{\s*steps\./.test(REMOTE_WORKFLOW),
+      'job outputs must expose the validation step skipped output',
+    );
+  });
+
+  it('validates pr_number is numeric before resolving branches via gh pr view (AC6)', () => {
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const prBlock = blocks.find((block) => block.script.includes('gh pr view'));
+    assert.ok(prBlock, 'workflow must resolve PR refs via "gh pr view"');
+    assert.ok(
+      /^\s+PR_NUMBER:\s*\$\{\{\s*inputs\.pr_number/m.test(prBlock.text),
+      'PR_NUMBER must be bound via env',
+    );
+
+    const script = prBlock.script;
+    const numericCheck = script.search(/\^\[0-9\]\+\$|\[!\s*0-9\]|\bcase\s+"?\$PR_NUMBER"?\s+in/);
+    const ghIndex = script.indexOf('gh pr view');
+    assert.ok(numericCheck >= 0, 'pr_number must be validated as numeric');
+    assert.ok(numericCheck < ghIndex, 'numeric validation must precede gh pr view');
+    assert.ok(/::error::/.test(script) && /\bexit\s+1\b/.test(script), 'non-numeric pr_number must fail cleanly');
+  });
+
+  it('resolves both source_branch and target_branch via gh pr view when pr_number lacks explicit refs (AC6)', () => {
+    const blocks = stepBlocks(REMOTE_WORKFLOW);
+    const prBlock = blocks.find((block) => block.script.includes('gh pr view'));
+    assert.ok(prBlock, 'workflow must resolve PR refs via "gh pr view"');
+    const script = prBlock.script;
+
+    assert.ok(/gh\s+pr\s+view[^\n]*\$PR_NUMBER/.test(script), 'gh pr view must target $PR_NUMBER');
+    assert.ok(
+      /--json[^\n]*headRefName/.test(script) && /--json[^\n]*baseRefName/.test(script),
+      'gh pr view must request headRefName and baseRefName',
+    );
+    assert.ok(/\$\(gh\s+pr\s+view/.test(script), 'gh pr view output must feed branch resolution');
+    assert.ok(
+      /(?:SOURCE_BRANCH|source_branch)\s*=/.test(script) && /(?:TARGET_BRANCH|target_branch)\s*=/.test(script),
+      'both source and target branch refs must be assigned from gh pr view output',
+    );
+    assert.ok(
+      /\[\[?\s*-n\s+"?\$PR_NUMBER"?\s*\]\]?|"\$PR_NUMBER"\s*!=\s*''/.test(script),
+      'branch resolution must require pr_number',
+    );
+    assert.ok(
+      /\[\[?\s*-z\s+"?\$(?:SOURCE_BRANCH|TARGET_BRANCH)"?\s*\]\]?|"\$(?:SOURCE_BRANCH|TARGET_BRANCH)"\s*=\s*''/.test(script),
+      'branch resolution must only run when explicit branch refs are absent',
+    );
+    assert.ok(!/\$\{\{/.test(script), 'untrusted PR values must not be interpolated directly in run blocks');
+
+    const upToPrBlock = blocks.slice(0, blocks.indexOf(prBlock) + 1).map((block) => block.script).join('\n');
+    const execIndex = upToPrBlock.indexOf('bash "$RUNNER_SCRIPT"');
+    assert.ok(
+      upToPrBlock.indexOf('gh pr view') < execIndex,
+      'branch resolution must run before invoking run.sh',
     );
   });
 });
