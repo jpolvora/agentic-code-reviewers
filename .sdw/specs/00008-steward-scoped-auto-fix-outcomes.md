@@ -6,11 +6,10 @@ source: github
 sourceIssue: 45
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/45
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: mid
 ---
-
 # Steward-scoped auto-fix outcomes
 
 Goal: give every auto-fix thread a legible outcome — `fixed`, `reply-only`, or `skipped` with a reason code — scoped strictly to what a stateless CLI runner can safely do.
