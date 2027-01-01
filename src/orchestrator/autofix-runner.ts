@@ -578,7 +578,7 @@ function assembleOutcomes(
  * Posts drafted replies for `reply-only` outcomes (spec 00008 AC4/AC5),
  * tagged with `AUTO_FIX_REPLY_ONLY_MARKER` and leaving threads unresolved.
  * Failures surface as warnings only — they never fail a completed push.
- * Callers must invoke this only after commit/build/resolve/push succeed on
+ * Callers must invoke this only after commit/build/push/resolve succeed on
  * mixed runs (AC6), or directly when no thread was fixed.
  */
 async function postReplyOnlyOutcomes(
@@ -851,7 +851,7 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
     return { resolvedCount: 0, metrics, outcomes };
   }
 
-  // commit local → build → fechar threads com explicação detalhada → push
+  // commit local → build → push → fechar threads com explicação detalhada → replies reply-only
   logger.section('Consolidando alterações com Git (commit local)');
   const resolvedThreadIds = resolvedItems.map((item) => String(item.threadId));
   const commitSuccess = await commitAutoFixChanges(config, logger, modifiedFiles, resolvedThreadIds);
@@ -865,6 +865,14 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
   if (!buildOk) {
     throw new Error(
       'Gate cooperativo: build falhou após commit local — resolução e push abortados.',
+    );
+  }
+
+  logger.section('Push das alterações (antes da resolução)');
+  const pushed = await pushAutoFixChanges(config, logger);
+  if (!pushed) {
+    throw new Error(
+      'Gate cooperativo: push falhou — resolução de threads e replies abortados. Commit local preservado para nova tentativa.',
     );
   }
 
@@ -891,8 +899,8 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
 
     if (resolvedCount < resolvedItems.length) {
       logger.warn(
-        'Gate cooperativo: resolução incompleta — push abortado. Commit local preservado; ' +
-          'corrija token/permissões ou resolva manualmente (skill solve-pr).',
+        'Gate cooperativo: resolução incompleta após push bem-sucedido — replies e sumário abortados. ' +
+          'O commit já está no remoto; corrija token/permissões ou resolva manualmente (skill solve-pr).',
       );
       return { resolvedCount, metrics, outcomes: assembleOutcomes(activeThreads, outcomeByThreadId) };
     }
@@ -904,16 +912,9 @@ Retorne o JSON com \`replacements\`, \`resolvedThreads\` (explicação detalhada
     }
   }
 
-  logger.section('Push das alterações (após resolução)');
-  const pushed = await pushAutoFixChanges(config, logger);
-  if (!pushed) {
-    throw new Error(
-      'Gate cooperativo: push falhou após resolução de threads — PR e remoto podem estar inconsistentes.',
-    );
-  }
-
-  // Reply-only replies post strictly after a successful push (spec 00008 AC6):
-  // build/push failures above throw before any reply is posted.
+  // Reply-only replies post strictly after a successful push and resolution
+  // (spec 00008 AC6): build/push failures above throw before any reply is
+  // posted or any thread is resolved.
   await postReplyOnlyOutcomes(config, provider, activeThreads, outcomeByThreadId, logger);
 
   const outcomes = assembleOutcomes(activeThreads, outcomeByThreadId);

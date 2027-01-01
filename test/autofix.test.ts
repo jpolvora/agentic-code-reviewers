@@ -583,7 +583,7 @@ describe('runAutoFixFlow', () => {
     assert.match(summaryBody, /PRRT_a/);
   });
 
-  it('falha quando push falha após resolução bem-sucedida', async () => {
+  it('falha quando push falha antes de qualquer resolução de threads', async () => {
     const tmpDir = setupTempWorkspace();
     execSync('git remote remove origin', { cwd: tmpDir, stdio: 'ignore' });
 
@@ -612,9 +612,9 @@ describe('runAutoFixFlow', () => {
 
     await assert.rejects(
       () => runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger),
-      /push falhou após resolução/,
+      /push falhou — resolução de threads e replies abortados/,
     );
-    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 1);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
   });
 
   it('aborta resolução e push quando build falha após commit', async () => {
@@ -657,7 +657,7 @@ describe('runAutoFixFlow', () => {
     assert.equal(remoteHeadBefore, remoteHeadAfter, 'push não deve ocorrer quando build falha');
   });
 
-  it('aborta push quando resolução de threads falha (gate cooperativo)', async () => {
+  it('publica o push antes da resolução e aborta replies quando a resolução de threads falha (gate cooperativo)', async () => {
     const tmpDir = setupTempWorkspace();
     const remoteUrl = execSync('git remote get-url origin', { cwd: tmpDir, encoding: 'utf8' }).trim();
     const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remoteUrl, encoding: 'utf8' }).trim();
@@ -690,7 +690,7 @@ describe('runAutoFixFlow', () => {
     const localLog = execSync('git log -1 --oneline', { cwd: tmpDir, encoding: 'utf8' });
     assert.match(localLog, /fix\(#99\): auto-fix issues from review threads/);
     const remoteHeadAfter = execSync('git rev-parse HEAD', { cwd: remoteUrl, encoding: 'utf8' }).trim();
-    assert.equal(remoteHeadBefore, remoteHeadAfter, 'push não deve ocorrer quando resolução falha');
+    assert.notEqual(remoteHeadBefore, remoteHeadAfter, 'push deve ocorrer antes da resolução; resolução falha deixa as threads abertas com o fix já no remoto');
   });
 });
 
@@ -1321,7 +1321,7 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
     assert.equal(execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(), remoteHeadBefore);
   });
 
-  it('posts no replies and never resolves reply-only threads when push fails in a mixed run', async () => {
+  it('posts no replies and resolves no threads when push fails in a mixed run', async () => {
     const { root } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
     execSync('git remote remove origin', { cwd: root, stdio: 'ignore' });
     const provider = providerMock([]);
@@ -1336,14 +1336,42 @@ describe('auto-fix reply-only outcomes and mixed-run gating (spec 00008 AC4-AC6)
           logger,
           changedFiles(['file.txt']),
         ),
-      /push falhou após resolução/,
+      /push falhou — resolução de threads e replies abortados/,
     );
 
     assert.equal(provider.replyToThread.mock.callCount(), 0);
-    const resolveCalls = provider.resolvePullRequestReviewThreads.mock.calls;
-    assert.equal(resolveCalls.length, 1);
-    const resolvedItems = resolveCalls[0].arguments[2] as any[];
-    assert.deepEqual(resolvedItems.map((item) => String(item.threadId)), ['1']);
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 0);
+    assert.equal(provider.postPrComment.mock.callCount(), 0);
+  });
+
+  it('posts no replies or summary when thread resolution is incomplete after a successful push in a mixed run', async () => {
+    const { root, remote } = setup({ 'file.txt': 'line 1\nline 2\nline 3' });
+    const events: string[] = [];
+    const provider = providerMock(events);
+    provider.resolvePullRequestReviewThreads = mock.fn(async () => {
+      events.push('resolve');
+      return 0;
+    });
+    const remoteHeadBefore = execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim();
+
+    const result = await runAutoFixFlow(
+      configFor(root),
+      mixedRunContext(),
+      provider,
+      mixedRunEngine(),
+      logger,
+      changedFiles(['file.txt']),
+    );
+
+    assert.equal(provider.resolvePullRequestReviewThreads.mock.callCount(), 1);
+    assert.equal(provider.replyToThread.mock.callCount(), 0);
+    assert.equal(provider.postPrComment.mock.callCount(), 0);
+    assert.equal(result.resolvedCount, 0);
+    assert.notEqual(
+      execSync('git rev-parse HEAD', { cwd: remote, encoding: 'utf8' }).trim(),
+      remoteHeadBefore,
+      'the verified fix is already pushed when resolution fails; threads stay open for manual resolution',
+    );
   });
 
   it('does not fail a completed push when posting a reply-only comment fails', async () => {
