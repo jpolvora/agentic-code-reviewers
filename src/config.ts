@@ -447,13 +447,18 @@ function resolveReviewPolicyRef(cli: CliArgs): ReviewPolicyRefMode {
  * `--stack Custom` without `--custom-prompt` is allowed without forcing a
  * stack fallback. In `base` mode the probe reads the target ref only.
  */
-function hasReviewPolicyFile(repoRoot: string, targetBranch: string, refMode: ReviewPolicyRefMode): boolean {
+function hasReviewPolicyFile(
+  repoRoot: string,
+  targetBranch: string,
+  refMode: ReviewPolicyRefMode,
+  relativePath: string = 'REVIEW.md',
+): boolean {
   if (refMode === 'none') {
     return false;
   }
   if (refMode === 'head') {
     try {
-      return readFileSync(resolve(repoRoot, 'REVIEW.md'), 'utf8').trim().length > 0;
+      return readFileSync(resolve(repoRoot, relativePath), 'utf8').trim().length > 0;
     } catch {
       return false;
     }
@@ -462,7 +467,7 @@ function hasReviewPolicyFile(repoRoot: string, targetBranch: string, refMode: Re
   const candidates = [...new Set([targetBranch, short, `origin/${short}`, `refs/remotes/origin/${short}`].filter(Boolean))];
   for (const ref of candidates) {
     try {
-      if (runGit(repoRoot, ['show', `${ref}:REVIEW.md`]).trim().length > 0) {
+      if (runGit(repoRoot, ['show', `${ref}:${relativePath}`]).trim().length > 0) {
         return true;
       }
     } catch {
@@ -971,13 +976,29 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): ReviewerConf
             `--custom-prompt / ${ENV.CUSTOM_PROMPT} só é permitido com --stack=Custom.`,
           );
         }
-        const resolvedCustomPrompt = resolveCustomPromptContent(customPromptVal, repoRoot);
-        customPromptContent = resolvedCustomPrompt.content;
-        customPromptPath = resolvedCustomPrompt.relativePath;
-        if (!customPromptContent?.trim()) {
-          throw new Error(
-            'A stack "Custom" requer prompt customizado com conteúdo não vazio.',
-          );
+        const isInlinePrompt = customPromptVal.includes('\n');
+        const isAbsolutePath = isAbsolute(customPromptVal);
+        const normalizedRel = customPromptVal.replace(/\\/g, '/').replace(/^\.\//, '');
+        if (
+          reviewPolicyRef === 'base' &&
+          !isInlinePrompt &&
+          !isAbsolutePath &&
+          !normalizedRel.startsWith('..') &&
+          !normalizedRel.includes('/../') &&
+          hasReviewPolicyFile(repoRoot, targetBranch, reviewPolicyRef, normalizedRel)
+        ) {
+          // Defer repo-local custom-prompt loading to targetRef via git show in src/index.ts
+          // so PR-head edits or deletions cannot clear customPromptPath or leak into base mode.
+          customPromptPath = normalizedRel;
+        } else {
+          const resolvedCustomPrompt = resolveCustomPromptContent(customPromptVal, repoRoot);
+          customPromptContent = resolvedCustomPrompt.content;
+          customPromptPath = resolvedCustomPrompt.relativePath;
+          if (!customPromptContent?.trim()) {
+            throw new Error(
+              'A stack "Custom" requer prompt customizado com conteúdo não vazio.',
+            );
+          }
         }
       }
     } catch (err: any) {

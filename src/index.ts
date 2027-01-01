@@ -188,6 +188,12 @@ async function main(): Promise<void> {
     }
     // Never fall back to the PR-head working-tree copy in base mode.
     config.customPromptContent = customPolicy.present ? customPolicy.content : undefined;
+  } else if (config.reviewPolicyRef === 'head' && config.customPromptPath && config.customPromptContent) {
+    const { createHash } = await import('node:crypto');
+    const hash = createHash('sha256').update(config.customPromptContent, 'utf8').digest('hex').slice(0, 12);
+    logger.warn(
+      `Review policy: custom prompt ${config.customPromptPath} loaded from working tree (head mode, sha256:${hash})`,
+    );
   }
 
   const diffSection = buildDiffPromptSection(
