@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { evaluateGate } from '../src/ado/gate.js';
 import type {
   CodeReviewItem,
@@ -526,5 +528,264 @@ describe('review report — run state, metadata and metrics (AC3)', () => {
     assert.equal(r3.verdict, 'clean');
     assert.equal(r3.counts.openBotTotal, 0);
     assert.equal(r1.counts.newTotal, 3);
+  });
+});
+
+describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', () => {
+  const RUNNER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const ISOLATED_CLI_ENV: Record<string, undefined> = {
+    GITHUB_ACTIONS: undefined,
+    GITHUB_REPOSITORY: undefined,
+    GITHUB_REF: undefined,
+    GITHUB_TOKEN: undefined,
+    GH_TOKEN: undefined,
+    TF_BUILD: undefined,
+    SYSTEM_COLLECTIONURI: undefined,
+    SYSTEM_PULLREQUEST_PULLREQUESTID: undefined,
+    SYSTEM_ACCESSTOKEN: undefined,
+    CURSOR_API_KEY: undefined,
+    OPENCODE_API_KEY: undefined,
+    NODE_TEST_CONTEXT: undefined,
+    AGENTIC_CODE_REVIEWERS_REPORT_PATH: undefined,
+  };
+
+  function git(repoRoot: string, args: string[]): void {
+    const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+    if (result.status !== 0) {
+      throw new Error(`git ${args.join(' ')} failed: ${result.stderr ?? ''}`);
+    }
+  }
+
+  function makeReviewRepo(): string {
+    const repoRoot = makeTempDir();
+    git(repoRoot, ['init', '-q', '-b', 'main']);
+    git(repoRoot, ['config', 'user.email', 'test@example.com']);
+    git(repoRoot, ['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repoRoot, 'sample.ts'), 'export const a = 1;\n');
+    git(repoRoot, ['add', '.']);
+    git(repoRoot, ['commit', '-qm', 'base']);
+    git(repoRoot, ['checkout', '-qb', 'feature']);
+    fs.writeFileSync(path.join(repoRoot, 'sample.ts'), 'export const a = 2;\n');
+    git(repoRoot, ['add', '.']);
+    git(repoRoot, ['commit', '-qm', 'head']);
+    return repoRoot;
+  }
+
+  function makeEngineStub(): string {
+    const dir = makeTempDir();
+    const stubModule = path.join(dir, 'stub-engine.mjs');
+    const preload = path.join(dir, 'preload.mjs');
+    fs.writeFileSync(
+      stubModule,
+      [
+        'export function getEngine() {',
+        '  return {',
+        '    validateModel: async () => {},',
+        '    run: async () => ({',
+        '      fullText: JSON.stringify({ reviews: [], resolvedThreads: [], reviewSummary: "" }),',
+        "      sessionId: 'stub', runId: 'stub-run', status: 'completed', metrics: {},",
+        '    }),',
+        '  };',
+        '}',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      preload,
+      [
+        "import { registerHooks } from 'node:module';",
+        "import { pathToFileURL } from 'node:url';",
+        `const stubUrl = pathToFileURL(${JSON.stringify(stubModule)}).href;`,
+        'registerHooks({',
+        '  resolve(specifier, context, nextResolve) {',
+        "    if (specifier === './engine/index.js' && context.parentURL?.endsWith('/src/index.ts')) {",
+        '      return { url: stubUrl, shortCircuit: true };',
+        '    }',
+        '    return nextResolve(specifier, context);',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+    );
+    return preload;
+  }
+
+  function runReviewerCli(
+    repoRoot: string,
+    extraArgs: string[] = [],
+    envOverrides: Record<string, string | undefined> = {},
+  ): { status: number | null; output: string } {
+    const merged: Record<string, string | undefined> = {
+      ...process.env,
+      ...ISOLATED_CLI_ENV,
+      AGENTIC_CODE_REVIEWERS_ENGINE: 'opencode',
+      ...envOverrides,
+    };
+    const env = Object.fromEntries(
+      Object.entries(merged).filter(([, value]) => value !== undefined),
+    ) as NodeJS.ProcessEnv;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--import',
+        makeEngineStub(),
+        path.join(RUNNER_ROOT, 'src/index.ts'),
+        '--dry-run',
+        '--repo-root',
+        repoRoot,
+        '--source-branch',
+        'refs/heads/feature',
+        '--target-branch',
+        'refs/heads/main',
+        ...extraArgs,
+      ],
+      { cwd: RUNNER_ROOT, env, encoding: 'utf8', timeout: 60_000 },
+    );
+    return {
+      status: result.status,
+      output: `${result.stdout ?? ''}\n${result.stderr ?? ''}`,
+    };
+  }
+
+  function listRepoFiles(dir: string, rel = ''): string[] {
+    const entries = fs
+      .readdirSync(path.join(dir, rel), { withFileTypes: true })
+      .filter((entry) => entry.name !== '.git')
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const files: string[] = [];
+    for (const entry of entries) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) files.push(...listRepoFiles(dir, child));
+      else files.push(child);
+    }
+    return files;
+  }
+
+  const REPORT_WARN = /\[WARN\][^\n]*(report|relat[oó]rio)/i;
+
+  const UNWRITABLE_CASES = [
+    {
+      name: 'parent segment is a regular file',
+      makePath(dir: string): string {
+        const blocker = path.join(dir, 'blocker');
+        fs.writeFileSync(blocker, 'not a directory\n');
+        return path.join(blocker, 'nested', 'review-report.json');
+      },
+      assertIntact(reportPath: string): void {
+        assert.equal(fs.existsSync(reportPath), false);
+      },
+    },
+    {
+      name: 'target path is an existing directory',
+      makePath(dir: string): string {
+        const target = path.join(dir, 'report-dir');
+        fs.mkdirSync(target);
+        return target;
+      },
+      assertIntact(reportPath: string): void {
+        assert.equal(fs.statSync(reportPath).isDirectory(), true);
+        assert.deepEqual(fs.readdirSync(reportPath), []);
+        assert.deepEqual(
+          fs.readdirSync(path.dirname(reportPath)).filter((name) => name.includes('.tmp-')),
+          [],
+        );
+      },
+    },
+  ];
+
+  it('CLI --report-path takes precedence when both CLI flag and env var are set', () => {
+    const baseArgs = ['--dry-run', '--engine', 'opencode-v2', '--source-branch', 'refs/heads/feature'];
+    setEnv('AGENTIC_CODE_REVIEWERS_REPORT_PATH', '/ci/out/from-env.json');
+    assert.equal(
+      loadConfig([...baseArgs, '--report-path', '/ci/out/from-cli.json']).reportPath,
+      '/ci/out/from-cli.json',
+    );
+  });
+
+  it('writes no report file and preserves exit 0 when no report path is configured (AC5)', () => {
+    const repoRoot = makeReviewRepo();
+    const defaultPath = path.join(RUNNER_ROOT, 'review-report.json');
+    assert.equal(fs.existsSync(defaultPath), false);
+    const before = listRepoFiles(repoRoot);
+
+    const result = runReviewerCli(repoRoot);
+
+    assert.equal(result.status, 0, result.output);
+    assert.deepEqual(listRepoFiles(repoRoot), before);
+    assert.equal(fs.existsSync(defaultPath), false);
+    assert.match(result.output, /Status: SEM ISSUES/);
+    assert.match(result.output, /Pipeline: SUCESSO \(exit 0/);
+    assert.equal(REPORT_WARN.test(result.output), false);
+  });
+
+  it('writes the report at AGENTIC_CODE_REVIEWERS_REPORT_PATH when only env is configured', () => {
+    const repoRoot = makeReviewRepo();
+    const reportPath = path.join(makeTempDir(), 'env-only', 'review-report.json');
+
+    const result = runReviewerCli(repoRoot, [], {
+      AGENTIC_CODE_REVIEWERS_REPORT_PATH: reportPath,
+    });
+
+    assert.equal(result.status, 0, result.output);
+    assert.equal(fs.existsSync(reportPath), true);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(report.schemaVersion, 1);
+    assert.equal(report.dryRun, true);
+    // Named consumer gate: spec-driven-workflow checks .counts.openIntroducedImportant == 0.
+    assert.equal(report.counts.openIntroducedImportant, 0);
+  });
+
+  for (const { name, makePath, assertIntact } of UNWRITABLE_CASES) {
+    it(`warns and keeps exit 0 when report write fails — ${name} (AC4, INV2)`, () => {
+      const repoRoot = makeReviewRepo();
+      const reportPath = makePath(makeTempDir());
+
+      const result = runReviewerCli(repoRoot, ['--report-path', reportPath]);
+
+      assert.equal(result.status, 0, result.output);
+      assert.match(result.output, REPORT_WARN);
+      assert.equal(result.output.includes('ERRO FATAL'), false);
+      assert.match(result.output, /Status: SEM ISSUES/);
+      assert.match(result.output, /Pipeline: SUCESSO \(exit 0/);
+      assertIntact(reportPath);
+    });
+  }
+
+  it('keeps a prior successful report intact when a later run fails to write — failure after success (AC4, INV2)', () => {
+    const repoRoot = makeReviewRepo();
+    const goodPath = path.join(makeTempDir(), 'ci', 'review-report.json');
+    const first = runReviewerCli(repoRoot, ['--report-path', goodPath]);
+    assert.equal(first.status, 0, first.output);
+    const firstBytes = fs.readFileSync(goodPath, 'utf8');
+    assert.equal(JSON.parse(firstBytes).schemaVersion, 1);
+
+    const blocker = path.join(makeTempDir(), 'blocker');
+    fs.writeFileSync(blocker, 'not a directory\n');
+    const second = runReviewerCli(repoRoot, ['--report-path', path.join(blocker, 'review-report.json')]);
+
+    assert.equal(second.status, 0, second.output);
+    assert.match(second.output, REPORT_WARN);
+    assert.equal(fs.readFileSync(goodPath, 'utf8'), firstBytes);
+  });
+
+  it('CLI --report-path wins over AGENTIC_CODE_REVIEWERS_REPORT_PATH in an end-to-end run (AC6)', () => {
+    const repoRoot = makeReviewRepo();
+    const dir = makeTempDir();
+    const envPath = path.join(dir, 'from-env.json');
+    const cliPath = path.join(dir, 'nested', 'from-cli.json');
+
+    const result = runReviewerCli(repoRoot, ['--report-path', cliPath], {
+      AGENTIC_CODE_REVIEWERS_REPORT_PATH: envPath,
+    });
+
+    assert.equal(result.status, 0, result.output);
+    assert.equal(fs.existsSync(cliPath), true);
+    assert.equal(fs.existsSync(envPath), false);
+    const report = JSON.parse(fs.readFileSync(cliPath, 'utf8'));
+    assert.equal(report.schemaVersion, 1);
+    assert.equal(report.dryRun, true);
+    assert.deepEqual(fs.readdirSync(path.dirname(cliPath)), ['from-cli.json']);
   });
 });
