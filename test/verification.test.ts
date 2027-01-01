@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 import { Logger } from '../src/logger.js';
 import { ENGINE_METRIC_KEYS } from '../src/engine/types.js';
 import { getNewReviewsFromPlan } from '../src/ado/post-comments.js';
+import { GithubProvider } from '../src/provider/github.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
 import type { PromptContext } from '../src/agent/prompt.js';
+import { assertRunSummaryReports } from './run-summary-contract.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -272,5 +274,334 @@ describe('verification pass before publishing (AC1, AC2, AC3, INV1, INV2)', () =
     assert.ok(indexSource.indexOf('getNewReviewsFromPlan(') < verifyCall, 'dedup must precede verification');
     assert.ok(indexSource.indexOf('splitReviewsForEscalation(') < verifyCall, 'escalation must precede verification');
     assert.ok(indexSource.indexOf('setPullRequestComments(') > verifyCall, 'verification must precede thread posting');
+  });
+});
+
+const TMP_ROOT = '/tmp/opencode';
+
+/** Funnel shapes for mixed confirm/drop, fail-open and verification-disabled runs. */
+function funnelScenario(mode: 'mixed' | 'failOpen' | 'disabled'): Record<string, any> {
+  if (mode === 'mixed') {
+    return {
+      found: 7,
+      policyRejected: 1,
+      safeOutputsRejected: 1,
+      publishable: 5,
+      deduped: 1,
+      escalationSuppressed: 0,
+      netNew: 4,
+      verified: 1,
+      unverified: 0,
+      dropped: 3,
+      dropReasons: { unreachable: 1, 'wrong-line': 2 },
+      posted: 1,
+    };
+  }
+  if (mode === 'failOpen') {
+    return {
+      found: 4,
+      policyRejected: 0,
+      safeOutputsRejected: 0,
+      publishable: 4,
+      deduped: 1,
+      escalationSuppressed: 0,
+      netNew: 3,
+      verified: 0,
+      unverified: 3,
+      dropped: 0,
+      dropReasons: {},
+      posted: 3,
+    };
+  }
+  return {
+    found: 2,
+    policyRejected: 0,
+    safeOutputsRejected: 0,
+    publishable: 2,
+    deduped: 0,
+    escalationSuppressed: 0,
+    netNew: 2,
+    verified: 0,
+    unverified: 0,
+    dropped: 0,
+    dropReasons: {},
+    posted: 2,
+  };
+}
+
+const FUNNEL_LABELS: Record<string, RegExp> = {
+  found: /\b(found|encontrad[oa]s?|recebid[oa]s?|raw)\b/i,
+  publishable: /\b(publishable|publicáveis?|publicável|publicaveis?|elegíveis?|elegível|elegiveis?)\b/i,
+  netNew: /\b(net-new|net\s+new|netNew|novos?\s+líquidos?|líquidos?)\b/i,
+  verified: /\b(verified|verificad[oa]s?|confirmad[oa]s?)\b/i,
+  unverified: /\b(unverified|não-verificad[oa]s?|nao-verificad[oa]s?)\b/i,
+  dropped: /\b(dropped|descartad[oa]s?)\b/i,
+  posted: /\b(posted|publicad[oa]s?)\b/i,
+};
+
+function matchesCount(text: string, count: number): boolean {
+  return new RegExp(`\\b${count}\\b`).test(text);
+}
+
+/** Accepts label:value lines as well as a markdown funnel table (header row + data row). */
+function assertFunnelReports(text: string, funnel: Record<string, any>): void {
+  const lines = text.split('\n');
+  for (const [key, label] of Object.entries(FUNNEL_LABELS)) {
+    const expected = funnel[key];
+    let found = false;
+    for (let i = 0; i < lines.length && !found; i++) {
+      const line = lines[i]!;
+      if (label.test(line) && matchesCount(line, expected)) {
+        found = true;
+        break;
+      }
+      if (line.trim().startsWith('|') && label.test(line)) {
+        const col = line.split('|').slice(1, -1).findIndex((cell) => label.test(cell));
+        for (let j = i + 1; j <= i + 2 && j < lines.length; j++) {
+          const row = lines[j]!;
+          if (!row.trim().startsWith('|') || /^[\s|:-]+$/.test(row)) continue;
+          if (matchesCount(row.split('|').slice(1, -1)[col] ?? '', expected)) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    assert.ok(found, `summary must report funnel ${key}=${expected}; got:\n${text}`);
+  }
+  for (const [reason, count] of Object.entries(funnel.dropReasons ?? {})) {
+    if (count === 0) continue;
+    assert.ok(
+      lines.some(
+        (line) => line.toLowerCase().includes(reason.toLowerCase()) && matchesCount(line, count),
+      ),
+      `summary must report drop reason ${reason}=${count}; got:\n${text}`,
+    );
+  }
+}
+
+function summaryMetrics(): Record<string, number> {
+  // Investigating session (1200) + verification session (350), including verifier tokens.
+  return {
+    [ENGINE_METRIC_KEYS.inputTokens]: 1400,
+    [ENGINE_METRIC_KEYS.outputTokens]: 150,
+    [ENGINE_METRIC_KEYS.totalTokens]: 1550,
+  };
+}
+
+function gateForTests(): any {
+  return {
+    shouldFail: true,
+    reason: '1 nova(s) thread(s) de review seriam publicadas',
+    newReviewsCount: 1,
+    resolvedCount: 0,
+    pendingThreadCount: 0,
+    pendingThreads: [],
+    severities: { critical: 1, warning: 0, suggestion: 0 },
+  };
+}
+
+describe('verification fail-open and funnel accounting (AC4, AC5, AC6, INV2)', () => {
+  it('AC4: verifier engine error fails open with every candidate unverified and metrics preserved', async () => {
+    const verifyReviews = await loadVerifyReviews();
+    const candidates = [
+      candidate({ fileName: 'src/index.ts', lineNumber: 10, comment: 'real critical' }),
+      candidate({ fileName: 'src/config.ts', lineNumber: 20, severity: 'warning', score: 7, comment: 'real warning' }),
+    ];
+    const { engine, calls } = fakeEngine(() => {
+      throw new Error('verifier transport failure');
+    });
+
+    const result = await verifyReviews(config(), engine, logger(), candidates, diffContext(['src/index.ts', 'src/config.ts']));
+
+    assert.equal(calls.length, 1);
+    assert.deepEqual(result.confirmed ?? [], []);
+    assert.deepEqual(result.dropped ?? [], []);
+    assert.deepEqual(result.unverified ?? [], candidates, 'exact fallback: all candidates stay unverified');
+    const tokens =
+      result.metrics?.[ENGINE_METRIC_KEYS.totalTokens] ||
+      (result.metrics?.[ENGINE_METRIC_KEYS.inputTokens] ?? 0) +
+        (result.metrics?.[ENGINE_METRIC_KEYS.outputTokens] ?? 0);
+    assert.equal(tokens, 0, 'engine error yields exact zero-metric fallback');
+    assert.equal(typeof result.elapsedMs, 'number');
+    assert.ok(result.elapsedMs >= 0);
+  });
+
+  it('AC4: distinct malformed verdict sequences fail open as a whole batch and keep publishing all candidates', async () => {
+    const verifyReviews = await loadVerifyReviews();
+    const candidates = [
+      candidate({ fileName: 'src/index.ts', lineNumber: 10, comment: 'first candidate' }),
+      candidate({ fileName: 'src/config.ts', lineNumber: 20, severity: 'warning', score: 7, comment: 'second candidate' }),
+    ];
+    const malformedOutputs = [
+      'verifier crashed: no JSON at all',
+      JSON.stringify({ verdicts: [{ index: 0, verdict: 'confirm' }] }), // incomplete coverage
+      JSON.stringify({ verdicts: [{ index: 0, verdict: 'confirm' }, { index: 0, verdict: 'confirm' }] }), // duplicate index
+      JSON.stringify({ verdicts: [{ index: 0, verdict: 'drop' }, { index: 1, verdict: 'confirm' }] }), // missing reasonCode
+      JSON.stringify({ verdicts: [{ index: 0, verdict: 'drop', reasonCode: 'not-in-taxonomy' }, { index: 1, verdict: 'confirm' }] }),
+    ];
+
+    for (const output of malformedOutputs) {
+      const { engine } = fakeEngine(() => output);
+      const result = await verifyReviews(
+        config(),
+        engine,
+        logger(),
+        candidates,
+        diffContext(['src/index.ts', 'src/config.ts']),
+      );
+
+      assert.deepEqual(result.confirmed ?? [], [], `malformed batch must not partially confirm: ${output}`);
+      assert.deepEqual(result.dropped ?? [], [], `malformed batch must not drop anything: ${output}`);
+      assert.deepEqual(result.unverified ?? [], candidates, 'exact fallback: whole batch unverified');
+      const tokens =
+        result.metrics?.[ENGINE_METRIC_KEYS.totalTokens] ||
+        (result.metrics?.[ENGINE_METRIC_KEYS.inputTokens] ?? 0) +
+          (result.metrics?.[ENGINE_METRIC_KEYS.outputTokens] ?? 0);
+      assert.equal(tokens, 150, 'malformed verifier output still reports its token usage for run totals');
+      // Named consumer (src/ado/post-comments.ts): publishing continues with the full candidate set.
+      const postingSet = getNewReviewsFromPlan(
+        JSON.stringify({ reviews: result.unverified ?? [] }),
+        new Map<string, boolean>(),
+        6,
+      );
+      assert.deepEqual(
+        postingSet.map((r) => r.comment),
+        ['first candidate', 'second candidate'],
+        'all candidates must remain publishable after failure',
+      );
+    }
+  });
+
+  it('AC5: console formatGateSummary reports funnel counts, drop reasons and verifier-inclusive totals', async () => {
+    const { formatGateSummary } = await import('../src/ado/gate.js');
+    const format = formatGateSummary as (...args: any[]) => string;
+    const metrics = summaryMetrics();
+    const gate = gateForTests();
+    const context = { reviewLevel: 'standard', wallTimeMs: 12_000 };
+
+    for (const mode of ['mixed', 'failOpen', 'disabled'] as const) {
+      const funnel = funnelScenario(mode);
+      const summaryContext = { ...context, funnel };
+      const summary = format(gate, 'ses_1', 'run_1', false, metrics, summaryContext, funnel);
+      assertRunSummaryReports(summary, context, 1550);
+      assertFunnelReports(summary, funnel);
+    }
+  });
+
+  it('AC5: GitHub CI step summary reports funnel counts, drop reasons and verifier-inclusive totals', () => {
+    const previous = process.env.GITHUB_STEP_SUMMARY;
+    const dir = mkdtempSync(join(TMP_ROOT, 'acr-gh-funnel-'));
+    try {
+      const metrics = summaryMetrics();
+      const gate = gateForTests();
+      const provider = new GithubProvider();
+      const emit = provider.emitPipelineReviewOutput as (...args: any[]) => void;
+      const context = { reviewLevel: 'standard', wallTimeMs: 12_000 };
+
+      for (const mode of ['mixed', 'failOpen', 'disabled'] as const) {
+        const funnel = funnelScenario(mode);
+        const summaryPath = join(dir, `summary-${mode}.md`);
+        writeFileSync(summaryPath, '', 'utf8');
+        process.env.GITHUB_STEP_SUMMARY = summaryPath;
+        emit(gate, [candidate()], false, metrics, () => {}, { ...context, funnel }, funnel);
+        const markdown = readFileSync(summaryPath, 'utf8');
+        assertRunSummaryReports(markdown, context, 1550);
+        assertFunnelReports(markdown, funnel);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+      else process.env.GITHUB_STEP_SUMMARY = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('AC5: ADO build summary reports funnel counts, drop reasons and verifier-inclusive totals', async () => {
+    const { emitPipelineReviewOutput } = await import('../src/ado/pipeline-logging.js');
+    const emit = emitPipelineReviewOutput as (...args: any[]) => void;
+    const previous = process.env.TF_BUILD;
+    process.env.TF_BUILD = 'True';
+    try {
+      const metrics = summaryMetrics();
+      const gate = gateForTests();
+      const context = { reviewLevel: 'standard', wallTimeMs: 12_000 };
+
+      for (const mode of ['mixed', 'failOpen', 'disabled'] as const) {
+        const funnel = funnelScenario(mode);
+        const logs: string[] = [];
+        emit(gate, [candidate()], false, metrics, (msg: string) => logs.push(msg), { ...context, funnel }, funnel);
+        const uploadLine = logs.find((line) => line.startsWith('##vso[task.uploadsummary]'));
+        assert.ok(uploadLine, 'ADO pipeline must emit an uploadsummary command');
+        const markdown = readFileSync(uploadLine.slice('##vso[task.uploadsummary]'.length), 'utf8');
+        assertRunSummaryReports(markdown, context, 1550);
+        assertFunnelReports(markdown, funnel);
+      }
+    } finally {
+      if (previous === undefined) delete process.env.TF_BUILD;
+      else process.env.TF_BUILD = previous;
+    }
+  });
+
+  it('AC5: parseCodeReviewResponse populates deterministic funnel counts and src/index.ts threads funnel + verifier tokens into summaries', async () => {
+    const { parseCodeReviewResponse } = await import('../src/ado/post-comments.js');
+    const analysis = '1. Evidence: read. 2. Scenario: fails. 3. Protection: none. 4. Discards: none.';
+    const raw = {
+      reviews: [
+        candidate({ fileName: 'src/a.ts', lineNumber: 1, severity: 'warning', score: 5, analysis }),
+        candidate({ fileName: 'src/b.ts', lineNumber: 2, severity: 'critical', score: 9, analysis, impactPaths: ['package.json'] }),
+        candidate({ fileName: 'src/c.ts', lineNumber: 3, severity: 'critical', score: 9, analysis }),
+        candidate({ fileName: 'src/d.ts', lineNumber: 4, severity: 'warning', score: 7, analysis }),
+      ],
+      resolvedThreads: [],
+      reviewSummary: '',
+    };
+    const parsed: any = parseCodeReviewResponse(raw, 6, {
+      enabled: true,
+      requireDiffLine: false,
+      maxCommentChars: 8000,
+      protectedPatterns: ['package.json'],
+      changedLines: new Map(),
+      scoreMin: 6,
+    });
+    assert.equal(parsed.reviews.length, 2, 'deterministic gates keep only the two valid findings');
+    const funnel = parsed.funnel;
+    assert.ok(funnel, 'parseCodeReviewResponse must return a ReviewFunnel');
+    assert.equal(funnel.found, 4);
+    assert.equal(funnel.publishable, 2);
+    assert.equal(funnel.policyRejected, 1);
+    assert.equal(funnel.safeOutputsRejected, 1);
+
+    const indexSource = readFileSync(join(REPO_ROOT, 'src/index.ts'), 'utf8');
+    assert.match(indexSource, /sumRunMetrics\(runMetrics, verification\.metrics\)/, 'verifier tokens must be summed into run totals');
+    const summaryTail = indexSource.slice(
+      Math.max(0, indexSource.indexOf('const summaryContext'), indexSource.indexOf('formatGateSummary(')),
+    );
+    assert.match(summaryTail, /\bfunnel\b/i, 'src/index.ts must carry the funnel through to summaries');
+    assert.match(summaryTail, /formatGateSummary\([^;]*(summaryContext|funnel)/i, 'console summary must receive the funnel');
+    assert.match(summaryTail, /provider\.emitPipelineReviewOutput\([^;]*(summaryContext|funnel)/i, 'provider CI summaries must receive the funnel');
+  });
+
+  it('AC6 + INV2: disabled verification leaves verifier uninvoked and funnels zero verified/unverified/dropped counts', async () => {
+    const indexSource = readFileSync(join(REPO_ROOT, 'src/index.ts'), 'utf8');
+    const callSites = indexSource.match(/verifyReviews\s*\(/g) ?? [];
+    assert.equal(callSites.length, 1, 'verification must have a single guarded call site');
+    assert.match(
+      indexSource,
+      /if\s*\(\s*config\.verifyFindings\s*&&\s*wouldPostReviews\.length\s*>\s*0\s*\)/,
+      'verification must be opt-in and cost-guarded by net-new candidates',
+    );
+
+    const { formatGateSummary } = await import('../src/ado/gate.js');
+    const funnel = funnelScenario('disabled');
+    const summary = (formatGateSummary as (...args: any[]) => string)(
+      gateForTests(),
+      'ses_1',
+      'run_1',
+      false,
+      summaryMetrics(),
+      { reviewLevel: 'standard', wallTimeMs: 12_000, funnel },
+      funnel,
+    );
+    assertFunnelReports(summary, funnel);
   });
 });
