@@ -6,11 +6,10 @@ source: github
 sourceIssue: 47
 sourceUrl: https://github.com/jpolvora/agentic-code-reviewers/issues/47
 type: feature
-status: draft
+status: implemented
 specDate: 2027-01-01
 priority: high
 ---
-
 # Reusable consumer review workflow and CI parity
 
 Goal: make `.github/workflows/review-remote.yml` a first-class, production-ready reusable workflow for external GitHub consumers like `jpolvora/spec-driven-workflow`, eliminating ~200-line custom `run.sh` wrapper workflows.
