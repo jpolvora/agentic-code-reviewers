@@ -683,6 +683,42 @@ describe('opencode-v2 event mapping', () => {
     );
   });
 
+  it('falls back to data.name when data.tool is blank or non-string (CR-002 regression)', () => {
+    const cases: Array<{ label: string; data: Record<string, unknown>; expected: string }> = [
+      {
+        label: 'empty tool string falls back to name',
+        data: { sessionID: 'ses_1', id: 'c5', tool: '', name: 'grep', input: { pattern: 'foo' } },
+        expected: 'called — grep (foo) [c5]',
+      },
+      {
+        label: 'whitespace-only tool string falls back to name',
+        data: { sessionID: 'ses_1', id: 'c6', tool: '  \n\t ', name: 'grep', input: { pattern: 'foo' } },
+        expected: 'called — grep (foo) [c6]',
+      },
+      {
+        label: 'non-string tool falls back to name',
+        data: { sessionID: 'ses_1', id: 'c7', tool: 42, name: 'grep', input: { pattern: 'foo' } },
+        expected: 'called — grep (foo) [c7]',
+      },
+      {
+        label: 'non-blank tool still wins over name',
+        data: { sessionID: 'ses_1', id: 'c8', tool: 'read', name: 'grep' },
+        expected: 'called — read [c8]',
+      },
+      {
+        label: 'both names blank yields the call ID fallback',
+        data: { sessionID: 'ses_1', id: 'c9', tool: '', name: '  ' },
+        expected: 'called — c9',
+      },
+    ];
+
+    for (const { label, data, expected } of cases) {
+      const entry = mapOpencodeV2Event({ type: 'session.tool.called', data });
+      assert.equal(entry?.tag, '[tool]', label);
+      assert.equal(entry?.message, expected, label);
+    }
+  });
+
   it('bounds multiline target metadata to 100 single-line characters and ignores unsafe fields', () => {
     const longPattern = 'p'.repeat(180) + '\nAPI_SECRET=do-not-log\n' + 'q'.repeat(180);
     const entry = mapOpencodeV2Event({

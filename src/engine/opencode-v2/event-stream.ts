@@ -140,11 +140,10 @@ export function mapOpencodeV2Event(event: unknown): OpencodeV2LogEntry | undefin
       const rawCallID = typeof data.id === 'string' ? sanitizeSummaryText(data.id) : '';
       const callID = rawCallID || 'unknown';
       const phase = parsed.type.slice('session.tool.'.length);
-      const rawToolName =
-        typeof data.tool === 'string' ? data.tool : typeof data.name === 'string' ? data.name : undefined;
-      const toolName = rawToolName
-        ? sanitizeSummaryText(rawToolName).slice(0, TOOL_TARGET_MAX_CHARS).trimEnd()
-        : undefined;
+      const toolName = [data.tool, data.name]
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => sanitizeSummaryText(value).slice(0, TOOL_TARGET_MAX_CHARS).trimEnd())
+        .find((value) => value.length > 0);
       const target = boundedToolTarget(data);
       const details = [
         toolName || undefined,

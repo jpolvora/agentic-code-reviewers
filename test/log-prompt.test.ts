@@ -50,6 +50,7 @@ describe('logAgentPromptBeforeSend', () => {
     infoLines = [];
     stdoutLines = [];
     process.env = { ...envBackup };
+    delete process.env.GITHUB_ACTIONS;
     delete process.env.TF_BUILD;
     delete process.env.NO_COLOR;
     delete process.env.FORCE_COLOR;
@@ -73,6 +74,21 @@ describe('logAgentPromptBeforeSend', () => {
     assert.equal(infoLines.length, 2);
     assert.match(infoLines[0], new RegExp(PROMPT_START_MARKER));
     assert.match(infoLines[1], new RegExp(PROMPT_END_MARKER));
+    assert.equal(stdoutLines.length, 1);
+    assert.equal(stdoutLines[0], prompt);
+  });
+
+  it('keeps local output when GITHUB_ACTIONS is inherited from CI (CR-001 regression)', () => {
+    // beforeEach must have cleared any inherited GITHUB_ACTIONS; this test
+    // intentionally does not set it, so it only passes in CI if isolation holds.
+    assert.equal(process.env.GITHUB_ACTIONS, undefined);
+    process.env.NO_COLOR = '1';
+    const logger = { info(message: string) { infoLines.push(message); } } as Logger;
+    const prompt = 'linha 1\nlinha 2';
+
+    logAgentPromptBeforeSend(logger, prompt);
+
+    assert.equal(infoLines.length, 2);
     assert.equal(stdoutLines.length, 1);
     assert.equal(stdoutLines[0], prompt);
   });
