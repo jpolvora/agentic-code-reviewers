@@ -1644,3 +1644,58 @@ describe('base-ref review policy workflows (AC4, AC5)', () => {
     }
   });
 });
+
+describe('verify-findings configuration (AC1, AC2, INV2)', () => {
+  const BASE_ARGS = ['--dry-run', '--source-branch', 'refs/heads/feature'];
+
+  function verifyEnabled(config: unknown): boolean | undefined {
+    const c = config as Record<string, unknown>;
+    return (c.verifyFindings ?? c.verify) as boolean | undefined;
+  }
+
+  it('AC2 + INV2: verification is opt-in with default false and AGENTIC_CODE_REVIEWERS_VERIFY=true enables it', async () => {
+    const { ENV, readEnv } = await import('../src/env.js');
+    assert.equal((ENV as Record<string, unknown>).VERIFY, 'AGENTIC_CODE_REVIEWERS_VERIFY');
+
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: undefined },
+      () => {
+        assert.equal(verifyEnabled(loadConfig(BASE_ARGS)), false);
+      },
+    );
+
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: 'true' },
+      () => {
+        assert.equal(readEnv('VERIFY'), 'true');
+        assert.equal(verifyEnabled(loadConfig(BASE_ARGS)), true);
+      },
+    );
+  });
+
+  it('AC1 + INV2: --verify-findings CLI flag overrides AGENTIC_CODE_REVIEWERS_VERIFY=false', () => {
+    withEnv(
+      { CURSOR_API_KEY: 'cursor_test', AGENTIC_CODE_REVIEWERS_VERIFY: 'false' },
+      () => {
+        assert.equal(verifyEnabled(loadConfig(BASE_ARGS)), false);
+        assert.equal(verifyEnabled(loadConfig([...BASE_ARGS, '--verify-findings'])), true);
+      },
+    );
+  });
+
+  it('INV2: retired meta-reviewer config and env are removed', async () => {
+    const { ENV } = await import('../src/env.js');
+    assert.equal('META_REVIEWER' in ENV, false);
+    assert.equal((ENV as Record<string, unknown>).META_REVIEWER, undefined);
+
+    withEnv(
+      {
+        CURSOR_API_KEY: 'cursor_test',
+        AGENTIC_CODE_REVIEWERS_VERIFY: undefined,
+      },
+      () => {
+        assert.equal('metaReviewer' in loadConfig(BASE_ARGS), false);
+      },
+    );
+  });
+});
