@@ -1451,4 +1451,17 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     assert.equal(report.round.current, 0);
     assert.equal(report.round.max, 10);
   });
+
+  it('parseFindingMetaMarker prefers the last appended marker over a quoted literal (CR-001 round 5)', async () => {
+    const mod = await loadReportModule();
+    const body = [
+      'Example literal in comment: <!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->',
+      '<!-- acr-meta: origin=introduced kind=important severity=critical -->',
+    ].join('\n\n');
+    assert.deepEqual(mod.parseFindingMetaMarker(body), {
+      origin: 'introduced',
+      kind: 'important',
+      severity: 'critical',
+    });
+  });
 });

@@ -136,9 +136,10 @@ export function formatFindingMetaMarker(meta: FindingMetaMarker): string {
   return `<!-- acr-meta: origin=${origin} kind=${kind} severity=${severity} -->`;
 }
 
-/** Parses the first `acr-meta` marker; unknown/missing values stay undefined (report defaults apply). */
+/** Parses the last (appended, authoritative) `acr-meta` marker; unknown/missing values stay undefined (report defaults apply). */
 export function parseFindingMetaMarker(content: string): FindingMetaMarker | undefined {
-  const match = content.match(/<!--\s*acr-meta:\s*([^>]*?)-->/);
+  const matches = Array.from(content.matchAll(/<!--\s*acr-meta:\s*([^>]*?)-->/g));
+  const match = matches.at(-1);
   if (!match) return undefined;
   const tokens = new Map(match[1]!.split(/\s+/).filter(Boolean).map((pair) => {
     const eq = pair.indexOf('=');
