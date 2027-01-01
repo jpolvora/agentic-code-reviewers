@@ -7,6 +7,9 @@ import {
 } from '../src/ado/review-validation.js';
 import { formatCommentForPosting } from '../src/ado/format-thread.js';
 import { parseAgentReviewOutput } from '../src/parser/review-response.js';
+import { getPullRequestReviewContext } from '../src/ado/review-context.js';
+import { GithubProvider } from '../src/provider/github.js';
+import { buildBotTag } from '../src/bot-tag.js';
 import type { CodeReviewItem } from '../src/ado/types.js';
 
 function validReview(overrides: Partial<CodeReviewItem> = {}): CodeReviewItem {
@@ -141,6 +144,73 @@ describe('formatCommentForPosting finding origin/kind tags', () => {
     assert.ok(!body.includes('[Minor]'));
     assert.match(body, /<!--\s*acr-meta:[^>]*origin=introduced[^>]*-->/);
     assert.match(body, /<!--\s*acr-meta:[^>]*kind=important[^>]*-->/);
+  });
+});
+
+describe('posted finding metadata round-trip (AC7)', () => {
+  const botTag = buildBotTag('cursor-sdk');
+
+  it('recovers origin and kind from the posted body on both providers and defaults legacy bodies to introduced/important', async () => {
+    const review = validReview({
+      severity: 'suggestion',
+      origin: 'pre-existing',
+      kind: 'minor',
+    });
+    const postedBody = formatCommentForPosting(review, botTag);
+    const legacyBody = postedBody.replace(/<!--\s*acr-meta:[^>]*-->/g, '').trim();
+
+    const adoContext = await getPullRequestReviewContext(
+      {
+        get: async () => ({
+          value: [10, 11].map((id) => ({
+            id,
+            status: 'active',
+            threadContext: { filePath: '/src/Foo.cs', rightFileStart: { line: 42 } },
+            comments: [{ id: id * 100, parentCommentId: 0, content: id === 10 ? postedBody : legacyBody, commentType: 1 }],
+          })),
+        }),
+      } as never,
+      7,
+      botTag,
+      () => {},
+    );
+
+    const github = new GithubProvider();
+    await github.initialize(
+      { organization: 'org', repositoryName: 'repo', pullRequestId: 7, adoAccessToken: 'fake' } as never,
+      { info: () => {}, error: () => {}, warn: () => {}, section: () => {} } as never,
+    );
+    (github as any).client.fetchPullRequestContextData = async () => ({
+      headRefOid: 'abc123',
+      reviewThreads: [postedBody, legacyBody].map((body, index) => ({
+        id: `T${index}`,
+        isResolved: false,
+        path: 'src/Foo.cs',
+        line: 42,
+        comments: [{ databaseId: 100 + index, body, author: { login: 'bot' } }],
+      })),
+      prComments: [],
+    });
+    const githubContext = await github.getPullRequestReviewContext(botTag, () => {});
+
+    for (const [active, pending] of [
+      [adoContext.fileReviewThreads[0]!, adoContext.pendingThreads[0]!],
+      [githubContext.fileReviewThreads[0]!, githubContext.pendingThreads[0]!],
+    ]) {
+      assert.equal(active.origin, 'pre-existing');
+      assert.equal(active.kind, 'minor');
+      assert.equal(pending.origin, 'pre-existing');
+      assert.equal(pending.kind, 'minor');
+    }
+    for (const [active, pending] of [
+      [adoContext.fileReviewThreads[1]!, adoContext.pendingThreads[1]!],
+      [githubContext.fileReviewThreads[1]!, githubContext.pendingThreads[1]!],
+    ]) {
+      assert.equal(active.origin, 'introduced');
+      assert.equal(active.kind, 'important');
+      assert.equal(pending.origin, 'introduced');
+      assert.equal(pending.kind, 'important');
+    }
   });
 });
 

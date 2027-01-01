@@ -14,6 +14,8 @@ import { formatFindingMetaMarker, parseFindingMetaMarker } from '../src/git/mark
 import * as roundStateModule from '../src/ado/round-state.js';
 import * as postCommentsModule from '../src/ado/post-comments.js';
 import { reviewDedupKey } from '../src/ado/utils.js';
+import { getPullRequestReviewContext } from '../src/ado/review-context.js';
+import { GithubProvider } from '../src/provider/github.js';
 import type {
   AdoThreadsResponse,
   CodeReviewItem,
@@ -288,6 +290,73 @@ describe('round counting rules (AC3, AC4)', () => {
       /if\s*\(\s*currentRound > 0 && \(hasOpenIssues \|\| escalate\)\s*\)/.test(indexSource),
       'persisted round state must remain gated on hasOpenIssues',
     );
+  });
+
+  it('carries exact marker-derived origin and kind from both readers across repeated attempts (AC7)', async () => {
+    const markedBody = `${BOT}\n⚠️ **WARNING:** pre-existing minor\n\n${formatFindingMetaMarker({ origin: 'pre-existing', kind: 'minor', severity: 'suggestion' })}`;
+    const legacyBody = `${BOT}\n⚠️ **WARNING:** legacy markerless thread`;
+
+    async function readBoth(bodies: string[]) {
+      const threads: AdoThreadsResponse = {
+        value: bodies.map((content, index) => ({
+          id: index + 1,
+          status: 'active',
+          threadContext: { filePath: '/src/Foo.cs', rightFileStart: { line: index + 1 } },
+          comments: [{ id: (index + 1) * 100, parentCommentId: 0, content, commentType: 1 }],
+        })),
+      };
+      const ado = await getPullRequestReviewContext(
+        { get: async () => threads } as never,
+        7,
+        BOT,
+        () => {},
+      );
+
+      const github = new GithubProvider();
+      await github.initialize(
+        { organization: 'org', repositoryName: 'repo', pullRequestId: 7, adoAccessToken: 'fake' } as never,
+        { info: () => {}, error: () => {}, warn: () => {}, section: () => {} } as never,
+      );
+      (github as any).client.fetchPullRequestContextData = async () => ({
+        headRefOid: 'abc123',
+        reviewThreads: bodies.map((body, index) => ({
+          id: `T${index}`,
+          isResolved: false,
+          path: 'src/Foo.cs',
+          line: index + 1,
+          comments: [{ databaseId: 100 + index, body, author: { login: 'bot' } }],
+        })),
+        prComments: [],
+      });
+      const gh = await github.getPullRequestReviewContext(BOT, () => {});
+      return { ado, gh };
+    }
+
+    const legacy = await readBoth([legacyBody]);
+    for (const pending of [...legacy.ado.pendingThreads, ...legacy.gh.pendingThreads]) {
+      assert.equal(pending.origin, 'introduced');
+      assert.equal(pending.kind, 'important');
+    }
+    assert.equal(hasIntroducedOpenIssues([], legacy.ado.pendingThreads), true);
+    assert.equal(hasIntroducedOpenIssues([], legacy.gh.pendingThreads), true);
+
+    for (const currentRound of [2, 3, 4]) {
+      const round = await readBoth([markedBody]);
+      for (const context of [round.ado, round.gh]) {
+        assert.equal(context.fileReviewThreads[0]!.origin, 'pre-existing');
+        assert.equal(context.fileReviewThreads[0]!.kind, 'minor');
+        assert.equal(context.pendingThreads[0]!.origin, 'pre-existing');
+        assert.equal(context.pendingThreads[0]!.kind, 'minor');
+        assert.equal(hasIntroducedOpenIssues([], context.pendingThreads), false);
+        assert.equal(decideRoundEscalation({ currentRound, maxRounds: 3, hasOpenIssues: false }), false);
+      }
+    }
+
+    // Failure-after-completion: a later legacy thread defaults to introduced and reopens budget.
+    const reopened = await readBoth([markedBody, legacyBody]);
+    assert.equal(reopened.ado.pendingThreads[1]!.origin, 'introduced');
+    assert.equal(reopened.ado.pendingThreads[1]!.kind, 'important');
+    assert.equal(hasIntroducedOpenIssues([], reopened.gh.pendingThreads), true);
   });
 });
 
