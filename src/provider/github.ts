@@ -181,11 +181,35 @@ export class GithubProvider implements PlatformProvider {
 
       // Findings posted as PR-level fallback comments (line outside the PR
       // diff) are not review threads, so seed dedup keys from their marker
-      // to avoid re-posting the same finding on every run.
+      // to avoid re-posting the same finding on every run. They are still
+      // open bot findings, so also surface them as pending threads (with the
+      // acr-meta metadata) or the review report would claim a clean verdict
+      // while an introduced/important fallback finding remains open. They
+      // stay out of fileReviewThreads: auto-fix/resolution expects GraphQL
+      // review-thread ids, not PR comment database ids.
       for (const comment of pr.prComments) {
         const location = parseOutOfDiffFallbackLocation(comment.body ?? '');
         if (location) {
-          existingKeys.set(reviewDedupKey(location.filePath, location.lineNumber), true);
+          const dedupKey = reviewDedupKey(location.filePath, location.lineNumber);
+          if (!existingKeys.has(dedupKey)) {
+            const body = comment.body ?? '';
+            const meta = parseFindingMetaMarker(body);
+            const isBot = isAgenticReviewerComment(body);
+            pendingThreads.push({
+              threadId: `comment-${comment.databaseId}`,
+              status: 'active',
+              filePath: canonicalFilePath(location.filePath),
+              lineNumber: location.lineNumber,
+              author: comment.author?.login ?? 'unknown',
+              isBot,
+              botTag: isBot ? extractAgenticBotTagLine(body) : null,
+              summary: getReviewSummaryFromComment(body, botTag) || body.slice(0, 160),
+              origin: meta?.origin,
+              kind: meta?.kind,
+              severity: meta?.severity,
+            });
+          }
+          existingKeys.set(dedupKey, true);
         }
       }
 

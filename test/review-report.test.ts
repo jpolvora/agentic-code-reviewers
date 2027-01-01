@@ -23,6 +23,7 @@ import {
 import { setPullRequestComments } from '../src/ado/post-comments.js';
 import { runAutoFixFlow } from '../src/orchestrator/autofix-runner.js';
 import { GithubProvider } from '../src/provider/github.js';
+import { OUT_OF_DIFF_FALLBACK_MARKER } from '../src/git/markers.js';
 
 // Contract exercised here (spec 00009 Step 1):
 //   buildReviewReport(params): pure schema-v1 builder.
@@ -734,6 +735,66 @@ describe('review report — ADO marker emission round-trip (CR-001 round 2)', ()
   });
 });
 
+describe('review report — GitHub out-of-diff fallback threads (CR-001 round 3)', () => {
+  const BOT_TAG = 'agentic-code-reviewers v0.8.1 (opencode-v2)';
+
+  async function githubContextWithFallback(meta: string): Promise<PendingPrThread[]> {
+    const provider = new GithubProvider();
+    await provider.initialize(
+      { organization: 'test-org', repositoryName: 'test-repo', pullRequestId: 20, adoAccessToken: 'fake-token' } as never,
+      { info: () => {}, error: () => {}, warn: () => {}, section: () => {} } as never,
+    );
+    const fallbackBody = [
+      BOT_TAG,
+      '',
+      OUT_OF_DIFF_FALLBACK_MARKER,
+      '',
+      '> **Out-of-diff finding:** `src/old.cs:4` — posted instead of an inline thread.',
+      '',
+      'finding text',
+      meta,
+    ].join('\n');
+    (provider as unknown as { client: { fetchPullRequestContextData: unknown } }).client.fetchPullRequestContextData =
+      async () => ({
+        headRefOid: 'abc123',
+        reviewThreads: [],
+        prComments: [{ databaseId: 999, body: fallbackBody, author: { login: 'bot' } }],
+      });
+    const context = await provider.getPullRequestReviewContext(BOT_TAG, () => {});
+    return context.pendingThreads;
+  }
+
+  it('an introduced/important fallback finding keeps the report verdict at issues (CR-001)', async () => {
+    const pendingThreads = await githubContextWithFallback(
+      '<!-- acr-meta: origin=introduced kind=important severity=critical -->',
+    );
+    const gated = filterGatePendingThreads(pendingThreads);
+    assert.equal(gated.length, 1);
+
+    const report = await build({ pendingThreads: gated, resolvedCount: 0 });
+    assert.equal(report.openBotThreads.length, 1);
+    assert.equal(report.openBotThreads[0].threadId, 'comment-999');
+    assert.equal(report.openBotThreads[0].file, '/src/old.cs');
+    assert.equal(report.openBotThreads[0].line, 4);
+    assert.equal(report.counts.openIntroducedImportant, 1);
+    assert.equal(report.verdict, 'issues');
+  });
+
+  it('a pre-existing/minor fallback finding is open but does not count as introduced/important', async () => {
+    const pendingThreads = await githubContextWithFallback(
+      '<!-- acr-meta: origin=pre-existing kind=minor severity=suggestion -->',
+    );
+    const gated = filterGatePendingThreads(pendingThreads);
+
+    const report = await build({ pendingThreads: gated, resolvedCount: 0 });
+    assert.equal(report.openBotThreads.length, 1);
+    assert.equal(report.openBotThreads[0].origin, 'pre-existing');
+    assert.equal(report.openBotThreads[0].kind, 'minor');
+    assert.equal(report.counts.openIntroducedImportant, 0);
+    assert.equal(report.verdict, 'issues');
+  });
+});
+
 describe('review report — auto-fix stale threads (CR-002 round 2)', () => {
   const BOT_TAG = 'agentic-code-reviewers v0.8.1 (opencode-v2)';
   const dummyLogger = {
@@ -803,6 +864,7 @@ describe('review report — auto-fix stale threads (CR-002 round 2)', () => {
           resolvedThreads: [{ threadId: '55', explanation: 'Fixed line 1.' }],
         }) +
         '\n```',
+      metrics: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 },
     }),
   } as never;
 
@@ -830,9 +892,10 @@ describe('review report — auto-fix stale threads (CR-002 round 2)', () => {
       postPrComment: async () => true,
     } as never;
 
-    const resolvedCount = await runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger);
+    const { resolvedCount, metrics } = await runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger);
 
     assert.equal(resolvedCount, 1);
+    assert.deepEqual(metrics, { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 });
     assert.equal(resolveCalls, 1);
     const pending = filterGatePendingThreads((reviewContext as { pendingThreads: PendingPrThread[] }).pendingThreads);
     assert.deepEqual(pending, []);
@@ -868,9 +931,10 @@ describe('review report — auto-fix stale threads (CR-002 round 2)', () => {
       postPrComment: async () => true,
     } as never;
 
-    const resolvedCount = await runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger);
+    const { resolvedCount, metrics } = await runAutoFixFlow(config, reviewContext, provider, engine, dummyLogger);
 
     assert.equal(resolvedCount, 1);
+    assert.deepEqual(metrics, { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 });
     assert.equal(resolveCalls, 0);
     assert.equal(fs.readFileSync(path.join(tmpDir, 'file.txt'), 'utf8'), 'linha 1\nlinha 2\nlinha 3');
     const pending = filterGatePendingThreads((reviewContext as { pendingThreads: PendingPrThread[] }).pendingThreads);
@@ -951,10 +1015,19 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     return repoRoot;
   }
 
-  function makeEngineStub(stubReviews: unknown[] = []): string {
+  interface StubOptions {
+    metrics?: Record<string, number>;
+    fullText?: string;
+    providerStub?: boolean;
+  }
+
+  function makeEngineStub(stubReviews: unknown[] = [], stubOptions: StubOptions = {}): string {
     const dir = makeTempDir();
     const stubModule = path.join(dir, 'stub-engine.mjs');
     const preload = path.join(dir, 'preload.mjs');
+    const fullText =
+      stubOptions.fullText ??
+      JSON.stringify({ reviews: stubReviews, resolvedThreads: [], reviewSummary: '' });
     fs.writeFileSync(
       stubModule,
       [
@@ -962,24 +1035,69 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
         '  return {',
         '    validateModel: async () => {},',
         '    run: async () => ({',
-        `      fullText: JSON.stringify({ reviews: ${JSON.stringify(stubReviews)}, resolvedThreads: [], reviewSummary: "" }),`,
-        "      sessionId: 'stub', runId: 'stub-run', status: 'completed', metrics: {},",
+        `      fullText: ${JSON.stringify(fullText)},`,
+        `      sessionId: 'stub', runId: 'stub-run', status: 'completed', metrics: ${JSON.stringify(stubOptions.metrics ?? {})},`,
         '    }),',
         '  };',
         '}',
         '',
       ].join('\n'),
     );
+    let providerStubUrl = 'null';
+    if (stubOptions.providerStub) {
+      const providerStubModule = path.join(dir, 'stub-provider.mjs');
+      fs.writeFileSync(
+        providerStubModule,
+        [
+          'const ROUND_MARKER = \'<!-- reviewer-round-state -->\';',
+          'export function getProvider() {',
+          '  const reviewContextFor = (botTag) => ({',
+          "    existingKeys: new Map([['/sample.ts|line:1', true]]),",
+          "    contextForLlm: '',",
+          '    fileReviewThreads: [{ threadId: \'55\', filePath: \'/sample.ts\', lineNumber: 1, status: \'active\', summary: \'test issue\', description: \'test issue\', botCommentId: 100, hasResolutionReply: false }],',
+          '    allThreads: { value: [{ id: 1, comments: [{ id: 1, content: botTag + \'\\n\' + ROUND_MARKER + \'\\nRound: 3 / 10\' }] }] },',
+          '    pendingThreads: [{ threadId: \'55\', status: \'active\', filePath: \'/sample.ts\', lineNumber: 1, author: \'bot\', isBot: true, botTag, summary: \'test issue\', origin: \'introduced\', kind: \'important\', severity: \'warning\' }],',
+          '  });',
+          '  return {',
+          "    name: 'stub',",
+          '    initialize: async () => {},',
+          '    getPullRequestWorkItemContext: async () => ({ contextForLlm: \'\', workItemIds: [], summaries: [] }),',
+          '    getPullRequestReviewContext: async (botTag) => reviewContextFor(botTag),',
+          '    getPullRequestContext: async () => ({ contextForLlm: \'\', pullRequestId: 46, title: \'stub\' }),',
+          '    parseRoundStateFromThreads: (allThreads, botTag) => {',
+          '      for (const thread of allThreads?.value ?? []) {',
+          '        for (const comment of thread.comments ?? []) {',
+          '          if (comment.content?.includes(botTag) && comment.content.includes(ROUND_MARKER)) {',
+          '            const match = comment.content.match(/(?:Round|Rodada):\\s*(\\d+)/i);',
+          '            return { round: match ? Number.parseInt(match[1], 10) : 0, threadId: thread.id, commentId: comment.id };',
+          '          }',
+          '        }',
+          '      }',
+          '      return { round: 0, threadId: null, commentId: null };',
+          '    },',
+          '    resolvePullRequestReviewThreads: async () => 1,',
+          '    postPrComment: async () => true,',
+          '  };',
+          '}',
+          '',
+        ].join('\n'),
+      );
+      providerStubUrl = `pathToFileURL(${JSON.stringify(providerStubModule)}).href`;
+    }
     fs.writeFileSync(
       preload,
       [
         "import { registerHooks } from 'node:module';",
         "import { pathToFileURL } from 'node:url';",
         `const stubUrl = pathToFileURL(${JSON.stringify(stubModule)}).href;`,
+        `const providerStubUrl = ${providerStubUrl};`,
         'registerHooks({',
         '  resolve(specifier, context, nextResolve) {',
         "    if (specifier === './engine/index.js' && context.parentURL?.endsWith('/src/index.ts')) {",
         '      return { url: stubUrl, shortCircuit: true };',
+        '    }',
+        "    if (providerStubUrl && specifier === './provider/index.js' && context.parentURL?.endsWith('/src/index.ts')) {",
+        '      return { url: providerStubUrl, shortCircuit: true };',
         '    }',
         '    return nextResolve(specifier, context);',
         '  },',
@@ -995,6 +1113,7 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     extraArgs: string[] = [],
     envOverrides: Record<string, string | undefined> = {},
     stubReviews: unknown[] = [],
+    stubOptions: StubOptions = {},
   ): { status: number | null; output: string } {
     const merged: Record<string, string | undefined> = {
       ...process.env,
@@ -1011,7 +1130,7 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
         '--import',
         'tsx',
         '--import',
-        makeEngineStub(stubReviews),
+        makeEngineStub(stubReviews, stubOptions),
         path.join(RUNNER_ROOT, 'src/index.ts'),
         '--dry-run',
         '--repo-root',
@@ -1228,5 +1347,77 @@ describe('review report — workflows and integration (AC4, AC5, AC6, INV2)', ()
     assert.equal(report.verdict, 'clean');
     assert.equal(report.counts.newTotal, 0);
     assert.equal(report.counts.openBotTotal, 0);
+  });
+
+  it('auto-fix CLI report records engine token metrics and persisted round state (CR-002 round 3)', () => {
+    const repoRoot = makeReviewRepo();
+    const reportPath = path.join(makeTempDir(), 'ci', 'review-report.json');
+    const autoFixFullText =
+      '```json\n' +
+      JSON.stringify({
+        replacements: [{ startLine: 1, endLine: 1, replacementContent: 'export const a = 3;' }],
+        resolvedThreads: [{ threadId: '55', explanation: 'Fixed line 1.' }],
+      }) +
+      '\n```';
+
+    const result = runReviewerCli(
+      repoRoot,
+      [
+        '--org', 'test-org',
+        '--project', 'test-project',
+        '--repo', 'test-repo',
+        '--pr-id', '46',
+        '--auto-fix',
+        '--report-path', reportPath,
+      ],
+      { AGENTIC_CODE_REVIEWERS_AZURE_DEVOPS_PAT: 'fake-token' },
+      [],
+      {
+        metrics: { input_tokens: 1000, output_tokens: 200, total_tokens: 1200 },
+        fullText: autoFixFullText,
+        providerStub: true,
+      },
+    );
+
+    assert.equal(result.status, 0, result.output);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    assert.equal(report.metrics.input_tokens, 1000);
+    assert.equal(report.metrics.output_tokens, 200);
+    assert.equal(report.metrics.total_tokens, 1200);
+    assert.equal(typeof report.metrics.elapsedMs, 'number');
+    assert.equal(report.round.current, 3);
+    assert.equal(report.round.max, 10);
+    assert.equal(report.counts.resolvedCount, 1);
+    assert.equal(report.counts.openBotTotal, 0);
+    assert.equal(report.verdict, 'clean');
+  });
+
+  it('artifacts-only CLI report records summed engine token metrics (CR-002 round 3)', () => {
+    const repoRoot = makeReviewRepo();
+    const reportPath = path.join(makeTempDir(), 'ci', 'review-report.json');
+
+    const result = runReviewerCli(
+      repoRoot,
+      [
+        '--generate-commit-message',
+        '--generate-pr-description',
+        '--artifacts-only',
+        '--report-path', reportPath,
+      ],
+      {},
+      [],
+      { metrics: { input_tokens: 800, output_tokens: 100, total_tokens: 900 } },
+    );
+
+    assert.equal(result.status, 0, result.output);
+    const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+    // Two engine calls (commit message + PR description) with identical
+    // stub metrics must be summed, not discarded or overwritten.
+    assert.equal(report.metrics.input_tokens, 1600);
+    assert.equal(report.metrics.output_tokens, 200);
+    assert.equal(report.metrics.total_tokens, 1800);
+    assert.equal(typeof report.metrics.elapsedMs, 'number');
+    assert.equal(report.round.current, 0);
+    assert.equal(report.round.max, 10);
   });
 });

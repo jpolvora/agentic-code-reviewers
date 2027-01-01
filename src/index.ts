@@ -350,7 +350,8 @@ async function main(): Promise<void> {
 
   if (config.autoFix) {
     logger.section('Iniciando fluxo Auto-Fix');
-    const autoFixResolvedCount = await runAutoFixFlow(config, reviewContext, provider, engine, logger);
+    const { resolvedCount: autoFixResolvedCount, metrics: autoFixMetrics } =
+      await runAutoFixFlow(config, reviewContext, provider, engine, logger);
     if (!config.dryRun && hasContext && autoFixResolvedCount > 0) {
       reviewContext = await provider.getPullRequestReviewContext(
         config.botTag,
@@ -358,20 +359,25 @@ async function main(): Promise<void> {
       );
     }
     const autoFixPending = filterGatePendingThreads(reviewContext.pendingThreads);
+    const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
     emitReviewReport({
       gate: evaluateGate({
         newReviews: [],
         resolvedCount: autoFixResolvedCount,
         pendingThreads: autoFixPending,
       }),
+      round: { current: priorRoundState.round, max: config.maxRounds, escalated: false, suppressedCount: 0 },
+      suppressedMinorCount: 0,
+      metrics: autoFixMetrics,
       pendingThreads: autoFixPending,
       resolvedCount: autoFixResolvedCount,
     });
     return;
   }
 
+  let artifactMetrics: Record<string, number> = {};
   if (config.generateCommitMessage || config.generatePrDescription) {
-    await runReviewArtifacts(config, {
+    artifactMetrics = await runReviewArtifacts(config, {
       workItemContext,
       prDescriptionContext,
       existingReviewContext: reviewContext.contextForLlm,
@@ -387,8 +393,12 @@ async function main(): Promise<void> {
     if (config.artifactsOnly) {
       logger.section('Concluído (artifacts-only)');
       const artifactsPending = filterGatePendingThreads(reviewContext.pendingThreads);
+      const priorRoundState = provider.parseRoundStateFromThreads(reviewContext.allThreads, config.botTag);
       emitReviewReport({
         gate: evaluateGate({ newReviews: [], resolvedCount: 0, pendingThreads: artifactsPending }),
+        round: { current: priorRoundState.round, max: config.maxRounds, escalated: false, suppressedCount: 0 },
+        suppressedMinorCount: 0,
+        metrics: artifactMetrics,
         pendingThreads: artifactsPending,
       });
       return;
@@ -523,6 +533,9 @@ async function main(): Promise<void> {
   // dedup/escalation and strictly before any thread posting. Zero candidates
   // short-circuit inside the verifier with no engine session (INV2).
   let runMetrics: Record<string, number> = { ...agentResult.metrics };
+  if (Object.keys(artifactMetrics).length > 0) {
+    runMetrics = sumRunMetrics(runMetrics, artifactMetrics);
+  }
   if (config.verifyFindings && wouldPostReviews.length > 0) {
     const verification = await verifyReviews(config, engine, logger, wouldPostReviews, promptContext);
     runMetrics = sumRunMetrics(runMetrics, verification.metrics);

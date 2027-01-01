@@ -459,6 +459,51 @@ describe('Out-of-diff fallback marker — parsing and dedup seeding', () => {
     const context = await provider.getPullRequestReviewContext(BOT, () => {});
     assert.equal(context.existingKeys.get(reviewDedupKey('src/foo.ts', 207)), true);
   });
+
+  it('surfaces fallback PR comments as pending threads with acr-meta metadata, deduped by location (CR-001 round 3)', async () => {
+    const provider = new GithubProvider();
+    await provider.initialize(
+      { organization: 'test-org', repositoryName: 'test-repo', pullRequestId: 19, adoAccessToken: 'fake-token' } as any,
+      { info: mock.fn(), error: mock.fn(), warn: mock.fn(), section: mock.fn() } as any,
+    );
+    const fallbackBody = [
+      BOT,
+      '',
+      OUT_OF_DIFF_FALLBACK_MARKER,
+      '',
+      '> **Out-of-diff finding:** `src/old.cs:4` — posted as PR comment.',
+      '',
+      'finding text',
+      '<!-- acr-meta: origin=introduced kind=important severity=critical -->',
+    ].join('\n');
+    (provider as any).client.fetchPullRequestContextData = async () => ({
+      headRefOid: 'abc123',
+      reviewThreads: [],
+      prComments: [
+        { databaseId: 999, body: fallbackBody, author: { login: 'bot' } },
+        // Same location posted twice must not double-count the open finding.
+        { databaseId: 1000, body: fallbackBody, author: { login: 'bot' } },
+        { databaseId: 1001, body: `${BOT}\nplain PR comment`, author: { login: 'bot' } },
+      ],
+    });
+
+    const context = await provider.getPullRequestReviewContext(BOT, () => {});
+    assert.equal(context.existingKeys.get(reviewDedupKey('src/old.cs', 4)), true);
+    assert.equal(context.pendingThreads.length, 1);
+    const [pending] = context.pendingThreads;
+    assert.equal(pending.threadId, 'comment-999');
+    assert.equal(pending.status, 'active');
+    assert.equal(pending.filePath, '/src/old.cs');
+    assert.equal(pending.lineNumber, 4);
+    assert.equal(pending.isBot, true);
+    assert.equal(pending.botTag, BOT);
+    assert.equal(pending.origin, 'introduced');
+    assert.equal(pending.kind, 'important');
+    assert.equal(pending.severity, 'critical');
+    // Fallback comments are PR comments, not GraphQL review threads: they
+    // must not enter fileReviewThreads (auto-fix/resolution would fail).
+    assert.deepEqual(context.fileReviewThreads, []);
+  });
 });
 
 describe('GithubProvider — CI step summary cost context', () => {

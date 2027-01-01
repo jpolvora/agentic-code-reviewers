@@ -56,13 +56,21 @@ function buildArtifactPrompt(
     .join('\n');
 }
 
+function accumulateEngineMetrics(target: Record<string, number>, source: Record<string, number> | undefined): void {
+  for (const [key, value] of Object.entries(source ?? {})) {
+    target[key] = (target[key] ?? 0) + (value ?? 0);
+  }
+}
+
+/** Returns the summed engine token metrics across every artifact engine.run call. */
 export async function runReviewArtifacts(
   config: ReviewerConfig,
   context: PromptContext,
   engine: ExecutionEngine,
   logger: Logger,
   options: ArtifactOptions,
-): Promise<void> {
+): Promise<Record<string, number>> {
+  const metrics: Record<string, number> = {};
   const skill = loadArtifactsSkill(config.runnerRoot);
 
   if (options.commitMessage) {
@@ -73,6 +81,7 @@ export async function runReviewArtifacts(
       { name: `${config.projectName} Commit Message`, prompt },
       logger,
     );
+    accumulateEngineMetrics(metrics, result.metrics);
     console.log('\n--- COMMIT MESSAGE ---\n');
     console.log(result.fullText.trim());
     console.log('\n--- END COMMIT MESSAGE ---\n');
@@ -86,8 +95,11 @@ export async function runReviewArtifacts(
       { name: `${config.projectName} PR Description`, prompt },
       logger,
     );
+    accumulateEngineMetrics(metrics, result.metrics);
     console.log('\n--- PR DESCRIPTION ---\n');
     console.log(result.fullText.trim());
     console.log('\n--- END PR DESCRIPTION ---\n');
   }
+
+  return metrics;
 }
