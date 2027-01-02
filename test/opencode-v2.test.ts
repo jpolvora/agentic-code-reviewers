@@ -1199,4 +1199,215 @@ describe('opencode-v2 reasoning ended consumption', () => {
     assert.equal(logs.join('\n').includes('NATIVE_SECRET_PAYLOAD'), false);
     assert.equal(logs.join('\n').includes('METADATA_SECRET_PAYLOAD'), false);
   });
+
+  async function runOrderedStream(
+    events: unknown[],
+    overrides: Partial<OpencodeV2EventStreamOptions> = {},
+  ): Promise<string> {
+    const writes: string[] = [];
+    const originalWrite = process.stdout.write;
+    const sessionID = overrides.sessionID ?? 'ses_1';
+    const logger = new Logger(false);
+    logger.info = (message: string) => writes.push(`${message}\n`);
+    logger.warn = () => {};
+    logger.error = () => {};
+    const client = {
+      event: {
+        subscribe: async function* () {
+          for (const event of events) yield event;
+          yield { type: 'session.idle', data: { sessionID } };
+        },
+      },
+    } as unknown as OpencodeV2EventStreamOptions['client'];
+
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      await consumeOpencodeV2EventStream({
+        client,
+        sessionID,
+        directory: '/repo',
+        logger,
+        signal: AbortSignal.timeout(5_000),
+        verbose: false,
+        streamInactivityMs: 60_000,
+        ...overrides,
+      });
+    } finally {
+      process.stdout.write = originalWrite;
+    }
+    return writes.join('').replace(/\[\d{4}-\d{2}-\d{2}T[^\]]+\] /g, '');
+  }
+
+  it('closes an open reasoning line on session.reasoning.ended before a [tool] log (AC4)', async () => {
+    const output = await runOrderedStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'thinking' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'thinking' },
+      },
+      {
+        type: 'session.tool.called',
+        data: { sessionID: 'ses_1', id: 'call_1', tool: 'read' },
+      },
+    ]);
+
+    assert.equal(
+      output,
+      '[INFO] [reasoning] thinking\n[tool] called — read [call_1]\n[status] idle\n',
+    );
+  });
+
+  it('closes an open assistant line on session.text.ended before a [tool] log (AC4)', async () => {
+    const output = await runOrderedStream(
+      [
+        {
+          type: 'session.text.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'hello' },
+        },
+        {
+          type: 'session.text.ended',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'hello' },
+        },
+        {
+          type: 'session.tool.called',
+          data: { sessionID: 'ses_1', id: 'call_1', tool: 'read' },
+        },
+      ],
+      { verbose: true },
+    );
+
+    assert.equal(
+      output,
+      '[INFO] [assistant] hello\n[tool] called — read [call_1]\n[status] idle\n',
+    );
+  });
+
+  it('closes an open assistant line on session.text.ended before the next [assistant] delta (AC4)', async () => {
+    const { stdout } = await runStream(
+      [
+        {
+          type: 'session.text.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'first' },
+        },
+        {
+          type: 'session.text.ended',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'first' },
+        },
+        {
+          type: 'session.text.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_2', ordinal: 0, delta: 'second' },
+        },
+      ],
+      { verbose: true },
+    );
+
+    assert.equal(stdout.match(/\[assistant\]/g)?.length ?? 0, 2, stdout);
+    assert.match(stdout, /^\[[^\]]+\] \[INFO\] \[assistant\] first\n\[[^\]]+\] \[INFO\] \[assistant\] second\n$/);
+  });
+
+  it('emits no reasoning header on empty or absent ended text and only closes the open line (INV1, AC4)', async () => {
+    for (const endedData of [
+      { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: '' },
+      { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0 },
+    ]) {
+      const standalone = await runOrderedStream([
+        { type: 'session.reasoning.ended', data: endedData },
+        { type: 'session.tool.called', data: { sessionID: 'ses_1', id: 'call_1', tool: 'read' } },
+      ]);
+      assert.equal(
+        standalone,
+        '[tool] called — read [call_1]\n[status] idle\n',
+        JSON.stringify(endedData),
+      );
+
+      const afterDelta = await runOrderedStream([
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'partial' },
+        },
+        { type: 'session.reasoning.ended', data: endedData },
+        { type: 'session.tool.called', data: { sessionID: 'ses_1', id: 'call_1', tool: 'read' } },
+      ]);
+      assert.equal(
+        afterDelta,
+        '[INFO] [reasoning] partial\n[tool] called — read [call_1]\n[status] idle\n',
+        JSON.stringify(endedData),
+      );
+    }
+  });
+
+  it('ignores reasoning delta and ended events from another session (AC5)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_other', assistantMessageID: 'msg_1', ordinal: 0, delta: 'other delta' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_other', assistantMessageID: 'msg_1', ordinal: 0, text: 'other ended' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'run reasoning' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] run reasoning\n$/);
+    assert.equal(stdout.includes('other delta'), false, stdout);
+    assert.equal(stdout.includes('other ended'), false, stdout);
+  });
+
+  it('ignores reasoning delta and ended events from another directory (AC5)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        location: { directory: '/other' },
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'other dir delta' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        location: { directory: '/other' },
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'other dir ended' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        location: { directory: '/repo' },
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'run reasoning' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] run reasoning\n$/);
+    assert.equal(stdout.includes('other dir delta'), false, stdout);
+    assert.equal(stdout.includes('other dir ended'), false, stdout);
+  });
+
+  it('does not close the run session open line on ended events from another session or directory (AC5)', async () => {
+    for (const foreign of [
+      { type: 'session.reasoning.ended', data: { sessionID: 'ses_other', assistantMessageID: 'msg_1', ordinal: 0, text: 'other ended' } },
+      { type: 'session.reasoning.ended', location: { directory: '/other' }, data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'other dir ended' } },
+    ]) {
+      const { stdout } = await runStream([
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'open ' },
+        },
+        foreign,
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'tail' },
+        },
+      ]);
+
+      assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+      assert.match(stdout, /\[INFO\] \[reasoning\] open tail\n$/);
+    }
+  });
 });
