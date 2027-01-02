@@ -201,18 +201,24 @@ function belongsToSession(event: OpencodeV2Event, sessionID: string): boolean {
   return event.data?.sessionID === sessionID;
 }
 
-function reasoningPartKey(data: Record<string, unknown> | undefined): string {
-  const assistantMessageID =
-    typeof data?.assistantMessageID === 'string' && data.assistantMessageID
-      ? data.assistantMessageID
-      : typeof data?.sessionID === 'string'
-        ? `session:${data.sessionID}`
-        : 'session:';
+type ReasoningPartAccumulation = { text: string; hasAssistantAlias: boolean };
+
+function reasoningPartAliases(data: Record<string, unknown> | undefined): {
+  assistantKey?: string;
+  sessionKey: string;
+} {
   const ordinal =
     typeof data?.ordinal === 'number' || typeof data?.ordinal === 'string'
       ? String(data.ordinal)
       : '';
-  return `${assistantMessageID}:${ordinal}`;
+  const session = typeof data?.sessionID === 'string' ? data.sessionID : '';
+  // JSON encoding keeps ids containing ':' from colliding across the id/ordinal boundary.
+  const sessionKey = `S:${JSON.stringify([session, ordinal])}`;
+  const assistantKey =
+    typeof data?.assistantMessageID === 'string' && data.assistantMessageID
+      ? `A:${JSON.stringify([data.assistantMessageID, ordinal])}`
+      : undefined;
+  return { assistantKey, sessionKey };
 }
 
 type StreamState = { last: 'assistant' | 'reasoning' | 'other' };
@@ -337,7 +343,10 @@ export async function consumeOpencodeV2EventStream(
   const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
   const watchdog = createWatchdog(options, abort, signal);
   const streamState: StreamState = { last: 'other' };
-  const reasoningParts = new Map<string, string>();
+  // One accumulation record shared by every alias of a part, so delta text is stored once.
+  const reasoningByAlias = new Map<string, ReasoningPartAccumulation>();
+  // Tombstones: alias -> ended text, so a redelivered durable ended event is not re-emitted.
+  const endedReasoningByAlias = new Map<string, string>();
   let ready = false;
   let terminalSeen = false;
 
@@ -378,17 +387,52 @@ export async function consumeOpencodeV2EventStream(
       }
 
       if (event.type === 'session.reasoning.ended') {
-        const key = reasoningPartKey(event.data);
-        const accumulated = reasoningParts.get(key) ?? '';
-        reasoningParts.delete(key);
         const text = typeof event.data?.text === 'string' ? event.data.text : '';
-        if (text && resolveStreamReasoning(options.streamReasoning)) {
-          const suffix = !accumulated
-            ? text
-            : text.startsWith(accumulated)
-              ? text.slice(accumulated.length)
-              : '';
-          if (suffix) writeStreamDelta(streamState, '[reasoning]', suffix);
+        const { assistantKey, sessionKey } = reasoningPartAliases(event.data);
+        const specificKey = assistantKey ?? sessionKey;
+        const replay =
+          endedReasoningByAlias.has(specificKey) ||
+          (assistantKey !== undefined &&
+            !reasoningByAlias.has(assistantKey) &&
+            endedReasoningByAlias.get(sessionKey) === text);
+        if (!replay) {
+          const assistantPart = assistantKey ? reasoningByAlias.get(assistantKey) : undefined;
+          const sessionPart = reasoningByAlias.get(sessionKey);
+          const candidates = new Set<ReasoningPartAccumulation>();
+          if (assistantPart) candidates.add(assistantPart);
+          if (sessionPart) candidates.add(sessionPart);
+
+          let suffix = text;
+          let consumedPart: ReasoningPartAccumulation | undefined;
+          if (candidates.size > 0) {
+            suffix = '';
+            let longest = -1;
+            for (const candidate of candidates) {
+              if (text.startsWith(candidate.text) && candidate.text.length > longest) {
+                longest = candidate.text.length;
+                suffix = text.slice(candidate.text.length);
+                consumedPart = candidate;
+              }
+            }
+            consumedPart ??= assistantPart ?? sessionPart;
+          }
+
+          const consumedAliases: string[] = [];
+          if (consumedPart) {
+            for (const [alias, part] of reasoningByAlias) {
+              if (part === consumedPart) {
+                consumedAliases.push(alias);
+                reasoningByAlias.delete(alias);
+              }
+            }
+          }
+          endedReasoningByAlias.set(specificKey, text);
+          endedReasoningByAlias.set(sessionKey, text);
+          for (const alias of consumedAliases) endedReasoningByAlias.set(alias, text);
+
+          if (suffix && resolveStreamReasoning(options.streamReasoning)) {
+            writeStreamDelta(streamState, '[reasoning]', suffix);
+          }
         }
         finishStreamLine(streamState);
         continue;
@@ -407,8 +451,24 @@ export async function consumeOpencodeV2EventStream(
 
       if (entry.tag === '[reasoning]' || entry.tag === '[assistant]') {
         if (entry.tag === '[reasoning]' && event.type === 'session.reasoning.delta') {
-          const key = reasoningPartKey(event.data);
-          reasoningParts.set(key, (reasoningParts.get(key) ?? '') + entry.message);
+          const { assistantKey, sessionKey } = reasoningPartAliases(event.data);
+          let part = assistantKey ? reasoningByAlias.get(assistantKey) : undefined;
+          if (!part) {
+            const sessionPart = reasoningByAlias.get(sessionKey);
+            // Adopt a session-only accumulation when the assistant id appears
+            // later; never steal a session alias another assistant part owns.
+            if (sessionPart && (!assistantKey || !sessionPart.hasAssistantAlias)) {
+              part = sessionPart;
+            } else {
+              part = { text: '', hasAssistantAlias: assistantKey !== undefined };
+            }
+          }
+          if (assistantKey) {
+            reasoningByAlias.set(assistantKey, part);
+            part.hasAssistantAlias = true;
+          }
+          if (!reasoningByAlias.has(sessionKey)) reasoningByAlias.set(sessionKey, part);
+          part.text += entry.message;
         }
         writeStreamDelta(streamState, entry.tag, entry.message);
         continue;

@@ -1113,6 +1113,125 @@ describe('opencode-v2 reasoning ended consumption', () => {
     assert.equal(printed, 'alphabetabetgamma', stdout);
   });
 
+  it('emits only the suffix when the delta carries assistantMessageID but the ended event does not (CR-001)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'abc' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', ordinal: 0, text: 'abcdef' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] abcdef\n$/);
+  });
+
+  it('emits only the suffix when the delta lacks assistantMessageID but the ended event carries it (CR-001)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', ordinal: 0, delta: 'ab' },
+      },
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'cd' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'abcdef' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] abcdef\n$/);
+  });
+
+  it('keeps parts whose ids collide under a colon-joined key separate (CR-001)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'a:1', ordinal: 2, delta: 'AA' },
+      },
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'a', ordinal: '1:2', delta: 'BB' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'a:1', ordinal: 2, text: 'AA11' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'a', ordinal: '1:2', text: 'BB22' },
+      },
+    ]);
+
+    const printed = stdout
+      .replace(/\[\d{4}-\d{2}-\d{2}T[^\]]+\] \[INFO\] \[reasoning\] /g, '')
+      .replace(/\n/g, '');
+    assert.equal(printed, 'AABB1122', stdout);
+  });
+
+  it('emits an identical ended event delivered twice only once (CR-002)', async () => {
+    const ended = {
+      type: 'session.reasoning.ended',
+      data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'replayed thought' },
+    };
+    const { stdout } = await runStream([ended, ended]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.equal(stdout.split('replayed thought').length - 1, 1, stdout);
+  });
+
+  it('suppresses a replayed ended event that arrives without assistantMessageID (CR-002)', async () => {
+    for (const events of [
+      [
+        {
+          type: 'session.reasoning.ended',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'thought once' },
+        },
+        {
+          type: 'session.reasoning.ended',
+          data: { sessionID: 'ses_1', ordinal: 0, text: 'thought once' },
+        },
+      ],
+      [
+        {
+          type: 'session.reasoning.ended',
+          data: { sessionID: 'ses_1', ordinal: 0, text: 'thought once' },
+        },
+        {
+          type: 'session.reasoning.ended',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'thought once' },
+        },
+      ],
+    ]) {
+      const { stdout } = await runStream(events);
+      assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+      assert.equal(stdout.split('thought once').length - 1, 1, stdout);
+    }
+  });
+
+  it('still emits ended texts of distinct assistant parts sharing an ordinal (CR-002)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'first thought' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_2', ordinal: 0, text: 'second thought' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 2, stdout);
+    assert.match(stdout, /first thought/);
+    assert.match(stdout, /second thought/);
+  });
+
   it('suppresses delta and ended reasoning when streamReasoning is false (AC3)', async () => {
     const { stdout } = await runStream(
       [
