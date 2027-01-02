@@ -201,6 +201,26 @@ function belongsToSession(event: OpencodeV2Event, sessionID: string): boolean {
   return event.data?.sessionID === sessionID;
 }
 
+type ReasoningPartAccumulation = { text: string; hasAssistantAlias: boolean };
+
+function reasoningPartAliases(data: Record<string, unknown> | undefined): {
+  assistantKey?: string;
+  sessionKey: string;
+} {
+  const ordinal =
+    typeof data?.ordinal === 'number' || typeof data?.ordinal === 'string'
+      ? String(data.ordinal)
+      : '';
+  const session = typeof data?.sessionID === 'string' ? data.sessionID : '';
+  // JSON encoding keeps ids containing ':' from colliding across the id/ordinal boundary.
+  const sessionKey = `S:${JSON.stringify([session, ordinal])}`;
+  const assistantKey =
+    typeof data?.assistantMessageID === 'string' && data.assistantMessageID
+      ? `A:${JSON.stringify([data.assistantMessageID, ordinal])}`
+      : undefined;
+  return { assistantKey, sessionKey };
+}
+
 type StreamState = { last: 'assistant' | 'reasoning' | 'other' };
 
 function writeStreamDelta(
@@ -323,6 +343,15 @@ export async function consumeOpencodeV2EventStream(
   const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
   const watchdog = createWatchdog(options, abort, signal);
   const streamState: StreamState = { last: 'other' };
+  // One accumulation record shared by every alias of a part, so delta text is stored once.
+  const reasoningByAlias = new Map<string, ReasoningPartAccumulation>();
+  // Tombstones: alias -> ended text, so a redelivered durable ended event is not re-emitted.
+  const endedReasoningByAlias = new Map<string, string>();
+  // Session aliases whose current tombstone came from an ended event without
+  // assistantMessageID and without a known assistant part, so the originating
+  // assistant is unknown; only these may suppress a later identified ended
+  // carrying the identical text (cross-alias replay).
+  const endedSessionOnlyAliases = new Set<string>();
   let ready = false;
   let terminalSeen = false;
 
@@ -362,6 +391,90 @@ export async function consumeOpencodeV2EventStream(
         options.onTerminal?.(event);
       }
 
+      if (event.type === 'session.reasoning.ended') {
+        const text = typeof event.data?.text === 'string' ? event.data.text : '';
+        const { assistantKey, sessionKey } = reasoningPartAliases(event.data);
+        const specificKey = assistantKey ?? sessionKey;
+        const sessionTombstone = endedReasoningByAlias.get(sessionKey);
+        // A session tombstone set by a different assistantMessageID never
+        // suppresses this part; an unattributed (session-only) tombstone may
+        // suppress an identified replay only on identical text and with no
+        // live accumulation for this part. A no-assistant ended is a replay
+        // only on identical text, so a distinct fallback part still emits.
+        const replayViaSessionOnly =
+          assistantKey !== undefined &&
+          !reasoningByAlias.has(assistantKey) &&
+          endedSessionOnlyAliases.has(sessionKey) &&
+          sessionTombstone === text;
+        const replay =
+          assistantKey !== undefined
+            ? endedReasoningByAlias.has(assistantKey) || replayViaSessionOnly
+            : endedReasoningByAlias.has(sessionKey) && sessionTombstone === text;
+        if (!replay) {
+          const assistantPart = assistantKey ? reasoningByAlias.get(assistantKey) : undefined;
+          const sessionPart = reasoningByAlias.get(sessionKey);
+          // The session alias must not lend its prefix to a part carrying its
+          // own assistantMessageID when that alias is owned by another part;
+          // admit it only for a no-assistant ended or a session-only part.
+          const candidates = new Set<ReasoningPartAccumulation>();
+          if (assistantPart) candidates.add(assistantPart);
+          else if (sessionPart && (assistantKey === undefined || !sessionPart.hasAssistantAlias)) {
+            candidates.add(sessionPart);
+          }
+
+          let suffix = text;
+          let consumedPart: ReasoningPartAccumulation | undefined;
+          if (candidates.size > 0) {
+            suffix = '';
+            let longest = -1;
+            for (const candidate of candidates) {
+              if (text.startsWith(candidate.text) && candidate.text.length > longest) {
+                longest = candidate.text.length;
+                suffix = text.slice(candidate.text.length);
+                consumedPart = candidate;
+              }
+            }
+            consumedPart ??= [...candidates][0];
+          }
+
+          const consumedAliases: string[] = [];
+          if (consumedPart) {
+            for (const [alias, part] of reasoningByAlias) {
+              if (part === consumedPart) {
+                consumedAliases.push(alias);
+                reasoningByAlias.delete(alias);
+              }
+            }
+          }
+          endedReasoningByAlias.set(specificKey, text);
+          endedReasoningByAlias.set(sessionKey, text);
+          for (const alias of consumedAliases) endedReasoningByAlias.set(alias, text);
+          // The session tombstone is unattributed only when this no-assistant
+          // ended consumed no part owned by a known assistantMessageID.
+          if (assistantKey === undefined && !consumedPart?.hasAssistantAlias) {
+            endedSessionOnlyAliases.add(sessionKey);
+          } else {
+            endedSessionOnlyAliases.delete(sessionKey);
+          }
+
+          if (suffix && resolveStreamReasoning(options.streamReasoning)) {
+            writeStreamDelta(streamState, '[reasoning]', suffix);
+          }
+        } else if (replayViaSessionOnly) {
+          // Claim the unattributed tombstone for this assistant id once, so a
+          // later distinct part with identical text is not suppressed by it.
+          endedReasoningByAlias.set(specificKey, text);
+          endedSessionOnlyAliases.delete(sessionKey);
+        }
+        finishStreamLine(streamState);
+        continue;
+      }
+
+      if (event.type === 'session.text.ended') {
+        finishStreamLine(streamState);
+        continue;
+      }
+
       const entry = mapOpencodeV2Event(event);
       if (!entry) continue;
 
@@ -369,6 +482,26 @@ export async function consumeOpencodeV2EventStream(
       if (entry.tag === '[assistant]' && !options.verbose) continue;
 
       if (entry.tag === '[reasoning]' || entry.tag === '[assistant]') {
+        if (entry.tag === '[reasoning]' && event.type === 'session.reasoning.delta') {
+          const { assistantKey, sessionKey } = reasoningPartAliases(event.data);
+          let part = assistantKey ? reasoningByAlias.get(assistantKey) : undefined;
+          if (!part) {
+            const sessionPart = reasoningByAlias.get(sessionKey);
+            // Adopt a session-only accumulation when the assistant id appears
+            // later; never steal a session alias another assistant part owns.
+            if (sessionPart && (!assistantKey || !sessionPart.hasAssistantAlias)) {
+              part = sessionPart;
+            } else {
+              part = { text: '', hasAssistantAlias: assistantKey !== undefined };
+            }
+          }
+          if (assistantKey) {
+            reasoningByAlias.set(assistantKey, part);
+            part.hasAssistantAlias = true;
+          }
+          if (!reasoningByAlias.has(sessionKey)) reasoningByAlias.set(sessionKey, part);
+          part.text += entry.message;
+        }
         writeStreamDelta(streamState, entry.tag, entry.message);
         continue;
       }

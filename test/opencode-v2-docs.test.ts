@@ -49,6 +49,41 @@ describe('opencode-v2 documentation', () => {
     );
   });
 
+  it('all three documents describe the session.reasoning.ended fallback in English (AC7)', () => {
+    for (const relativePath of ['AGENTS.md', 'README.md', 'docs/workflows.md']) {
+      const content = read(relativePath);
+      assert.ok(
+        content.includes('session.reasoning.ended'),
+        `${relativePath} must mention session.reasoning.ended`,
+      );
+      assert.match(
+        content,
+        /deltas are absent|deltas absent|no deltas|without deltas|missing deltas/i,
+        `${relativePath} must describe the fallback as applying when deltas are absent`,
+      );
+      assert.match(
+        content,
+        /suffix-only/i,
+        `${relativePath} must describe suffix-only emission (no duplication of streamed deltas)`,
+      );
+      assert.match(
+        content,
+        /duplicat/i,
+        `${relativePath} must state that the ended fallback does not duplicate streamed reasoning`,
+      );
+      // Gate defaults unchanged: reasoning remains env-gated and default ON.
+      assert.ok(
+        content.includes('AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING'),
+        `${relativePath} must keep documenting AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING`,
+      );
+      assert.match(
+        content,
+        /AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING[^\n]{0,120}default ON/,
+        `${relativePath} must keep the stream-reasoning gate default ON`,
+      );
+    }
+  });
+
   it('.env.example documents the opencode-v2 engine and the watchdog env vars', () => {
     const example = read('.env.example');
     assertMentions(

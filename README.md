@@ -150,7 +150,7 @@ OPENCODE_API_KEY=sk-...        # CI: run.sh grava auth.json (mesmo fluxo do v1)
 
 Resolução do binário: `AGENTIC_CODE_REVIEWERS_OPENCODE_V2_BIN` → `opencode2` → `opencode` no PATH → `~/.opencode/bin`, exigindo `--version` major ≥ 2. O `run.sh` loga o caminho e a versão escolhidos e só instala `@opencode/cli@latest` quando nenhum CLI compatível existe. O v1 continua selecionável por `--engine opencode`, usando `AGENTIC_CODE_REVIEWERS_OPENCODE_BIN` (default `opencode`, major 1).
 
-Eventos SSE mantêm os tags `[status]`, `[tool]`, `[reasoning]` e `[assistant]`; `permission.asked` é rejeitado automaticamente. Modelo no formato `provider/model` ou `provider/model#variant` (default `anthropic/claude-sonnet-4-6`).
+Eventos SSE mantêm os tags `[status]`, `[tool]`, `[reasoning]` e `[assistant]`; `permission.asked` é rejeitado automaticamente. Modelo no formato `provider/model` ou `provider/model#variant` (default `anthropic/claude-sonnet-4-6`). The v2 stream also surfaces reasoning from `session.reasoning.ended` when deltas are absent for a part (full ended text under `[reasoning]`, subject to `AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING`, default ON), emits only the suffix-only remainder beyond already-streamed deltas so reasoning is not duplicated, emits nothing extra for divergent ended text, and leaves delta-only streams unchanged.
 
 Porta preferida `4096`; se ocupada, tenta portas sequenciais e por fim uma porta efêmera (`AGENTIC_CODE_REVIEWERS_OPENCODE_PORT=0` = só efêmera).
 

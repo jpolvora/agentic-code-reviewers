@@ -23,3 +23,4 @@ Central repository index tracking specification lifecycle states, metadata, and 
 | 00009 | 00009-machine-readable-review-report-artifact | Machine-readable review report artifact | completed | high | github | 2027-01-01 | PASS | - |
 | 00010 | 00010-reusable-consumer-review-workflow-and-ci | Reusable consumer review workflow and CI parity | completed | high | github | 2027-01-01 | PASS | - |
 | 00011 | 00011-large-pr-diff-packing-and-ci-tool-observ | Large-PR diff packing and CI tool observability | completed | high | github | 2027-01-01 | PASS | - |
+| 00012 | 00012-show-agent-reasoning-in-opencode-v2-even | Show agent reasoning in OpenCode v2 event stream when verbose=true | completed | mid | github | 2027-01-02 | PASS | - |
