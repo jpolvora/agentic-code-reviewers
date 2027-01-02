@@ -1410,4 +1410,56 @@ describe('opencode-v2 reasoning ended consumption', () => {
       assert.match(stdout, /\[INFO\] \[reasoning\] open tail\n$/);
     }
   });
+
+  it('streams delta-only reasoning exactly as before, with one header and no ended follow-up (AC6)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'think-' },
+      },
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'ing deeper' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /^\[[^\]]+\] \[INFO\] \[reasoning\] think-ing deeper\n$/);
+  });
+
+  it('keeps a delta-only reasoning line open across deltas until the next [tool] log (AC6)', async () => {
+    const output = await runOrderedStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'still ' },
+      },
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'thinking' },
+      },
+      {
+        type: 'session.tool.called',
+        data: { sessionID: 'ses_1', id: 'call_1', tool: 'read' },
+      },
+    ]);
+
+    assert.equal(
+      output,
+      '[INFO] [reasoning] still thinking\n[tool] called — read [call_1]\n[status] idle\n',
+    );
+  });
+
+  it('emits exactly nothing for delta-only reasoning when streamReasoning is false (AC6)', async () => {
+    const { stdout } = await runStream(
+      [
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'hidden delta-only' },
+        },
+      ],
+      { streamReasoning: false },
+    );
+
+    assert.equal(stdout, '');
+  });
 });
