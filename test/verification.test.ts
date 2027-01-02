@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
@@ -277,7 +278,7 @@ describe('verification pass before publishing (AC1, AC2, AC3, INV1, INV2)', () =
   });
 });
 
-const TMP_ROOT = '/tmp/opencode';
+const TMP_ROOT = tmpdir();
 
 /** Funnel shapes for mixed confirm/drop, fail-open and verification-disabled runs. */
 function funnelScenario(mode: 'mixed' | 'failOpen' | 'disabled'): Record<string, any> {
