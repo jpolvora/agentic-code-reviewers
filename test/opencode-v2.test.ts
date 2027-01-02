@@ -978,3 +978,225 @@ describe('opencode-v2 terminal failures', () => {
     assert.match(message, /rate limited/);
   });
 });
+
+describe('opencode-v2 reasoning ended consumption', () => {
+  async function runStream(
+    events: unknown[],
+    overrides: Partial<OpencodeV2EventStreamOptions> = {},
+  ): Promise<{ stdout: string; logs: string[] }> {
+    const writes: string[] = [];
+    const originalWrite = process.stdout.write;
+    const logs: string[] = [];
+    const logger = new Logger(false);
+    logger.info = (message: string) => logs.push(message);
+    logger.warn = () => {};
+    logger.error = () => {};
+    const sessionID = overrides.sessionID ?? 'ses_1';
+    const client = {
+      event: {
+        subscribe: async function* () {
+          for (const event of events) yield event;
+          yield { type: 'session.idle', data: { sessionID } };
+        },
+      },
+    } as unknown as OpencodeV2EventStreamOptions['client'];
+
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      await consumeOpencodeV2EventStream({
+        client,
+        sessionID,
+        directory: '/repo',
+        logger,
+        signal: AbortSignal.timeout(5_000),
+        verbose: false,
+        streamInactivityMs: 60_000,
+        ...overrides,
+      });
+    } finally {
+      process.stdout.write = originalWrite;
+    }
+    return { stdout: writes.join(''), logs };
+  }
+
+  it('emits the full reasoning text once for an ended-only part (AC1)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.ended',
+        data: {
+          sessionID: 'ses_1',
+          assistantMessageID: 'msg_1',
+          ordinal: 0,
+          text: 'ended-only reasoning',
+        },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] ended-only reasoning\n$/);
+  });
+
+  it('emits ended-only reasoning when assistantMessageID is absent (AC1)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', ordinal: 2, text: 'no assistantMessageID' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] no assistantMessageID\n$/);
+  });
+
+  it('emits only the unprinted suffix when deltas precede the ended text (AC2)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'a' },
+      },
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'bc' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'abcdef' },
+      },
+    ]);
+
+    assert.equal(stdout.match(/\[reasoning\]/g)?.length ?? 0, 1, stdout);
+    assert.match(stdout, /\[INFO\] \[reasoning\] abcdef\n$/);
+  });
+
+  it('emits no extra reasoning when ended text diverges from accumulated deltas (AC2)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'abc' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'xyz' },
+      },
+    ]);
+
+    assert.match(stdout, /\[INFO\] \[reasoning\] abc\n$/);
+    assert.equal(stdout.includes('xyz'), false, stdout);
+  });
+
+  it('accumulates deltas per reasoning part key (AC2)', async () => {
+    const { stdout } = await runStream([
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'alpha' },
+      },
+      {
+        type: 'session.reasoning.delta',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_2', ordinal: 0, delta: 'beta' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'alphabet' },
+      },
+      {
+        type: 'session.reasoning.ended',
+        data: { sessionID: 'ses_1', assistantMessageID: 'msg_2', ordinal: 0, text: 'betagamma' },
+      },
+    ]);
+
+    const printed = stdout
+      .replace(/\[\d{4}-\d{2}-\d{2}T[^\]]+\] \[INFO\] \[reasoning\] /g, '')
+      .replace(/\n/g, '');
+    assert.equal(printed, 'alphabetabetgamma', stdout);
+  });
+
+  it('suppresses delta and ended reasoning when streamReasoning is false (AC3)', async () => {
+    const { stdout } = await runStream(
+      [
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'hidden delta' },
+        },
+        {
+          type: 'session.reasoning.ended',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'hidden ended' },
+        },
+      ],
+      { streamReasoning: false },
+    );
+
+    assert.equal(stdout.includes('[reasoning]'), false, stdout);
+    assert.equal(stdout.includes('hidden delta'), false, stdout);
+    assert.equal(stdout.includes('hidden ended'), false, stdout);
+  });
+
+  it('suppresses delta and ended reasoning for false env values (AC3)', async () => {
+    for (const value of ['false', '0', 'off', 'no', ' FALSE ']) {
+      setEnv('AGENTIC_CODE_REVIEWERS_OPENCODE_STREAM_REASONING', value);
+      const { stdout } = await runStream([
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'hidden delta' },
+        },
+        {
+          type: 'session.reasoning.ended',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: 'hidden ended' },
+        },
+      ]);
+
+      assert.equal(stdout.includes('[reasoning]'), false, `${value}: ${stdout}`);
+      assert.equal(stdout.includes('hidden delta'), false, `${value}: ${stdout}`);
+      assert.equal(stdout.includes('hidden ended'), false, `${value}: ${stdout}`);
+    }
+  });
+
+  it('emits no reasoning header for empty or absent ended text and closes an open line (INV1)', async () => {
+    for (const data of [
+      { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, text: '' },
+      { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0 },
+    ]) {
+      const emptyOnly = await runStream([{ type: 'session.reasoning.ended', data }]);
+      assert.equal(emptyOnly.stdout.includes('[reasoning]'), false, JSON.stringify(data));
+      assert.equal(emptyOnly.stdout, '', JSON.stringify(data));
+
+      const afterDelta = await runStream([
+        {
+          type: 'session.reasoning.delta',
+          data: { sessionID: 'ses_1', assistantMessageID: 'msg_1', ordinal: 0, delta: 'partial' },
+        },
+        { type: 'session.reasoning.ended', data },
+      ]);
+      assert.equal(
+        afterDelta.stdout.match(/\[reasoning\]/g)?.length ?? 0,
+        1,
+        afterDelta.stdout,
+      );
+      assert.match(afterDelta.stdout, /\[INFO\] \[reasoning\] partial\n$/);
+    }
+  });
+
+  it('writes only data.text from ended events, never native or metadata records (INV2)', async () => {
+    const { stdout, logs } = await runStream([
+      {
+        type: 'session.reasoning.ended',
+        data: {
+          sessionID: 'ses_1',
+          assistantMessageID: 'msg_1',
+          ordinal: 0,
+          text: 'safe thought',
+          native: { raw: 'NATIVE_SECRET_PAYLOAD' },
+          metadata: { trace: 'METADATA_SECRET_PAYLOAD' },
+        },
+      },
+    ]);
+
+    assert.match(stdout, /\[INFO\] \[reasoning\] safe thought\n$/);
+    assert.equal(stdout.includes('NATIVE_SECRET_PAYLOAD'), false, stdout);
+    assert.equal(stdout.includes('METADATA_SECRET_PAYLOAD'), false, stdout);
+    assert.equal(logs.join('\n').includes('NATIVE_SECRET_PAYLOAD'), false);
+    assert.equal(logs.join('\n').includes('METADATA_SECRET_PAYLOAD'), false);
+  });
+});
