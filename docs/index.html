@@ -17,6 +17,7 @@
   <div class="inner">
     <a href="#" class="logo">Agentic Code Reviewers</a>
     <a href="#about">About</a>
+    <a href="#news">News</a>
     <a href="#how-it-works">How It Works</a>
     <a href="#install">Install & CI</a>
     <a href="#catalog">Skills Catalog</a>
@@ -33,12 +34,60 @@
   <h1>Agentic <span>Code Reviewers</span></h1>
   <p>A portable, multi-agent code review runner for Pull Requests. The LLM execution layer is pluggable (<strong>Cursor SDK</strong>, <strong>OpenCode</strong>, or <strong>OpenCode v2</strong>); the review-only agent posts surgical thread suggestions directly to your PR on GitHub or Azure DevOps.</p>
   <div class="badges">
+    <span class="badge">v0.9.1</span>
     <span class="badge">21 skills</span>
     <span class="badge">Node.js 22.13+</span>
     <span class="badge">GitHub & ADO</span>
     <span class="badge">MIT License</span>
   </div>
 </header>
+
+<section id="news">
+  <h2>Latest Release — v0.9.1</h2>
+  <p style="color: var(--text-muted); margin-bottom: 24px; font-size: 0.95rem; line-height: 1.7;">
+    <strong>January 2027.</strong> v0.9.1 is the first release carrying the nine-spec improvement batch
+    (specs 00003–00011). v0.9.0 was superseded before deploying by a patch fixing a CI-only test failure
+    that had blocked the release branch at v0.8.1.
+  </p>
+  <div class="skill-grid" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Eval Corpus &amp; Calibration</div>
+      <div class="desc"><code>npm run test:eval</code> scores labelled multi-stack fixtures offline (and live in isolated temp repos): per-class precision/recall, prompt/policy hashes, and cost per engine/model/variant/level — replacing anecdote-driven tuning. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/56">PR #56</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Verification Pass</div>
+      <div class="desc">Opt-in <code>--verify-findings</code> runs an independent read-only verifier over publishable findings before posting, with a found-to-posted funnel in console/CI summaries; fail-open on verifier errors. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/52">PR #52</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Base-Ref REVIEW.md Policy</div>
+      <div class="desc">Root <code>REVIEW.md</code> and repo-local <code>--custom-prompt</code> load from the base branch, never from untrusted PR changes — with <code>--stack none</code> support, policy-revision logging, and tamper warnings. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/51">PR #51</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Finding Origin &amp; Kind</div>
+      <div class="desc">Every finding is tagged introduced/pre-existing and important/minor (visible thread tags plus a machine-readable marker); <code>--max-minor</code> caps noise, and pre-existing findings no longer burn round or auto-fix budget. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/57">PR #57</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Review Levels &amp; Cost Guardrails</div>
+      <div class="desc"><code>--review-level quick|standard|deep</code> presets with per-knob overrides, a per-run token budget (over-budget runs stop launching chunks and report <code>partial</code>), and accurate multi-chunk/multi-turn token accounting. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/50">PR #50</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Machine-Readable Report</div>
+      <div class="desc">Opt-in <code>--report-path</code> writes a schema-v1 <code>review-report.json</code> (new findings, still-open bot threads, aggregate counts) so external CI can gate merges with <code>jq</code>. See <a href="workflows.md">docs/workflows.md</a>. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/53">PR #53</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Reusable Consumer Workflow</div>
+      <div class="desc"><code>review-remote.yml@release</code> is now a first-class reusable workflow: all engines at parity, optional SHA-256 verification of <code>run.sh</code>, fork-safe secret handling, <code>workflow_dispatch</code> support, structured job outputs, and optional report artifact upload. See <a href="workflows.md">docs/workflows.md</a>. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/54">PR #54</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Steward Auto-Fix Outcomes</div>
+      <div class="desc">Every auto-fix thread ends <strong>fixed</strong>, <strong>reply-only</strong>, or <strong>skipped</strong> with a reason code; design-level threads receive a reply instead of silence. See <a href="auto-fix.md">docs/auto-fix.md</a>. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/58">PR #58</a></div>
+    </div>
+    <div class="skill-card">
+      <div class="name" style="color: var(--accent);">Large-PR Diff Packing &amp; CI Logs</div>
+      <div class="desc">Oversized diffs pack production code and config first (then tests, then docs) and skip oversized files with a size listing instead of failing; GitHub Actions prompt logs collapse into groups, and OpenCode v2 tool logs show readable tool names and targets. See <a href="flow-analysis.md">docs/flow-analysis.md</a>. <a href="https://github.com/jpolvora/agentic-code-reviewers/pull/49">PR #49</a></div>
+    </div>
+  </div>
+</section>
 
 <section id="about">
   <h2>Product Overview</h2>
