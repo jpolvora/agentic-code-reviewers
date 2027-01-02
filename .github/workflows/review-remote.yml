@@ -1,0 +1,371 @@
+# Reusable workflow — agentic review in consumer repositories.
+# Downloads run.sh (release branch by default), clones the compiled artifacts, and reviews the current checkout.
+#
+# Usage in the consumer repository (.github/workflows/code-review.yml):
+#
+#   name: Code Review
+#   on:
+#     pull_request:
+#       branches: [main]
+#   permissions:
+#     pull-requests: write
+#     contents: read
+#   jobs:
+#     review:
+#       uses: OWNER/agentic-code-reviewers/.github/workflows/review-remote.yml@release
+#       with:
+#         engine: cursor-sdk
+#       secrets:
+#         CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+#
+# OpenCode v1:
+#       with:
+#         engine: opencode
+#         model: opencode-go/deepseek-v4-flash
+#       secrets:
+#         OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+#
+# OpenCode v2 (aliases: opencode2, opencode-2; engine matching is case-insensitive):
+#       with:
+#         engine: opencode-v2
+#         model: ''                      # empty = engine default
+#         report_path: review-report.json   # optional; resolved against the consumer workspace
+#         upload_report_artifact: true      # optional; requires report_path
+#       secrets:
+#         OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+#
+# Caller outputs (needs.<job>.outputs.*): skipped, verdict, open_bot_threads,
+# open_introduced_important, report_path (the last four are empty when no report was produced).
+#
+# Alternative without the reusable workflow: examples/consumer-github-workflow.yml
+name: Review (remote runner)
+
+on:
+  workflow_call:
+    inputs:
+      engine:
+        description: LLM engine (cursor-sdk, opencode, or opencode-v2)
+        type: string
+        default: cursor-sdk
+      model:
+        description: LLM model (empty = engine default)
+        type: string
+        default: ''
+      runner_repository:
+        description: Runner repository (owner/repo)
+        type: string
+        default: jpolvora/agentic-code-reviewers
+      runner_ref:
+        description: Branch or tag of run.sh and the release artifacts
+        type: string
+        default: release
+      source_branch:
+        description: Source branch (empty = PR head)
+        type: string
+        default: ''
+      target_branch:
+        description: Target branch (empty = PR base or main)
+        type: string
+        default: ''
+      pr_number:
+        description: PR number (empty = pull_request event)
+        type: string
+        default: ''
+      score_min:
+        description: Minimum score to publish threads (empty = default 6)
+        type: string
+        default: ''
+      diff_max_bytes:
+        description: Maximum diff bytes embedded in the prompt (empty = default 100000)
+        type: string
+        default: ''
+      variant:
+        description: Model variant / reasoning effort (empty = runner default)
+        type: string
+        default: ''
+      stack:
+        description: Review stack (empty = auto-detect)
+        type: string
+        default: ''
+      custom_prompt:
+        description: Custom prompt file or inline string (requires stack Custom)
+        type: string
+        default: ''
+      include_patterns:
+        description: Comma-separated include globs (empty = stack default)
+        type: string
+        default: ''
+      extra_exclude_patterns:
+        description: Comma-separated extra exclude globs
+        type: string
+        default: ''
+      max_rounds:
+        description: Maximum fix/review rounds (empty = runner default)
+        type: string
+        default: ''
+      timeout_ms:
+        description: Engine timeout in milliseconds (empty = runner default)
+        type: string
+        default: ''
+      parallel_chunks:
+        description: Parallel chunks count (empty = runner default)
+        type: string
+        default: ''
+      verbose:
+        description: Verbose logging flag value (empty = runner default)
+        type: string
+        default: ''
+      runner_sha256:
+        description: Expected SHA-256 of run.sh (empty = skip verification)
+        type: string
+        default: ''
+      verify_findings:
+        description: Enable the verification pass (empty = runner default)
+        type: string
+        default: ''
+      review_policy_ref:
+        description: Review policy ref mode base/head/none (empty = runner default)
+        type: string
+        default: ''
+      review_level:
+        description: Review level preset quick/standard/deep (empty = runner default)
+        type: string
+        default: ''
+      max_minor:
+        description: Maximum minor findings to publish (empty = runner default)
+        type: string
+        default: ''
+      max_tokens_per_run:
+        description: Token budget per run, 0 = disabled (empty = runner default)
+        type: string
+        default: ''
+      report_path:
+        description: Path of the metadata-only review report JSON (empty = disabled)
+        type: string
+        default: ''
+      upload_report_artifact:
+        description: Upload the review report artifact when true (requires report_path)
+        type: boolean
+        default: false
+      report_artifact_name:
+        description: Artifact name for the uploaded review report (empty = review-report)
+        type: string
+        default: ''
+      skip_on_missing_secrets:
+        description: Skip the review cleanly when the required engine secret is absent (fork-friendly)
+        type: boolean
+        default: false
+    outputs:
+      skipped:
+        description: True when the review was skipped because the required engine secret was missing and skip_on_missing_secrets was true
+        value: ${{ jobs.review.outputs.skipped }}
+      verdict:
+        description: Review verdict from the report file (clean or issues; empty when no report was produced)
+        value: ${{ jobs.review.outputs.verdict }}
+      open_bot_threads:
+        description: Open bot thread count from the report counts (empty when no report was produced)
+        value: ${{ jobs.review.outputs.open_bot_threads }}
+      open_introduced_important:
+        description: Open introduced important thread count from the report counts (empty when no report was produced)
+        value: ${{ jobs.review.outputs.open_introduced_important }}
+      report_path:
+        description: Path of the review report file (empty when no report was produced)
+        value: ${{ jobs.review.outputs.report_path }}
+    secrets:
+      CURSOR_API_KEY:
+        required: false
+      OPENCODE_API_KEY:
+        required: false
+      AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN:
+        required: false
+        description: Optional PAT with repo/pull_requests write access for resolveReviewThread (default github.token)
+
+permissions:
+  pull-requests: write
+  contents: read
+
+jobs:
+  review:
+    name: Review (${{ inputs.engine }})
+    runs-on: ubuntu-latest
+    outputs:
+      skipped: ${{ steps.validate-secret.outputs.skipped }}
+      verdict: ${{ steps.publish-report.outputs.verdict }}
+      open_bot_threads: ${{ steps.publish-report.outputs.open_bot_threads }}
+      open_introduced_important: ${{ steps.publish-report.outputs.open_introduced_important }}
+      report_path: ${{ steps.publish-report.outputs.report_path }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Validate engine secret
+        id: validate-secret
+        env:
+          ENGINE_INPUT: ${{ inputs.engine }}
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          SKIP_ON_MISSING_SECRETS: ${{ inputs.skip_on_missing_secrets }}
+        run: |
+          ENGINE_INPUT="${ENGINE_INPUT,,}"
+          ENGINE_INPUT="${ENGINE_INPUT#"${ENGINE_INPUT%%[![:space:]]*}"}"
+          ENGINE_INPUT="${ENGINE_INPUT%"${ENGINE_INPUT##*[![:space:]]}"}"
+          case "$ENGINE_INPUT" in
+            ''|cursor|cursor-sdk)
+              if [ -z "$CURSOR_API_KEY" ]; then
+                if [ "$SKIP_ON_MISSING_SECRETS" = "true" ]; then
+                  echo "::notice::Skipping review: CURSOR_API_KEY secret is missing and skip_on_missing_secrets is true."
+                  echo "skipped=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                echo "::error::Secret CURSOR_API_KEY is required for engine $ENGINE_INPUT."
+                exit 1
+              fi
+              ;;
+            opencode|opencode-v2|opencode2|opencode-2)
+              if [ -z "$OPENCODE_API_KEY" ]; then
+                if [ "$SKIP_ON_MISSING_SECRETS" = "true" ]; then
+                  echo "::notice::Skipping review: OPENCODE_API_KEY secret is missing and skip_on_missing_secrets is true."
+                  echo "skipped=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                echo "::error::Secret OPENCODE_API_KEY is required for engine $ENGINE_INPUT (opencode, opencode-v2, opencode2, opencode-2)."
+                exit 1
+              fi
+              ;;
+          esac
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+
+      - name: Run code reviewer
+        if: steps.validate-secret.outputs.skipped != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
+          REPOSITORY: ${{ github.repository }}
+          AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN: ${{ secrets.AGENTIC_CODE_REVIEWERS_GITHUB_TOKEN || github.token }}
+          AGENTIC_CODE_REVIEWERS_ENGINE: ${{ inputs.engine }}
+          AGENTIC_CODE_REVIEWERS_SCORE_MIN: ${{ inputs.score_min }}
+          AGENTIC_CODE_REVIEWERS_DIFF_MAX_BYTES: ${{ inputs.diff_max_bytes }}
+          AGENTIC_CODE_REVIEWERS_REPO_URL: https://github.com/${{ inputs.runner_repository }}.git
+          AGENTIC_CODE_REVIEWERS_RELEASE_BRANCH: ${{ inputs.runner_ref }}
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          VARIANT: ${{ inputs.variant }}
+          STACK: ${{ inputs.stack }}
+          CUSTOM_PROMPT: ${{ inputs.custom_prompt }}
+          INCLUDE_PATTERNS: ${{ inputs.include_patterns }}
+          EXTRA_EXCLUDE_PATTERNS: ${{ inputs.extra_exclude_patterns }}
+          MAX_ROUNDS: ${{ inputs.max_rounds }}
+          TIMEOUT_MS: ${{ inputs.timeout_ms }}
+          PARALLEL_CHUNKS: ${{ inputs.parallel_chunks }}
+          VERBOSE: ${{ inputs.verbose }}
+          RUNNER_SHA256: ${{ inputs.runner_sha256 }}
+          VERIFY_FINDINGS: ${{ inputs.verify_findings }}
+          REVIEW_POLICY_REF: ${{ inputs.review_policy_ref }}
+          REVIEW_LEVEL: ${{ inputs.review_level }}
+          MAX_MINOR: ${{ inputs.max_minor }}
+          MAX_TOKENS_PER_RUN: ${{ inputs.max_tokens_per_run }}
+          REPORT_PATH: ${{ inputs.report_path }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          INPUT_SOURCE_BRANCH: ${{ inputs.source_branch }}
+          INPUT_TARGET_BRANCH: ${{ inputs.target_branch }}
+          SOURCE_BRANCH: ${{ inputs.source_branch || github.head_ref }}
+          TARGET_BRANCH: ${{ inputs.target_branch || github.event.pull_request.base.ref || 'main' }}
+          RUNNER_SCRIPT_URL: https://raw.githubusercontent.com/${{ inputs.runner_repository }}/${{ inputs.runner_ref }}/run.sh
+          RUNNER_MODEL: ${{ inputs.model }}
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            case "$PR_NUMBER" in
+              ''|*[!0-9]*)
+                echo "::error::inputs.pr_number must be numeric (got '$PR_NUMBER')."
+                exit 1
+                ;;
+            esac
+          fi
+
+          if [ -n "$PR_NUMBER" ] && [ -n "$INPUT_PR_NUMBER" ] && { [ -z "$SOURCE_BRANCH" ] || [ -z "$TARGET_BRANCH" ] || [ -z "$INPUT_SOURCE_BRANCH" ] || [ -z "$INPUT_TARGET_BRANCH" ]; }; then
+            PR_JSON="$(gh pr view "$PR_NUMBER" --repo "$REPOSITORY" --json headRefName,baseRefName)"
+            if [ -z "$SOURCE_BRANCH" ] || [ -z "$INPUT_SOURCE_BRANCH" ]; then
+              SOURCE_BRANCH="$(printf '%s' "$PR_JSON" | jq -r .headRefName)"
+            fi
+            if [ -z "$TARGET_BRANCH" ] || [ -z "$INPUT_TARGET_BRANCH" ]; then
+              TARGET_BRANCH="$(printf '%s' "$PR_JSON" | jq -r .baseRefName)"
+            fi
+          fi
+
+          MODEL_ARGS=()
+          if [ -n "$RUNNER_MODEL" ]; then
+            MODEL_ARGS=(--model "$RUNNER_MODEL")
+          fi
+
+          EXTRA_ARGS=()
+          if [ "$VARIANT" != '' ]; then EXTRA_ARGS+=(--variant "$VARIANT"); fi
+          if [ "$STACK" != '' ]; then EXTRA_ARGS+=(--stack "$STACK"); fi
+          if [ "$CUSTOM_PROMPT" != '' ]; then EXTRA_ARGS+=(--custom-prompt "$CUSTOM_PROMPT"); fi
+          if [ "$INCLUDE_PATTERNS" != '' ]; then EXTRA_ARGS+=(--include-patterns "$INCLUDE_PATTERNS"); fi
+          if [ "$EXTRA_EXCLUDE_PATTERNS" != '' ]; then export AGENTIC_CODE_REVIEWERS_EXTRA_EXCLUDE_PATTERNS="$EXTRA_EXCLUDE_PATTERNS"; fi
+          if [ "$MAX_ROUNDS" != '' ]; then EXTRA_ARGS+=(--max-rounds "$MAX_ROUNDS"); fi
+          if [ "$TIMEOUT_MS" != '' ]; then EXTRA_ARGS+=(--timeout-ms "$TIMEOUT_MS"); fi
+          if [ "$PARALLEL_CHUNKS" != '' ]; then export AGENTIC_CODE_REVIEWERS_PARALLEL_CHUNKS="$PARALLEL_CHUNKS"; fi
+          if [ "$VERBOSE" != '' ]; then export AGENTIC_CODE_REVIEWERS_VERBOSE="$VERBOSE"; fi
+          if [ "$VERIFY_FINDINGS" != '' ]; then EXTRA_ARGS+=("--verify-findings=$VERIFY_FINDINGS"); fi
+          if [ "$REVIEW_POLICY_REF" != '' ]; then EXTRA_ARGS+=(--review-policy-ref "$REVIEW_POLICY_REF"); fi
+          if [ "$REVIEW_LEVEL" != '' ]; then EXTRA_ARGS+=(--review-level "$REVIEW_LEVEL"); fi
+          if [ "$MAX_MINOR" != '' ]; then EXTRA_ARGS+=(--max-minor "$MAX_MINOR"); fi
+          if [ "$MAX_TOKENS_PER_RUN" != '' ]; then EXTRA_ARGS+=(--max-tokens-per-run "$MAX_TOKENS_PER_RUN"); fi
+          REPORT_PATH="${REPORT_PATH#"${REPORT_PATH%%[![:space:]]*}"}"
+          REPORT_PATH="${REPORT_PATH%"${REPORT_PATH##*[![:space:]]}"}"
+          if [ "$REPORT_PATH" != '' ]; then
+            case "$REPORT_PATH" in
+              /*) ;;
+              *) REPORT_PATH="$GITHUB_WORKSPACE/$REPORT_PATH" ;;
+            esac
+            EXTRA_ARGS+=(--report-path "$REPORT_PATH")
+          fi
+
+          RUNNER_SCRIPT="$(mktemp)"
+          curl -fsSL -o "$RUNNER_SCRIPT" "$RUNNER_SCRIPT_URL"
+          if [ "$RUNNER_SHA256" != '' ]; then
+            printf '%s  %s\n' "$RUNNER_SHA256" "$RUNNER_SCRIPT" | sha256sum -c -
+          fi
+
+          bash "$RUNNER_SCRIPT" \
+            --engine "$AGENTIC_CODE_REVIEWERS_ENGINE" \
+            "${MODEL_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}" \
+            --gh \
+            --pr-id "$PR_NUMBER" \
+            --source-branch "$SOURCE_BRANCH" \
+            --target-branch "$TARGET_BRANCH"
+
+      - name: Publish review report outputs
+        id: publish-report
+        if: steps.validate-secret.outputs.skipped != 'true'
+        env:
+          REPORT_PATH: ${{ inputs.report_path }}
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          REPORT_PATH="${REPORT_PATH#"${REPORT_PATH%%[![:space:]]*}"}"
+          REPORT_PATH="${REPORT_PATH%"${REPORT_PATH##*[![:space:]]}"}"
+          case "$REPORT_PATH" in
+            ''|/*) ;;
+            *) REPORT_PATH="$WORKSPACE/$REPORT_PATH" ;;
+          esac
+          if [ -n "$REPORT_PATH" ] && [ -f "$REPORT_PATH" ]; then
+            echo "verdict=$(jq -r '.verdict // empty' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
+            echo "open_bot_threads=$(jq -r '.counts.openBotTotal // 0' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
+            echo "open_introduced_important=$(jq -r '.counts.openIntroducedImportant // 0' "$REPORT_PATH")" >> "$GITHUB_OUTPUT"
+            echo "report_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload review report artifact
+        if: ${{ inputs.upload_report_artifact == true && steps.validate-secret.outputs.skipped != 'true' && steps.publish-report.outputs.report_path != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.report_artifact_name || 'review-report' }}
+          path: ${{ steps.publish-report.outputs.report_path }}

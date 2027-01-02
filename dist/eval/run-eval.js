@@ -1,0 +1,799 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync, } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { scoreCorpus, } from './score.js';
+import { getReviewLevelPreset, getStackConfig, resolveScoreMinForReviewLevel } from '../config.js';
+const FORBIDDEN_FILES = new Set(['manifest.json', 'SEED-ISSUES.md', 'expected-scenarios.json']);
+const EVAL_CLASSES = new Set(['introduced-bug', 'false-positive-bait', 'pre-existing', 'minor', 'clean']);
+function validateManifestFiles(files, field, scenarioId, source) {
+    const seenPaths = new Set();
+    for (const entry of files) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entries must be objects declaring path and content`);
+        }
+        const { path, content } = entry;
+        if (typeof path !== 'string' || !path.trim()) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry must declare a non-empty string path`);
+        }
+        if (typeof content !== 'string') {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry ${path} must declare string content`);
+        }
+        if (isAbsolute(path) ||
+            /^[A-Za-z]:[\\/]/.test(path) ||
+            path.startsWith('\\\\') ||
+            path.split(/[\\/]/).includes('..')) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry path must be a safe relative path: ${path}`);
+        }
+        if (FORBIDDEN_FILES.has(basename(path))) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} entry must not materialize answer-key file: ${path}`);
+        }
+        if (seenPaths.has(path)) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenarioId} ${field} declares duplicate path ${path}`);
+        }
+        seenPaths.add(path);
+    }
+}
+export function validateEvalManifest(manifest, source) {
+    if (!manifest ||
+        typeof manifest !== 'object' ||
+        Array.isArray(manifest) ||
+        !Number.isInteger(manifest.version) ||
+        !Array.isArray(manifest.scenarios) ||
+        manifest.scenarios.length === 0) {
+        throw new Error(`Invalid eval manifest at ${source}: version and non-empty scenarios array are mandatory`);
+    }
+    const seenScenarioIds = new Set();
+    for (const scenario of manifest.scenarios) {
+        if (!scenario || typeof scenario !== 'object' || Array.isArray(scenario)) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario entry must be an object declaring id, class and stack`);
+        }
+        if (typeof scenario.id !== 'string' ||
+            !scenario.id ||
+            !EVAL_CLASSES.has(scenario.class) ||
+            typeof scenario.stack !== 'string' ||
+            !scenario.stack) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id ?? '(missing id)'} must declare id, valid class and stack`);
+        }
+        if (seenScenarioIds.has(scenario.id)) {
+            throw new Error(`Invalid eval manifest at ${source}: duplicate scenario id ${scenario.id}`);
+        }
+        seenScenarioIds.add(scenario.id);
+        for (const field of ['includePatterns', 'excludePatterns']) {
+            const patterns = scenario[field];
+            if (patterns !== undefined &&
+                (!Array.isArray(patterns) ||
+                    patterns.some((pattern) => typeof pattern !== 'string' || !pattern.trim()))) {
+                throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} ${field} must be an array of non-empty strings`);
+            }
+        }
+        if (!Array.isArray(scenario.baseFiles) || scenario.baseFiles.length === 0) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare baseFiles`);
+        }
+        if (!Array.isArray(scenario.headFiles) || scenario.headFiles.length === 0) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare headFiles`);
+        }
+        validateManifestFiles(scenario.baseFiles, 'baseFiles', scenario.id, source);
+        validateManifestFiles(scenario.headFiles, 'headFiles', scenario.id, source);
+        if (scenario.reviewPolicy !== undefined && typeof scenario.reviewPolicy !== 'string') {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} reviewPolicy must be a string`);
+        }
+        if (scenario.lineTolerance !== undefined &&
+            (!Number.isInteger(scenario.lineTolerance) || scenario.lineTolerance < 0)) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} lineTolerance must be a non-negative integer`);
+        }
+        if (!Array.isArray(scenario.expectations) || scenario.expectations.length === 0) {
+            throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} must declare expectations`);
+        }
+        for (const expectation of scenario.expectations) {
+            if (!expectation || typeof expectation !== 'object' || Array.isArray(expectation)) {
+                throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must be an object declaring file, lineTolerance and mustPost or mustNotPost`);
+            }
+            for (const lineField of ['line', 'lineNumber']) {
+                const lineValue = expectation[lineField];
+                if (lineValue !== undefined && (!Number.isInteger(lineValue) || lineValue < 1)) {
+                    throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} expectation ${lineField} must be a positive integer`);
+                }
+            }
+            for (const flagField of ['mustPost', 'mustNotPost']) {
+                const flagValue = expectation[flagField];
+                if (flagValue !== undefined && typeof flagValue !== 'boolean') {
+                    throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} expectation ${flagField} must be a boolean`);
+                }
+            }
+            const lineTolerance = expectation.lineTolerance ?? scenario.lineTolerance;
+            if (typeof expectation.file !== 'string' || !expectation.file.trim() || typeof lineTolerance !== 'number' || !Number.isInteger(lineTolerance) || lineTolerance < 0) {
+                throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare file and non-negative integer lineTolerance`);
+            }
+            if (expectation.mustPost === true && expectation.mustNotPost === true) {
+                throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must not declare both mustPost and mustNotPost`);
+            }
+            if (expectation.mustPost !== true && expectation.mustNotPost !== true) {
+                throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} expectation must declare mustPost or mustNotPost (mandatory expectation)`);
+            }
+            if (scenario.class === 'introduced-bug' && expectation.mustPost !== true) {
+                throw new Error(`Invalid eval manifest at ${source}: scenario ${scenario.id} introduced-bug expectation must declare mandatory mustPost`);
+            }
+        }
+    }
+}
+function loadManifest(options, hostCwd) {
+    if (options.manifest) {
+        validateEvalManifest(options.manifest, 'options.manifest');
+        return options.manifest;
+    }
+    const manifestPath = options.manifestPath
+        ? isAbsolute(options.manifestPath)
+            ? options.manifestPath
+            : resolve(hostCwd, options.manifestPath)
+        : join(hostCwd, 'fixtures/eval/manifest.json');
+    let parsed;
+    try {
+        parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    }
+    catch (error) {
+        throw new Error(`Invalid eval manifest at ${manifestPath}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    validateEvalManifest(parsed, manifestPath);
+    return parsed;
+}
+function normalizeManifestFile(entry) {
+    if (typeof entry === 'string')
+        return { path: entry, content: '' };
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+        return { path: '', content: '' };
+    const record = entry;
+    return { path: String(record.path ?? ''), content: String(record.content ?? '') };
+}
+function assertSafeTargetPath(tempDir, relativePath) {
+    if (!relativePath || isAbsolute(relativePath) || relativePath.split(/[\\/]/).includes('..')) {
+        throw new Error(`Invalid eval scenario file path: ${relativePath}`);
+    }
+    if (FORBIDDEN_FILES.has(basename(relativePath))) {
+        throw new Error(`Eval scenario must not materialize answer-key file: ${relativePath}`);
+    }
+    const destination = resolve(tempDir, relativePath);
+    if (destination !== tempDir && !destination.startsWith(`${tempDir}/`)) {
+        throw new Error(`Eval scenario file escapes temp repository: ${relativePath}`);
+    }
+    return destination;
+}
+/** Unified diff reconstructed from a scenario's baseFiles/headFiles via `git diff --no-index` (exact parity with live `git diff HEAD~1 HEAD`). */
+export function buildScenarioDiffText(scenario) {
+    const toMap = (files) => {
+        const map = new Map();
+        if (!Array.isArray(files))
+            return map;
+        for (const entry of files) {
+            const normalized = normalizeManifestFile(entry);
+            if (normalized.path)
+                map.set(normalized.path, normalized.content);
+        }
+        return map;
+    };
+    const base = toMap(scenario.baseFiles);
+    const head = toMap(scenario.headFiles);
+    const paths = [...new Set([...base.keys(), ...head.keys()])].sort();
+    if (paths.length === 0)
+        return '';
+    const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-diff-'));
+    try {
+        const chunks = [];
+        for (const filePath of paths) {
+            const baseContent = base.get(filePath);
+            const headContent = head.get(filePath);
+            if (baseContent === headContent)
+                continue;
+            const baseFile = baseContent === undefined ? '/dev/null' : join(tempDir, 'base');
+            const headFile = headContent === undefined ? '/dev/null' : join(tempDir, 'head');
+            if (baseContent !== undefined)
+                writeFileSync(baseFile, baseContent, 'utf8');
+            if (headContent !== undefined)
+                writeFileSync(headFile, headContent, 'utf8');
+            const result = spawnSync('git', ['diff', '--no-index', '--no-color', '--unified=3', '--', baseFile, headFile], { cwd: tempDir, env: envWithoutGit(), encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+            if (result.status !== 0 && result.status !== 1) {
+                throw new Error(`git diff failed for ${filePath}: ${result.stderr || result.error?.message}`);
+            }
+            if (!result.stdout)
+                continue;
+            const lines = result.stdout.split('\n');
+            const hunkStart = lines.findIndex((line) => line.startsWith('@@ '));
+            if (hunkStart < 0)
+                continue;
+            chunks.push(`diff --git a/${filePath} b/${filePath}`);
+            chunks.push(baseContent === undefined ? '--- /dev/null' : `--- a/${filePath}`);
+            chunks.push(headContent === undefined ? '+++ /dev/null' : `+++ b/${filePath}`);
+            chunks.push(...lines.slice(hunkStart).filter((_, idx, arr) => !(idx === arr.length - 1 && arr[idx] === '')));
+        }
+        return chunks.length > 0 ? `${chunks.join('\n')}\n` : '';
+    }
+    finally {
+        rmSync(tempDir, { recursive: true, force: true });
+    }
+}
+function withScenarioDiff(scenario, capture) {
+    const reconstructed = buildScenarioDiffText(scenario);
+    if (typeof capture === 'string' || capture === undefined) {
+        return { output: capture ?? '', diffText: reconstructed };
+    }
+    const supplied = capture.diffText ?? capture.diff;
+    return { ...capture, diffText: supplied !== undefined && supplied !== '' ? supplied : reconstructed };
+}
+function parseCaptureJsonObject(text) {
+    try {
+        const parsed = JSON.parse(text);
+        if (parsed &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed) &&
+            ('output' in parsed || 'text' in parsed || 'content' in parsed || 'fullText' in parsed)) {
+            return parsed;
+        }
+    }
+    catch {
+        // Plain-text capture.
+    }
+    return null;
+}
+function writeScenarioFiles(tempDir, files, scenario) {
+    const entries = Array.isArray(files) ? files.map(normalizeManifestFile) : [];
+    for (const entry of entries) {
+        if (!entry.path)
+            continue;
+        const destination = assertSafeTargetPath(tempDir, entry.path);
+        mkdirSync(dirname(destination), { recursive: true });
+        writeFileSync(destination, entry.content);
+    }
+    const reviewPolicy = typeof scenario.reviewPolicy === 'string' ? scenario.reviewPolicy : '';
+    if (reviewPolicy) {
+        writeFileSync(join(tempDir, 'REVIEW.md'), reviewPolicy);
+    }
+}
+function clearWorktree(tempDir) {
+    for (const entry of readdirSync(tempDir)) {
+        if (entry === '.git')
+            continue;
+        rmSync(join(tempDir, entry), { recursive: true, force: true });
+    }
+}
+/** Environment without Git scoping variables (GIT_DIR, GIT_INDEX_FILE, …): a host hook/worktree must never redirect temp-repo git calls. */
+function envWithoutGit(base = process.env) {
+    const env = { ...base };
+    for (const key of Object.keys(env)) {
+        if (key.startsWith('GIT_'))
+            delete env[key];
+    }
+    return env;
+}
+function git(tempDir, args) {
+    return execFileSync('git', args, { cwd: tempDir, encoding: 'utf8', env: envWithoutGit() });
+}
+function materializeScenario(tempDir, scenario) {
+    git(tempDir, ['init', '-q', '-b', 'main']);
+    git(tempDir, ['config', 'user.email', 'eval@example.invalid']);
+    git(tempDir, ['config', 'user.name', 'Eval Runner']);
+    writeScenarioFiles(tempDir, scenario.baseFiles, scenario);
+    git(tempDir, ['add', '-A']);
+    git(tempDir, ['commit', '-q', '--allow-empty', '-m', 'base']);
+    clearWorktree(tempDir);
+    git(tempDir, ['checkout', '-q', '-b', 'eval-head']);
+    writeScenarioFiles(tempDir, scenario.headFiles, scenario);
+    git(tempDir, ['add', '-A']);
+    git(tempDir, ['commit', '-q', '--allow-empty', '-m', 'head']);
+}
+/**
+ * Host env knobs that would alter the live review without appearing in the
+ * recorded configuration are stripped by prefix, not by a partial denylist:
+ * every `AGENTIC_CODE_REVIEWERS_*` behavior knob (and every `GIT_*` scoping
+ * variable) is removed, so future knobs cannot leak either. The non-prefixed
+ * CI variables `loadConfig` reads for provider/PR context — the `SYSTEM_*`
+ * family (SYSTEM_PULLREQUEST_*, SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECT,
+ * SYSTEM_ACCESSTOKEN, …), every `GITHUB_*` variable except the `GITHUB_TOKEN`
+ * credential (GITHUB_ACTIONS, GITHUB_REPOSITORY, GITHUB_REF, …), plus
+ * `BUILD_REPOSITORY_NAME` and `TF_BUILD` — are removed too, so a PR pipeline
+ * cannot redirect the temp-repo review or inject host PR context. Credentials
+ * pass through: the prefixed PAT/GitHub tokens below plus the unprefixed
+ * `CURSOR_API_KEY` / `OPENCODE_API_KEY` / `GITHUB_TOKEN` / `GH_TOKEN`.
+ */
+const LIVE_ENV_CREDENTIAL_SUFFIXES = new Set(['AZURE_DEVOPS_PAT', 'GITHUB_TOKEN']);
+const LIVE_ENV_CI_VARIABLES = new Set(['BUILD_REPOSITORY_NAME', 'TF_BUILD']);
+export function sanitizedLiveEnv() {
+    const env = envWithoutGit();
+    for (const key of Object.keys(env)) {
+        if (LIVE_ENV_CI_VARIABLES.has(key) || key.startsWith('SYSTEM_')) {
+            delete env[key];
+            continue;
+        }
+        if (key.startsWith('GITHUB_') && key !== 'GITHUB_TOKEN') {
+            delete env[key];
+            continue;
+        }
+        if (!key.startsWith('AGENTIC_CODE_REVIEWERS_'))
+            continue;
+        const suffix = key.slice('AGENTIC_CODE_REVIEWERS_'.length);
+        if (!LIVE_ENV_CREDENTIAL_SUFFIXES.has(suffix))
+            delete env[key];
+    }
+    return env;
+}
+export const EMPTY_TOKEN_METRICS = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalTokens: 0,
+};
+function num(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+function tokenMetricsFromRecord(record) {
+    const inputTokens = num(record.inputTokens) || num(record.input_tokens) || num(record.input) || num(record.promptTokens) || num(record.prompt_tokens);
+    const outputTokens = num(record.outputTokens) || num(record.output_tokens) || num(record.output) || num(record.completionTokens) || num(record.completion_tokens);
+    const cacheReadTokens = num(record.cacheReadTokens) || num(record.cache_read_tokens) || num(record.cacheRead) || num(record.cache_read);
+    const cacheWriteTokens = num(record.cacheWriteTokens) || num(record.cache_write_tokens) || num(record.cacheWrite) || num(record.cache_write);
+    const explicitTotal = num(record.totalTokens) || num(record.total_tokens) || num(record.total);
+    return {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        totalTokens: explicitTotal || inputTokens + outputTokens,
+    };
+}
+function isZeroTokens(tokens) {
+    return tokens.totalTokens === 0 && tokens.inputTokens === 0 && tokens.outputTokens === 0;
+}
+function parseTokenLinesFromOutput(output) {
+    const read = (label) => {
+        const match = new RegExp(`${label}:\\s*([0-9][0-9.,]*)`).exec(output);
+        if (!match)
+            return 0;
+        return Number.parseInt(match[1].replace(/[.,]/g, ''), 10) || 0;
+    };
+    const inputTokens = read('Tokens input');
+    const outputTokens = read('Tokens output');
+    const explicitTotal = read('Tokens total');
+    return {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens: read('Cache read'),
+        cacheWriteTokens: read('Cache write'),
+        totalTokens: explicitTotal || inputTokens + outputTokens,
+    };
+}
+function extractRunnerTokens(result, output) {
+    if (result && typeof result === 'object') {
+        const record = result;
+        for (const key of ['metrics', 'tokens', 'tokenUsage', 'usage']) {
+            const value = record[key];
+            if (typeof value === 'number' && value > 0) {
+                return { ...EMPTY_TOKEN_METRICS, totalTokens: value };
+            }
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                const tokens = tokenMetricsFromRecord(value);
+                if (!isZeroTokens(tokens))
+                    return tokens;
+            }
+        }
+    }
+    return parseTokenLinesFromOutput(output);
+}
+function aggregateTokens(runs) {
+    const total = { ...EMPTY_TOKEN_METRICS };
+    for (const run of runs) {
+        total.inputTokens += run.tokens.inputTokens;
+        total.outputTokens += run.tokens.outputTokens;
+        total.cacheReadTokens += run.tokens.cacheReadTokens;
+        total.cacheWriteTokens += run.tokens.cacheWriteTokens;
+        total.totalTokens += run.tokens.totalTokens;
+    }
+    return total;
+}
+function metricsRecordFromTokens(tokens) {
+    const metrics = {
+        input_tokens: tokens.inputTokens,
+        output_tokens: tokens.outputTokens,
+        total_tokens: tokens.totalTokens,
+    };
+    if (tokens.cacheReadTokens > 0)
+        metrics.cache_read_tokens = tokens.cacheReadTokens;
+    if (tokens.cacheWriteTokens > 0)
+        metrics.cache_write_tokens = tokens.cacheWriteTokens;
+    return metrics;
+}
+async function defaultReviewRunner(context) {
+    const tsxBin = join(context.hostCwd, 'node_modules/.bin/tsx');
+    const entry = join(context.hostCwd, 'src/index.ts');
+    if (!existsSync(tsxBin)) {
+        throw new Error(`Cannot run live eval: reviewer CLI tsx not found at ${tsxBin}`);
+    }
+    const output = execFileSync(tsxBin, [entry, ...context.argv], {
+        cwd: context.cwd,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        env: sanitizedLiveEnv(),
+    });
+    return { output };
+}
+function readOfflineCaptures(options, hostCwd, manifest) {
+    const byId = new Map(manifest.scenarios.map((s) => [s.id, s]));
+    const normalize = (scenarioId, capture) => {
+        const scenario = byId.get(scenarioId);
+        return scenario ? withScenarioDiff(scenario, capture) : typeof capture === 'string' || capture === undefined ? { output: capture ?? '' } : capture;
+    };
+    if (options.captures instanceof Map) {
+        return Object.fromEntries([...options.captures].map(([id, capture]) => [id, normalize(id, capture)]));
+    }
+    if (options.captures) {
+        return Object.fromEntries(Object.entries(options.captures).map(([id, capture]) => [id, normalize(id, capture)]));
+    }
+    if (options.outputText) {
+        const parsed = parseCaptureJsonObject(options.outputText);
+        return Object.fromEntries(manifest.scenarios.map((s) => [s.id, withScenarioDiff(s, parsed ? parsed : options.outputText)]));
+    }
+    if (!options.output)
+        return {};
+    const outputPath = isAbsolute(options.output) ? options.output : resolve(hostCwd, options.output);
+    if (!existsSync(outputPath))
+        throw new Error(`Eval capture not found: ${outputPath}`);
+    if (!statSync(outputPath).isDirectory()) {
+        const text = readFileSync(outputPath, 'utf8');
+        const parsed = parseCaptureJsonObject(text);
+        return Object.fromEntries(manifest.scenarios.map((s) => [s.id, withScenarioDiff(s, parsed ? parsed : text)]));
+    }
+    const captures = {};
+    for (const entry of readdirSync(outputPath).sort()) {
+        const scenarioId = entry.slice(0, entry.length - extname(entry).length);
+        const fullPath = join(outputPath, entry);
+        if (statSync(fullPath).isFile()) {
+            const text = readFileSync(fullPath, 'utf8');
+            const parsed = parseCaptureJsonObject(text);
+            captures[scenarioId] = normalize(scenarioId, parsed ? parsed : text);
+        }
+    }
+    return captures;
+}
+function computePromptHash(hostCwd) {
+    let text = '';
+    try {
+        text =
+            readFileSync(join(hostCwd, 'skills/SYSTEM_PROMPT.md'), 'utf8') +
+                readFileSync(join(hostCwd, 'skills/CODE_REVIEW.md'), 'utf8');
+    }
+    catch {
+        text = '';
+    }
+    return createHash('sha256').update(text).digest('hex');
+}
+/**
+ * Flat capture key for one scenario under one measured configuration:
+ * `<engine>|<model>|<variant>|<reviewLevel>|<scoreMin>|<promptHash>|<policyHash>::<scenarioId>`.
+ * scoreMin resolves through the review-level preset (explicit > preset > 6)
+ * exactly as in resolveConfigurations, so keys built from raw inputs match
+ * keys built from resolved configurations; promptHash/policyHash default to
+ * '' when the caller did not supply them.
+ */
+export function evalConfigurationCaptureKey(config, scenarioId) {
+    const engine = config.engine ?? 'cursor-sdk';
+    const model = config.model ?? '';
+    const variant = config.variant ?? '';
+    const reviewLevel = config.reviewLevel ?? 'standard';
+    const scoreMin = resolveScoreMinForReviewLevel(reviewLevel, config.scoreMin);
+    const promptHash = config.promptHash ?? '';
+    const policyHash = config.policyHash ?? '';
+    return `${engine}|${model}|${variant}|${reviewLevel}|${scoreMin}|${promptHash}|${policyHash}::${scenarioId}`;
+}
+function resolveConfigurations(options, hostCwd) {
+    const promptHash = computePromptHash(hostCwd);
+    const inputs = options.configurations && options.configurations.length > 0
+        ? options.configurations
+        : [options];
+    const configurations = inputs.map((input) => {
+        const reviewLevel = input.reviewLevel ?? options.reviewLevel ?? 'standard';
+        // Fail fast on an unknown level before any scoring/live run (same contract as loadConfig).
+        getReviewLevelPreset(reviewLevel);
+        return {
+            engine: input.engine ?? options.engine ?? 'cursor-sdk',
+            model: input.model ?? options.model ?? '',
+            variant: input.variant ?? options.variant ?? '',
+            reviewLevel,
+            scoreMin: resolveScoreMinForReviewLevel(reviewLevel, input.scoreMin ?? options.scoreMin),
+            promptHash: input.promptHash ?? options.promptHash ?? promptHash,
+            policyHash: input.policyHash ?? options.policyHash,
+            capturePromptHash: input.promptHash ?? options.promptHash ?? '',
+        };
+    });
+    configurations.sort((a, b) => a.engine.localeCompare(b.engine) ||
+        a.model.localeCompare(b.model) ||
+        a.variant.localeCompare(b.variant) ||
+        a.reviewLevel.localeCompare(b.reviewLevel) ||
+        a.scoreMin - b.scoreMin ||
+        a.promptHash.localeCompare(b.promptHash) ||
+        (a.policyHash ?? '').localeCompare(b.policyHash ?? ''));
+    return configurations;
+}
+function readPerConfigurationCaptures(options, configurations, manifest) {
+    const flat = options.captures instanceof Map
+        ? Object.fromEntries(options.captures)
+        : options.captures
+            ? { ...options.captures }
+            : null;
+    if (!flat) {
+        throw new Error('Invalid eval captures: multiple configurations require per-configuration captures keyed by evalConfigurationCaptureKey');
+    }
+    return configurations.map((config) => {
+        // Keys are built from the caller-supplied prompt hash (capturePromptHash),
+        // not the computed report hash, so keys built from raw input configurations match.
+        const keyConfig = { ...config, promptHash: config.capturePromptHash };
+        const perConfiguration = {};
+        for (const scenario of manifest.scenarios) {
+            const key = evalConfigurationCaptureKey(keyConfig, scenario.id);
+            if (key in flat)
+                perConfiguration[scenario.id] = withScenarioDiff(scenario, flat[key]);
+        }
+        if (Object.keys(perConfiguration).length === 0) {
+            throw new Error(`Invalid eval captures: configuration ${evalConfigurationCaptureKey(keyConfig, '').slice(0, -2)} has no per-configuration captures; refusing to reuse another configuration's captures`);
+        }
+        return perConfiguration;
+    });
+}
+function cloneScore(score) {
+    return JSON.parse(JSON.stringify(score));
+}
+/** Human-readable calibration summary table (one row per measured configuration). */
+export function formatEvalReportSummary(report) {
+    const lines = [
+        '| engine | model | variant | reviewLevel | scoreMin | precision | recall | posted | missed | falsePositives | totalTokens | wallTimeMs |',
+        '|---|---|---|---|---|---|---|---|---|---|---|---|',
+    ];
+    for (const entry of report.configurations) {
+        lines.push(`| ${entry.engine} | ${entry.model} | ${entry.variant} | ${entry.reviewLevel} | ${entry.scoreMin} | ${entry.totals.precision} | ${entry.totals.recall} | ${entry.totals.posted} | ${entry.totals.missed} | ${entry.totals.falsePositives} | ${entry.tokens.totalTokens} | ${entry.wallTimeMs} |`);
+    }
+    return lines.join('\n');
+}
+export const renderEvalSummaryTable = formatEvalReportSummary;
+function toReport(scores, mode, configurations, runsByConfiguration = []) {
+    const entries = configurations.map(({ capturePromptHash: _capturePromptHash, ...config }, index) => {
+        const score = cloneScore(scores[index]);
+        const runs = runsByConfiguration[index] ?? [];
+        const tokens = aggregateTokens(runs);
+        const wallTimeMs = runs.reduce((sum, run) => sum + run.wallTimeMs, 0);
+        const runByScenario = new Map(runs.map((run) => [run.scenarioId, run]));
+        const results = score.results.map((result) => {
+            const run = runByScenario.get(result.scenarioId);
+            return run
+                ? { ...result, tokens: run.tokens, wallTimeMs: run.wallTimeMs }
+                : { ...result, tokens: { ...EMPTY_TOKEN_METRICS }, wallTimeMs: 0 };
+        });
+        return {
+            ...config,
+            tokens,
+            metrics: metricsRecordFromTokens(tokens),
+            wallTimeMs,
+            totalWallTimeMs: wallTimeMs,
+            scenarios: runs,
+            byClass: score.byClass,
+            classes: score.byClass,
+            perClass: score.byClass,
+            results,
+            totals: score.totals,
+        };
+    });
+    const primary = entries[0];
+    const primaryScore = scores[0];
+    const report = {
+        ...primaryScore,
+        results: primary.results,
+        engine: primary.engine,
+        model: primary.model,
+        variant: primary.variant,
+        reviewLevel: primary.reviewLevel,
+        scoreMin: primary.scoreMin,
+        promptHash: primary.promptHash,
+        tokens: primary.tokens,
+        metrics: primary.metrics,
+        wallTimeMs: primary.wallTimeMs,
+        totalWallTimeMs: primary.totalWallTimeMs,
+        scenarios: primary.scenarios,
+        summaryTable: '',
+        ...(primary.policyHash !== undefined ? { policyHash: primary.policyHash } : {}),
+        configurations: entries,
+        byClass: primaryScore.byClass,
+        classes: primaryScore.byClass,
+        perClass: primaryScore.byClass,
+        mode,
+    };
+    report.summaryTable = formatEvalReportSummary(report);
+    return report;
+}
+function stringArrayField(scenario, field) {
+    const value = scenario[field];
+    if (!Array.isArray(value))
+        return [];
+    return value.filter((item) => typeof item === 'string' && item.trim().length > 0);
+}
+function resolveScenarioStack(stack) {
+    if (typeof stack !== 'string' || !stack.trim())
+        return undefined;
+    const normalized = stack.trim().toLowerCase();
+    if (normalized === 'node/ts' || normalized === 'node/typescript')
+        return 'typescript';
+    if (normalized === 'yaml' || normalized === 'yml' || normalized === 'node/yaml' || normalized === 'node/yml') {
+        return 'none';
+    }
+    const stackConfig = getStackConfig(normalized);
+    // Unknown or prompt-less custom stacks fall back to the generic stack so the
+    // CLI keeps the scenario's explicit include patterns instead of resetting
+    // them on ABP/Angular fallback.
+    if (!stackConfig || stackConfig.name === 'Custom')
+        return 'none';
+    return stackConfig.name;
+}
+function buildLiveArgv(tempDir, scenario, config) {
+    const argv = ['--dry-run', '--repo-root', tempDir, '--target-branch', 'main'];
+    const stack = resolveScenarioStack(scenario.stack);
+    if (stack)
+        argv.push('--stack', stack);
+    const includePatterns = stringArrayField(scenario, 'includePatterns');
+    if (includePatterns.length > 0)
+        argv.push('--include-patterns', includePatterns.join(','));
+    const excludePatterns = stringArrayField(scenario, 'excludePatterns');
+    if (excludePatterns.length > 0)
+        argv.push('--exclude-patterns', excludePatterns.join(','));
+    if (config.engine)
+        argv.push('--engine', config.engine);
+    if (config.model)
+        argv.push('--model', config.model);
+    if (config.variant)
+        argv.push('--variant', config.variant);
+    if (config.reviewLevel)
+        argv.push('--review-level', config.reviewLevel);
+    argv.push('--score-min', String(config.scoreMin));
+    return argv;
+}
+export async function runEval(options = {}) {
+    const hostCwd = resolve(options.cwd ?? process.cwd());
+    const manifest = loadManifest(options, hostCwd);
+    const configurations = resolveConfigurations(options, hostCwd);
+    const scoreOptionsFor = (config) => ({
+        scoreMin: config.scoreMin,
+        safeOutputs: options.safeOutputs ?? true,
+    });
+    if (!options.live) {
+        if (configurations.length > 1) {
+            const capturesByConfiguration = readPerConfigurationCaptures(options, configurations, manifest);
+            return toReport(configurations.map((config, index) => scoreCorpus(manifest, capturesByConfiguration[index], scoreOptionsFor(config))), 'offline', configurations);
+        }
+        const captures = readOfflineCaptures(options, hostCwd, manifest);
+        return toReport([scoreCorpus(manifest, captures, scoreOptionsFor(configurations[0]))], 'offline', configurations);
+    }
+    const scores = [];
+    const runsByConfiguration = [];
+    for (const config of configurations) {
+        const captures = {};
+        const runs = [];
+        for (const scenario of manifest.scenarios) {
+            const tempDir = mkdtempSync(join(tmpdir(), 'acr-eval-'));
+            try {
+                materializeScenario(tempDir, scenario);
+                const baseArgv = buildLiveArgv(tempDir, scenario, config);
+                // The default (subprocess) runner also writes the schema-v1 review report
+                // inside the temp repo so its structured engine metrics can be harvested.
+                const argv = options.reviewRunner ? baseArgv : [...baseArgv, '--report-path', 'acr-eval-report.json'];
+                const startedAt = Date.now();
+                const result = options.reviewRunner
+                    ? await options.reviewRunner({ cwd: tempDir, argv, scenario })
+                    : await defaultReviewRunner({ cwd: tempDir, argv, scenario, hostCwd });
+                const wallTimeMs = Math.max(0, Date.now() - startedAt);
+                const output = typeof result === 'string'
+                    ? result
+                    : result.output ??
+                        result.text ??
+                        result.fullText ??
+                        '';
+                let tokens = extractRunnerTokens(result, output);
+                if (!options.reviewRunner && isZeroTokens(tokens)) {
+                    try {
+                        const childReport = JSON.parse(readFileSync(join(tempDir, 'acr-eval-report.json'), 'utf8'));
+                        if (childReport.metrics)
+                            tokens = tokenMetricsFromRecord(childReport.metrics);
+                    }
+                    catch {
+                        // Child report unavailable; stdout token lines (already tried) are the fallback.
+                    }
+                }
+                const runnerWallTime = result && typeof result === 'object'
+                    ? num(result.wallTimeMs) ||
+                        num(result.durationMs)
+                    : 0;
+                const effectiveWallTimeMs = runnerWallTime > 0 ? runnerWallTime : wallTimeMs;
+                runs.push({
+                    scenarioId: scenario.id,
+                    engine: config.engine,
+                    model: config.model,
+                    variant: config.variant,
+                    reviewLevel: config.reviewLevel,
+                    scoreMin: config.scoreMin,
+                    wallTimeMs: effectiveWallTimeMs,
+                    durationMs: effectiveWallTimeMs,
+                    tokens,
+                    metrics: metricsRecordFromTokens(tokens),
+                });
+                console.error(`[eval-live] scenario=${scenario.id} engine=${config.engine} model=${config.model} variant=${config.variant} reviewLevel=${config.reviewLevel} scoreMin=${config.scoreMin} inputTokens=${tokens.inputTokens} outputTokens=${tokens.outputTokens} totalTokens=${tokens.totalTokens} cacheReadTokens=${tokens.cacheReadTokens} cacheWriteTokens=${tokens.cacheWriteTokens} wallTimeMs=${effectiveWallTimeMs}`);
+                let diffText = '';
+                try {
+                    diffText = git(tempDir, ['diff', 'HEAD~1', 'HEAD']);
+                }
+                catch {
+                    diffText = '';
+                }
+                captures[scenario.id] = { output, diffText: diffText || buildScenarioDiffText(scenario) };
+            }
+            finally {
+                rmSync(tempDir, { recursive: true, force: true });
+            }
+        }
+        runsByConfiguration.push(runs);
+        scores.push(scoreCorpus(manifest, captures, scoreOptionsFor(config)));
+    }
+    return toReport(scores, 'live', configurations, runsByConfiguration);
+}
+function parseCliArgs(argv) {
+    const options = { cwd: process.cwd() };
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        const readValue = (flag) => {
+            if (arg.startsWith(`${flag}=`))
+                return arg.slice(flag.length + 1);
+            return argv[++i] ?? '';
+        };
+        if (arg === '--live')
+            options.live = true;
+        else if (arg === '--output' || arg.startsWith('--output='))
+            options.output = readValue('--output');
+        else if (arg === '--manifest' || arg.startsWith('--manifest='))
+            options.manifestPath = readValue('--manifest');
+        else if (arg === '--manifest-path' || arg.startsWith('--manifest-path='))
+            options.manifestPath = readValue('--manifest-path');
+        else if (arg === '--report' || arg.startsWith('--report='))
+            options.reportPath = readValue('--report');
+        else if (arg === '--cwd' || arg.startsWith('--cwd='))
+            options.cwd = readValue('--cwd');
+        else if (arg === '--engine' || arg.startsWith('--engine='))
+            options.engine = readValue('--engine');
+        else if (arg === '--model' || arg.startsWith('--model='))
+            options.model = readValue('--model');
+        else if (arg === '--variant' || arg.startsWith('--variant='))
+            options.variant = readValue('--variant');
+        else if (arg === '--review-level' || arg.startsWith('--review-level='))
+            options.reviewLevel = readValue('--review-level');
+        else if (arg === '--reviewLevel' || arg.startsWith('--reviewLevel='))
+            options.reviewLevel = readValue('--reviewLevel');
+        else if (arg === '--score-min' || arg.startsWith('--score-min=')) {
+            const raw = readValue('--score-min');
+            const parsed = Number(raw);
+            if (!raw.trim() || !Number.isInteger(parsed) || parsed < 0 || parsed > 10) {
+                throw new Error(`Invalid --score-min (scoreMin) value "${raw}": expected a finite integer between 0 and 10.`);
+            }
+            options.scoreMin = parsed;
+        }
+    }
+    return options;
+}
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+    const cliOptions = parseCliArgs(process.argv.slice(2));
+    const report = await runEval(cliOptions);
+    const json = JSON.stringify(report, null, 2);
+    if (cliOptions.reportPath) {
+        const reportPath = isAbsolute(cliOptions.reportPath)
+            ? cliOptions.reportPath
+            : resolve(cliOptions.cwd ?? process.cwd(), cliOptions.reportPath);
+        mkdirSync(dirname(reportPath), { recursive: true });
+        writeFileSync(reportPath, `${json}\n`);
+    }
+    console.error(formatEvalReportSummary(report));
+    console.log(json);
+}
+//# sourceMappingURL=run-eval.js.map
