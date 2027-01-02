@@ -394,6 +394,11 @@ export async function consumeOpencodeV2EventStream(
         continue;
       }
 
+      if (event.type === 'session.text.ended') {
+        finishStreamLine(streamState);
+        continue;
+      }
+
       const entry = mapOpencodeV2Event(event);
       if (!entry) continue;
 
