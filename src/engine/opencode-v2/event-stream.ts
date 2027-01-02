@@ -201,6 +201,20 @@ function belongsToSession(event: OpencodeV2Event, sessionID: string): boolean {
   return event.data?.sessionID === sessionID;
 }
 
+function reasoningPartKey(data: Record<string, unknown> | undefined): string {
+  const assistantMessageID =
+    typeof data?.assistantMessageID === 'string' && data.assistantMessageID
+      ? data.assistantMessageID
+      : typeof data?.sessionID === 'string'
+        ? `session:${data.sessionID}`
+        : 'session:';
+  const ordinal =
+    typeof data?.ordinal === 'number' || typeof data?.ordinal === 'string'
+      ? String(data.ordinal)
+      : '';
+  return `${assistantMessageID}:${ordinal}`;
+}
+
 type StreamState = { last: 'assistant' | 'reasoning' | 'other' };
 
 function writeStreamDelta(
@@ -323,6 +337,7 @@ export async function consumeOpencodeV2EventStream(
   const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
   const watchdog = createWatchdog(options, abort, signal);
   const streamState: StreamState = { last: 'other' };
+  const reasoningParts = new Map<string, string>();
   let ready = false;
   let terminalSeen = false;
 
@@ -362,6 +377,23 @@ export async function consumeOpencodeV2EventStream(
         options.onTerminal?.(event);
       }
 
+      if (event.type === 'session.reasoning.ended') {
+        const key = reasoningPartKey(event.data);
+        const accumulated = reasoningParts.get(key) ?? '';
+        reasoningParts.delete(key);
+        const text = typeof event.data?.text === 'string' ? event.data.text : '';
+        if (text && resolveStreamReasoning(options.streamReasoning)) {
+          const suffix = !accumulated
+            ? text
+            : text.startsWith(accumulated)
+              ? text.slice(accumulated.length)
+              : '';
+          if (suffix) writeStreamDelta(streamState, '[reasoning]', suffix);
+        }
+        finishStreamLine(streamState);
+        continue;
+      }
+
       const entry = mapOpencodeV2Event(event);
       if (!entry) continue;
 
@@ -369,6 +401,10 @@ export async function consumeOpencodeV2EventStream(
       if (entry.tag === '[assistant]' && !options.verbose) continue;
 
       if (entry.tag === '[reasoning]' || entry.tag === '[assistant]') {
+        if (entry.tag === '[reasoning]' && event.type === 'session.reasoning.delta') {
+          const key = reasoningPartKey(event.data);
+          reasoningParts.set(key, (reasoningParts.get(key) ?? '') + entry.message);
+        }
         writeStreamDelta(streamState, entry.tag, entry.message);
         continue;
       }
