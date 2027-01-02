@@ -347,6 +347,11 @@ export async function consumeOpencodeV2EventStream(
   const reasoningByAlias = new Map<string, ReasoningPartAccumulation>();
   // Tombstones: alias -> ended text, so a redelivered durable ended event is not re-emitted.
   const endedReasoningByAlias = new Map<string, string>();
+  // Session aliases whose current tombstone came from an ended event without
+  // assistantMessageID and without a known assistant part, so the originating
+  // assistant is unknown; only these may suppress a later identified ended
+  // carrying the identical text (cross-alias replay).
+  const endedSessionOnlyAliases = new Set<string>();
   let ready = false;
   let terminalSeen = false;
 
@@ -390,17 +395,32 @@ export async function consumeOpencodeV2EventStream(
         const text = typeof event.data?.text === 'string' ? event.data.text : '';
         const { assistantKey, sessionKey } = reasoningPartAliases(event.data);
         const specificKey = assistantKey ?? sessionKey;
+        const sessionTombstone = endedReasoningByAlias.get(sessionKey);
+        // A session tombstone set by a different assistantMessageID never
+        // suppresses this part; an unattributed (session-only) tombstone may
+        // suppress an identified replay only on identical text and with no
+        // live accumulation for this part. A no-assistant ended is a replay
+        // only on identical text, so a distinct fallback part still emits.
+        const replayViaSessionOnly =
+          assistantKey !== undefined &&
+          !reasoningByAlias.has(assistantKey) &&
+          endedSessionOnlyAliases.has(sessionKey) &&
+          sessionTombstone === text;
         const replay =
-          endedReasoningByAlias.has(specificKey) ||
-          (assistantKey !== undefined &&
-            !reasoningByAlias.has(assistantKey) &&
-            endedReasoningByAlias.get(sessionKey) === text);
+          assistantKey !== undefined
+            ? endedReasoningByAlias.has(assistantKey) || replayViaSessionOnly
+            : endedReasoningByAlias.has(sessionKey) && sessionTombstone === text;
         if (!replay) {
           const assistantPart = assistantKey ? reasoningByAlias.get(assistantKey) : undefined;
           const sessionPart = reasoningByAlias.get(sessionKey);
+          // The session alias must not lend its prefix to a part carrying its
+          // own assistantMessageID when that alias is owned by another part;
+          // admit it only for a no-assistant ended or a session-only part.
           const candidates = new Set<ReasoningPartAccumulation>();
           if (assistantPart) candidates.add(assistantPart);
-          if (sessionPart) candidates.add(sessionPart);
+          else if (sessionPart && (assistantKey === undefined || !sessionPart.hasAssistantAlias)) {
+            candidates.add(sessionPart);
+          }
 
           let suffix = text;
           let consumedPart: ReasoningPartAccumulation | undefined;
@@ -414,7 +434,7 @@ export async function consumeOpencodeV2EventStream(
                 consumedPart = candidate;
               }
             }
-            consumedPart ??= assistantPart ?? sessionPart;
+            consumedPart ??= [...candidates][0];
           }
 
           const consumedAliases: string[] = [];
@@ -429,10 +449,22 @@ export async function consumeOpencodeV2EventStream(
           endedReasoningByAlias.set(specificKey, text);
           endedReasoningByAlias.set(sessionKey, text);
           for (const alias of consumedAliases) endedReasoningByAlias.set(alias, text);
+          // The session tombstone is unattributed only when this no-assistant
+          // ended consumed no part owned by a known assistantMessageID.
+          if (assistantKey === undefined && !consumedPart?.hasAssistantAlias) {
+            endedSessionOnlyAliases.add(sessionKey);
+          } else {
+            endedSessionOnlyAliases.delete(sessionKey);
+          }
 
           if (suffix && resolveStreamReasoning(options.streamReasoning)) {
             writeStreamDelta(streamState, '[reasoning]', suffix);
           }
+        } else if (replayViaSessionOnly) {
+          // Claim the unattributed tombstone for this assistant id once, so a
+          // later distinct part with identical text is not suppressed by it.
+          endedReasoningByAlias.set(specificKey, text);
+          endedSessionOnlyAliases.delete(sessionKey);
         }
         finishStreamLine(streamState);
         continue;
